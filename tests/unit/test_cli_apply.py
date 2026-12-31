@@ -406,6 +406,84 @@ def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
     assert replayed[0] == {"id": 1, "name": "a"}
     assert write["exact"] is True
     assert not (project / "plan.json.payload").exists()
+
+
+def test_generated_ai_plan_refuses_non_exact_apply(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    _plan(project)
+    path = project / "plan.json"
+    document = json.loads(path.read_text())
+    document["ai"] = {"realtime": {"status": "generated"}}
+    document["digest"] = digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
+        document["ai"],
+    )
+    document["plan_id"] = plan_id_of(
+        document["digest"], document["fingerprints"]["cursor_hash"], document["created_at"]
+    )
+    document["seal"] = seal_of(document, load_plan_key(project))
+    path.write_text(json.dumps(document))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "only be applied with --exact" in result.output
+    assert _writes(world) == []
+
+
+def test_generated_ai_exact_apply_uses_payload_without_ai_provider(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.engine import diff as diff_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "sync": {"mode": "upsert", "ai": ai}})
+    )
+    world.added = [
+        {"id": 1, "name": "a", "ai": {"label": "safe"}},
+        {"id": 2, "name": "b", "ai": {"label": "safe"}},
+    ]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+    monkeypatch.setattr(diff_module, "fetch_rows_by_keys", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "drt.engine.sync.get_ai_client",
+        lambda _config: (_ for _ in ()).throw(AssertionError("AI provider was called")),
+    )
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert not (project / "plan.json.payload").exists()
     artifact = json.loads((project / "target" / "drt" / "run_results.json").read_text())
     assert artifact["results"][0]["exact"] is True
 

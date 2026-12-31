@@ -171,6 +171,7 @@ def compute_plan(
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
+    generate_ai: bool = False,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -222,6 +223,13 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if generate_ai and not include_values:
+        raise PlanCliError("--generate-ai requires --include-values and an age recipient.")
+    if generate_ai and (sync.sync.ai is None or sync.sync.ai.narrative is not None):
+        raise PlanCliError(
+            "--generate-ai requires a realtime sync.ai configuration; batch and narrative "
+            "plans remain unavailable."
+        )
     if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
         raise PlanCliError(
             "--include-values is not supported for sync.ai.narrative: narrative execution is "
@@ -231,7 +239,12 @@ def compute_plan(
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="plan")
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=True,
+            entrypoint="plan",
+            allow_plan_generation=generate_ai,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
@@ -277,6 +290,9 @@ def compute_plan(
                     project=project,
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
+                    allow_ai_execution=generate_ai,
+                    ai_entry_point="plan",
+                    generate_ai=generate_ai,
                 )
             finally:
                 sync.sync._planning = False
@@ -337,6 +353,14 @@ def compute_plan(
         cursor_value=cursor_value_used,
         ddl=planned_ddl,
         ai_narrative=(getattr(result, "ai_narrative", None) if result is not None else None),
+        ai_realtime=(
+            {
+                "status": "generated",
+            }
+            if generate_ai
+            else None
+        ),
+        ai_review_rows=payload_records if generate_ai else None,
     )
     return PlanContext(
         plan,
@@ -360,6 +384,7 @@ def compute_plan_from_records(
     manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
+    generated_ai: bool = False,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
@@ -405,7 +430,8 @@ def compute_plan_from_records(
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        if not generated_ai:
+            ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
@@ -473,6 +499,7 @@ def compute_plan_from_records(
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         ddl=planned_ddl,
+        ai_realtime={"status": "generated"} if generated_ai else None,
     )
     return PlanContext(plan, sync, project, profile, state_bundle, project_vars)
 

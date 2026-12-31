@@ -107,6 +107,10 @@ def _exact_replay_sync(sync: Any) -> Any:
     replay.sync.computed_fields = None
     replay.sync.field_mappings = None
     replay.sync.mask = None
+    # A generated-AI payload is authoritative. Removing the config before the
+    # engine sees the replay makes exact verification and delivery incapable of
+    # consulting the cache, estimating tokens, or calling a provider.
+    replay.sync.ai = None
     if hasattr(replay.destination, "lookups"):
         replay.destination.lookups = None
     return replay
@@ -395,8 +399,17 @@ def load_exact_payload(
     from drt.cli._plan_payload import PlanPayloadError, decrypt_rows
 
     try:
+        records = decrypt_rows(ciphertext, expected)
+        ai = doc.get("ai")
+        realtime = ai.get("realtime") if isinstance(ai, dict) else None
+        if isinstance(realtime, dict) and realtime.get("status") == "generated":
+            if any(not isinstance(row.get("ai"), dict) for row in records):
+                raise ApplyRefused(
+                    "The generated-AI exact replay payload is missing validated row.ai output; "
+                    "refusing delivery. Re-run drt plan --generate-ai."
+                )
         return LoadedExactPayload(
-            records=decrypt_rows(ciphertext, expected),
+            records=records,
             identity=(file_stat.st_dev, file_stat.st_ino),
         )
     except PlanPayloadError as e:
@@ -523,6 +536,17 @@ def apply_plan(
             "Call drt_plan again."
         )
     exact = exact_records is not None
+    ai = doc.get("ai")
+    generated_ai = (
+        isinstance(ai, dict)
+        and isinstance(ai.get("realtime"), dict)
+        and ai["realtime"].get("status") == "generated"
+    )
+    if generated_ai and not exact:
+        raise ApplyRefused(
+            "This plan contains generated AI output and can only be applied with --exact; "
+            "refusing non-exact apply so it cannot call a model or regenerate row.ai."
+        )
     if exact and not isinstance(doc.get("payload"), dict):
         raise ApplyRefused(
             "The plan has no exact replay payload. Re-run `drt plan --include-values`."
@@ -543,6 +567,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                generated_ai=generated_ai,
             )
         else:
             ctx_plan = compute_plan(

@@ -1691,6 +1691,7 @@ def run_sync(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_entry_point: str = "library",
+    generate_ai: bool = False,
     diff_fields: list[str] | None = None,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
@@ -1818,11 +1819,17 @@ def run_sync(
             "narrative is a dry-run snapshot and cannot be submitted as a batch."
         )
     if ai_config is not None and ai_config.narrative is not None:
+        effective_ai_entry_point = (
+            ai_entry_point
+            if ai_entry_point != "library"
+            else ("run" if allow_ai_execution else "library")
+        )
         ensure_ai_execution_allowed(
             sync,
             dry_run=dry_run,
-            entrypoint="run" if allow_ai_execution else "library",
+            entrypoint=effective_ai_entry_point,
             execution_enabled=allow_ai_execution,
+            allow_plan_generation=generate_ai,
         )
         if extract_limit is not None:
             raise ValueError(
@@ -1860,11 +1867,17 @@ def run_sync(
             "sync.ai mode: batch is supported only by `drt run`; MCP, serve, "
             "library/orchestrator, plan/apply, and retry do not submit batches."
         )
+    effective_ai_entry_point = (
+        ai_entry_point
+        if ai_entry_point != "library"
+        else ("run" if allow_ai_execution else "library")
+    )
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
-        entrypoint="run" if allow_ai_execution else "library",
+        entrypoint=effective_ai_entry_point,
         execution_enabled=allow_ai_execution,
+        allow_plan_generation=generate_ai,
     )
     if ai_config is not None and ai_config.mode == "batch":
         if ai_batch is None and (
@@ -2048,7 +2061,7 @@ def run_sync(
     # Provider startup warnings belong to the run boundary, not the row loop.
     # Resolve the adapter once here so a windowed run also emits one warning.
     run_ai_client = ai_client
-    if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+    if sync.sync.ai is not None and allow_ai_execution and (not dry_run or generate_ai):
         run_ai_client = ai_client or get_ai_client(sync.sync.ai)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
@@ -2093,7 +2106,12 @@ def run_sync(
                 run_span.set_attribute("run.id", run_id)
             run_ai_parent_context = capture_current_context()
             try:
-                if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+                if (
+                    sync.sync.ai is not None
+                    and allow_ai_execution
+                    and (not dry_run or generate_ai)
+                    and not exact
+                ):
                     assert run_ai_client is not None
                     ensure_available = getattr(run_ai_client, "ensure_available", None)
                     if callable(ensure_available) and sync.sync.ai.mode != "batch":
@@ -2152,6 +2170,8 @@ def run_sync(
                     ai_batch_sleep=ai_batch_sleep,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    generate_ai=generate_ai,
+                    ai_entry_point=ai_entry_point,
                     ai_parent_context=run_ai_parent_context,
                     diff_fields=diff_fields,
                 )
@@ -2581,6 +2601,8 @@ def _run_backfill_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    generate_ai: bool = False,
+    ai_entry_point: str = "library",
     ai_parent_context: Any = None,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
@@ -3221,6 +3243,8 @@ def _run_sync_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    generate_ai: bool = False,
+    ai_entry_point: str = "library",
     ai_parent_context: Any = None,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
@@ -3613,7 +3637,7 @@ def _run_sync_body(
         if ai_config.narrative is None:
             input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
             ai_adapter = ai_client or get_ai_client(ai_config)
-        if ai_config.narrative is None and allow_ai_execution and not dry_run:
+        if ai_config.narrative is None and allow_ai_execution and (not dry_run or generate_ai):
             ensure_available = getattr(ai_adapter, "ensure_available", None)
             if callable(ensure_available):
                 ensure_available(ai_config)
@@ -3764,7 +3788,9 @@ def _run_sync_body(
                         identity_fields=ai_identity_fields,
                         prompt_template=ai_prompt_template,
                         prompt_source=ai_prompt_source,
-                        cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                        cache_skipped=(
+                            ai_preflight_cache_skipped if dry_run and not generate_ai else None
+                        ),
                     )
                 )
                 total_result.ai_rows = ai_rows
@@ -3782,7 +3808,7 @@ def _run_sync_body(
                     records_iter = _reextract_for_ai()
                     if extract_limit is not None:
                         records_iter = islice(records_iter, extract_limit)
-                if not dry_run and not ai_batch_resume:
+                if (not dry_run or generate_ai) and not ai_batch_resume:
                     ai_spend_budget = _AiSpendBudget(
                         ai_config.max_rows,
                         ai_config.max_input_tokens if input_token_limit_enabled else None,
@@ -4061,7 +4087,7 @@ def _run_sync_body(
             # the destination write.  A failed row is sent to the existing
             # observer/DLQ path with only a stable reference and category; its
             # prompt and model output never enter a result or dead letter.
-            if ai_config is not None and not dry_run:
+            if ai_config is not None and (not dry_run or generate_ai) and not exact:
                 assert ai_adapter is not None
                 if ai_config.mode == "batch":
                     # Rows are only collected here. Nothing is durable, submitted or
@@ -4114,6 +4140,11 @@ def _run_sync_body(
                     total_result.ai_rows = ai_spend_budget.rows
                     total_result.ai_input_tokens_estimate = ai_spend_budget.input_tokens
                 if ai_failures:
+                    if generate_ai:
+                        raise ValueError(
+                            "sync.ai generation failed; the plan is unavailable and no "
+                            "partial AI output was retained."
+                        )
                     total_result.failed += len(ai_failures)
                     ai_dead_letters: list[DeadLetter] = []
                     for failed_index, failed_record, outcome in ai_failures:

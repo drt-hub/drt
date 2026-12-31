@@ -253,6 +253,23 @@ def test_plan_carries_only_safe_narrative_snapshot_metadata() -> None:
     assert build_plan(_diff(), **_BASE, ai_narrative=changed).digest != plan.digest
 
 
+def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[
+            {"id": 3, "email": "c@example.com", "ai": {"label": "safe"}},
+            {"id": 2, "email": "new@example.com", "ai": {"label": "changed"}},
+        ],
+    )
+
+    assert plan.to_dict()["ai"] == {"realtime": {"status": "generated"}}
+    assert "safe" not in plan.to_json()
+    assert "safe" in render_text(plan)
+    assert "changed" in render_markdown(plan)
+
+
 def test_markdown_lists_actions() -> None:
     diff = _diff(added=[{"id": 7}], updated=[], deleted=[])
     text = render_markdown(build_plan(diff, **_BASE))

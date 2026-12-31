@@ -1,5 +1,14 @@
 # Changelog
 
+- **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
+  now keeps its default no-spend behavior while `--generate-ai` explicitly
+  generates validated `row.ai` output only when an age-encrypted exact-replay
+  sidecar is requested. Reviews render bounded `row.ai` values, exact apply
+  delivers the sealed reviewed rows without model calls, and non-exact apply
+  refuses generated-AI plans. Coverage uses the existing fake provider and
+  exact-replay sidecar; batch, narrative, live providers, MCP and new storage
+  backends remain out of scope.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

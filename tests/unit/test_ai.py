@@ -737,6 +737,109 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
     assert client.generated == 0
 
 
+def test_ai_plan_generation_uses_fake_provider_and_captures_row_ai(tmp_path: Path) -> None:
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync = _sync(**_ai(batch_size=1))
+    sync.sync._capture_plan_payload = True
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=client,
+        allow_ai_execution=True,
+        ai_entry_point="plan",
+        generate_ai=True,
+    )
+
+    assert client.generated == 1
+    assert result.diff is not None
+    assert getattr(result, "_plan_payload_records") == [
+        {"id": 1, "name": "Ada", "email": "ada@example.com", "ai": {"label": "safe"}}
+    ]
+
+
+def test_ai_plan_generation_guards_before_first_model_call(tmp_path: Path) -> None:
+    client = FakeAiClient(estimated_tokens=1)
+    with pytest.raises(ValueError, match="max_rows guard"):
+        run_sync(
+            _sync(**_ai(batch_size=1, max_rows=1)),
+            _Source(
+                [
+                    {"id": 1, "name": "Ada", "email": "ada@example.com"},
+                    {"id": 2, "name": "Bob", "email": "bob@example.com"},
+                ]
+            ),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+    assert client.generated == 0
+
+
+def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(tmp_path: Path) -> None:
+    client = FakeAiClient(outcome=AiOutcome("invalid_output"))
+    with pytest.raises(ValueError, match="no partial AI output"):
+        run_sync(
+            _sync(**_ai()),
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+    assert client.generated == 1
+
+
+def test_ai_plan_generation_reuses_skip_unchanged_cache_without_model_spend(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    sync.sync._capture_plan_payload = True
+    first = FakeAiClient(outcome=AiOutcome("success", output={"label": "cached"}))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=first,
+        allow_ai_execution=True,
+    )
+
+    planner = FakeAiClient(outcome=AiOutcome("refusal"))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=planner,
+        allow_ai_execution=True,
+        ai_entry_point="plan",
+        generate_ai=True,
+    )
+
+    assert planner.generated == 0
+    assert result.ai_rows_skipped_unchanged == 1
+    assert getattr(result, "_plan_payload_records")[0]["ai"] == {"label": "cached"}
+
+
 def test_ai_skip_unchanged_max_rows_guard_is_checked_for_uncached_rows(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", max_rows=1, prompt="{{ row.id }}"))
     with pytest.raises(ValueError, match="max_rows guard"):
