@@ -633,8 +633,8 @@ def apply_plan(
         )
     if current.hook_digest is not None and not allow_hooks:
         raise ApplyRefused(
-            "This apply contains SQL hooks, but the entry point has not opted in to hook "
-            "execution; refusing to apply."
+            "This apply contains SQL hooks, but hook execution is disabled by default; "
+            "pass --allow-hooks to execute them. Refusing to apply."
         )
 
     # Guards are judged on the freshly recomputed plan. A force can waive only
@@ -689,6 +689,11 @@ def apply_plan(
         if confirm is None:
             raise ApplyRefused("Approval is required to apply a plan.")
         question = f"Apply plan {plan_id} to {current.destination}: {', '.join(parts)}."
+        hook_phases = current.hook_phases
+        if exact:
+            hook_phases = tuple(phase for phase in hook_phases if phase == "post_load")
+        if hook_phases:
+            question += f" Hook phases to run: {', '.join(hook_phases)}."
         if not confirm(question):
             raise ApplyAborted("Aborted. Nothing was written.")
 

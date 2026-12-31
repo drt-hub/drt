@@ -83,10 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Apply and exact replay hook lifecycle** (ADR 0022 PR 5): plans and
   verification replans never execute hook SQL, while storing only a keyed hook
-  digest and phase names. Normal CLI apply claims first, runs source hooks once,
-  re-verifies afterward, and prevents the engine from running `pre_extract`
-  twice. Exact replay skips source/run hooks but still runs destination
-  `post_load`; MCP apply remains behind the server-owner `--allow-hooks` gate.
+  digest and phase names. Normal CLI apply is now behind the operator-owned
+  `--allow-hooks` flag (off by default): without it, a hook-bearing plan is
+  refused before its claim; with it, apply claims first, runs source hooks once,
+  re-verifies afterward, lists the hook phases in interactive confirmation, and
+  prevents the engine from running `pre_extract` twice. Exact replay skips
+  source/run hooks but still runs destination `post_load`; MCP apply remains
+  behind the server-owner `--allow-hooks` gate.
 - **Project-level run hooks for `drt run`** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022): execute ordered `on_run_start` and `on_run_end` SQL against the source profile with strict run context, start/end barriers for `--threads`, dry-run skipping, fail-closed start failures, and non-success aggregate status for incomplete runs. Other entry points continue to reject project run hooks.
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations

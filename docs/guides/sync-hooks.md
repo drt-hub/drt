@@ -91,9 +91,13 @@ explicitly first if you need to.
 Configured `sync.hooks` are rejected before extraction through `drt build`,
 `drt retry`, and direct library calls. `drt plan` and apply verification
 replans validate and bind hooks but remain hook-free: they never execute SQL.
-Normal `drt apply` claims the plan before running source hooks, re-verifies the
-hook-free plan afterward, and passes an already-executed marker into the real
-sync so `pre_extract` cannot run twice. Airflow, Prefect, and supported Dagster
+Normal `drt apply` requires the operator-owned `--allow-hooks` flag (off by
+default) for a hook-bearing change. Without it, apply refuses before claiming
+the plan and tells the operator to pass `--allow-hooks`. With it, apply claims
+the plan before running source hooks, re-verifies the hook-free plan afterward,
+and passes an already-executed marker into the real sync so `pre_extract`
+cannot run twice. Interactive confirmation lists the hook phases that will run.
+Airflow, Prefect, and supported Dagster
 resource/asset APIs also reject them by default; their
 owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
 components and sensors remain fail-closed. MCP and `drt serve` require the

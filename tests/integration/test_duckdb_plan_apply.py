@@ -126,7 +126,7 @@ def test_duckdb_apply_runs_source_hook_once_and_reuses_its_outcome(
     assert planned.exit_code == 0, planned.output
     assert _rows(source, "SELECT count(*) FROM hook_audit") == [(0,)]
 
-    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert applied.exit_code == 0, applied.output
     assert _rows(source, "SELECT event FROM hook_audit") == [
@@ -155,7 +155,7 @@ def test_duckdb_apply_refuses_failed_source_hook_and_marks_claim_failed(
     planned = runner.invoke(app, ["plan", "users", "--out", "plan.json"])
     assert planned.exit_code == 0, planned.output
 
-    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert applied.exit_code == 1
     assert "Apply source hook failed" in applied.output
@@ -188,7 +188,7 @@ def test_duckdb_apply_refuses_failed_project_start_hook(
 
     planned = runner.invoke(app, ["plan", "users", "--out", "plan.json"])
     assert planned.exit_code == 0, planned.output
-    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert applied.exit_code == 1
     assert "Apply source hook failed" in applied.output
@@ -221,7 +221,7 @@ def test_duckdb_apply_marks_successful_write_failed_when_project_end_hook_fails(
 
     planned = runner.invoke(app, ["plan", "users", "--out", "plan.json"])
     assert planned.exit_code == 0, planned.output
-    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert applied.exit_code == 1
     assert _rows(destination, "SELECT id, name FROM users ORDER BY id") == [(1, "one"), (2, "two")]
@@ -243,7 +243,7 @@ def test_duckdb_apply_reverifies_after_hook_and_refuses_changed_source(
     planned = runner.invoke(app, ["plan", "users", "--out", "plan.json"])
     assert planned.exit_code == 0, planned.output
 
-    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    applied = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert applied.exit_code == 1
     assert "plan changed after source hooks" in applied.output
@@ -288,7 +288,9 @@ def test_duckdb_exact_apply_replays_payload_without_running_source_hook(
     with duckdb.connect(str(source)) as connection:
         connection.execute("DELETE FROM source_rows")
 
-    applied = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+    applied = runner.invoke(
+        app, ["apply", "plan.json", "--exact", "--auto-approve", "--allow-hooks"]
+    )
 
     assert applied.exit_code == 0, applied.output
     assert _rows(source, "SELECT count(*) FROM hook_audit") == [(0,)]

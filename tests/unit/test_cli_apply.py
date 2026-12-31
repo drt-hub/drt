@@ -362,7 +362,7 @@ def test_apply_runs_source_hook_after_claim_once_and_marks_engine_skip(
         return [HookStatementOutcome("pre_extract", 1, "success", 0.0)]
 
     monkeypatch.setattr(sync_module, "execute_pre_extract_hook", execute_once)
-    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
 
     assert result.exit_code == 0, result.output
     assert len(executed) == 1
@@ -451,7 +451,14 @@ def test_apply_hooks_use_owner_vars_for_every_phase(
     monkeypatch.setattr(run_command, "_run_one", fake_run_one)
     result = runner.invoke(
         app,
-        ["apply", "plan.json", "--auto-approve", "--vars", "request: attacker"],
+        [
+            "apply",
+            "plan.json",
+            "--auto-approve",
+            "--allow-hooks",
+            "--vars",
+            "request: attacker",
+        ],
     )
 
     assert result.exit_code == 0, result.output
@@ -473,11 +480,40 @@ def test_apply_refuses_hook_plan_without_owner_opt_in(project: Path, world: _Wor
     )
     _plan(project)
 
-    from drt.cli._apply_flow import ApplyRefused, apply_plan
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
 
-    with pytest.raises(ApplyRefused, match="has not opted in"):
-        apply_plan((project / "plan.json").read_text(), project_dir=project, approved=True)
+    assert result.exit_code == 1
+    assert "--allow-hooks" in result.output
     assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
+def test_apply_confirmation_lists_hook_phases(project: Path, world: _World) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"post_load": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+    questions: list[str] = []
+
+    from drt.cli._apply_flow import apply_plan
+
+    outcome = apply_plan(
+        (project / "plan.json").read_text(),
+        project_dir=project,
+        confirm=lambda question: questions.append(question) or True,
+        allow_hooks=True,
+    )
+
+    assert outcome.applied is True
+    assert len(questions) == 1
+    assert "Hook phases to run: post_load" in questions[0]
 
 
 def test_apply_refuses_when_sealed_hook_binding_does_not_match_recomputed_plan(

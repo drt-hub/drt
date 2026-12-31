@@ -357,11 +357,18 @@ override must be explicit (`drt run --force-guards`, or `--force-guards` on
 drt plan orders_to_pg --out plan.json      # review plan.json (or the markdown)
 drt apply plan.json                        # prompts; --auto-approve in CI
 drt apply plan.json --auto-approve --max-age 2h
+drt apply plan.json --allow-hooks          # explicitly permit configured SQL hooks
 ```
 
 `drt apply` **recomputes** the plan through the same code `drt plan` uses and
 only writes if the result matches (verify-by-replan). That keeps row values out
 of the plan file and reuses the exact comparison that produced it.
+
+SQL hooks are disabled for apply by default. If the plan contains configured
+hooks, pass `--allow-hooks`; without it, apply refuses before claiming the plan.
+Interactive confirmation names the hook phases that will run. `--allow-hooks`
+does not make planning or verification execute SQL: those phases remain
+hook-free.
 
 If the verified plan has no changes, apply exits successfully without claiming
 the plan or running any configured hooks. The CLI and `drt_apply` MCP response

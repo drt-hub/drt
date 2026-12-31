@@ -13,8 +13,10 @@ Exact replay skips `on_run_start`, `pre_extract`, and `on_run_end`; it has no
 real source to read. It still runs destination `post_load` after replay
 finalization. MCP apply uses the server-owner `--allow-hooks` setting already
 used by MCP runs; without it, a hook-bearing apply is refused before the claim.
-The CLI apply entry point opts in explicitly. Ambiguous or unsupported hook
-combinations fail closed.
+CLI apply has the matching operator-owned `--allow-hooks` flag, defaulting to
+off; without it, a hook-bearing change is refused before claiming the plan.
+Interactive confirmation names the hook phases that will run. Ambiguous or
+unsupported hook combinations fail closed.
 
 Apply renders every hook phase with the same owner-only variable context as
 `drt run`: the project's `vars:` block plus `DRT_VAR_*` environment variables.
@@ -548,12 +550,12 @@ outer engine/CLI so history, alerts and
 
 No hook runs during `drt run --dry-run`. Other entry points that do not yet
 support hooks fail before extraction rather than silently skipping them. The
-plan/apply lifecycle remains hook-free until PR 4/5 adds its shared invocation
-and reviewed-write semantics.
+plan/apply lifecycle remains hook-free during planning and verification.
 
-Normal apply will execute hooks only in the approved write phase once PR 5
-implements that lifecycle. PR 2 rejects configured hooks through apply before
-the plan/replay extraction path starts.
+Normal apply executes configured hooks only in the approved write phase and
+only when the CLI operator passes `--allow-hooks`; otherwise a hook-bearing
+change is refused before the plan claim. Interactive confirmation names the
+phases that will execute. MCP keeps the equivalent server-owner setting.
 
 Exact replay runs no source-side hook: it skips `on_run_start`, `pre_extract`
 and source-side `on_run_end`, preserving the existing no-source contract. It
@@ -781,7 +783,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | 2 | Source capability and lifecycle | **Complete.** Add `SqlHookSource`, implement the cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery adds job-level server timeout, client timeout cancellation, terminal-state confirmation, and non-retryable unknown outcomes. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, cancellation behavior, and MySQL cancellation. |
 | 3 | Destination capability and partial failure | **Complete (3a + 3b + Snowflake).** Add `SqlHookDestination` for PostgreSQL, MySQL, and Snowflake, with PostgreSQL transaction-local `statement_timeout`, MySQL's bounded second-session `KILL QUERY` watchdog, and Snowflake's server-side statement timeout for single DML statements; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover transaction, rollback, DDL/shape rejection, and timeout cases. Other destination implementations remain follow-ups. |
 | 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
-| 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
+| 5 | Apply and exact replay | **Complete.** Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, bind hook digests without storing SQL, and require explicit CLI/MCP hook opt-in before a hook-bearing apply. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
 | 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
 
