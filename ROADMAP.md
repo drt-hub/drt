@@ -322,17 +322,25 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 The release still carries the existing evidence caveats. Live AI and warehouse smokes that need owner credentials/accounts are not claims of completion; the v1.4 windowed-backfill live smoke remains outstanding, and the Databricks dwh-smoke leg remains blocked by the inactive workspace. Redshift and BigQuery read-back coverage also retain their changelog caveats where tests are fake-client or PostgreSQL-compatible rather than live-cloud verification.
 
-**v1.5.x:** small follow-ups, including **#1544 (OTLP over HTTP)** and **#1548 (AI output columns)**, plus other narrowly scoped fixes as they are ready. These are not merged in the current `main` history.
+**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)**, **#1548 (AI output columns)**, **#1551 (try a prompt on a few rows)**, **#1555 (optionally deliver a row without AI output when the model call fails; the default stays fail-closed)**, and records of live checks with the version and date they were run.
+
+**Priority after v1.5.0:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors. #1555 is pulled ahead of the rest of the AI work because it does not depend on the other AI slices.
 
 ## v1.6.0 — Review AI output before sending (planned)
 
-**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1550 row filtering by AI output**, **#1551 few-row prompt trial**, **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**).
+**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1550 row filtering by AI output**, **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**).
 
-The remaining v1.6 track is the work below that is not done: run-level AI narrative execution and delivery (the v1.5 planning seams are not execution); Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; the remaining Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; HubSpot API-read work ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237), requiring a developer account); and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
+The remaining v1.6 track is the work below that is not done: run-level AI narrative execution and delivery (the v1.5 planning seams are not execution); Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; the remaining Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
 
 **Unverified-live caveats:** Redshift needs an AWS account and spend cap for a live smoke and otherwise remains "not verified live"; Athena needs a small AWS account; MotherDuck needs a free-tier account/token and owner approval for a short check; HubSpot needs a free developer account. These are evidence requirements, not promises that the work is already shipped.
 
 **Held back on purpose:** content tracing of prompts and model output (conflicts with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and a self-hosted collector); `claude_code` in CI (the operator confirms with their organisation or Anthropic that scripted use of subscription credentials is covered; docs carry a warning until then).
+
+## v1.7.0 — HubSpot depth (planned)
+
+**Theme: do more than upsert properties.** Associations between contacts, companies and deals ([#1556](https://github.com/drt-hub/drt/issues/1556), with a contributor), keeping values a person edited ([#1237](https://github.com/drt-hub/drt/issues/1237)), and reading HubSpot so it can be diffed and planned ([#472](https://github.com/drt-hub/drt/issues/472), [#1305](https://github.com/drt-hub/drt/pull/1305)). Live checks need a free HubSpot developer account. A slice that is ready earlier ships earlier.
+
+**v1.7.x:** read-only web tools for the experimental `claude_code` provider ([#1557](https://github.com/drt-hub/drt/issues/1557)).
 
 **Every other open issue, and where it sits (reviewed 2026-12-31 against the current branch).**
 
