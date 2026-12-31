@@ -351,7 +351,7 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
         "",
         "--no-session-persistence",
         "--max-turns",
-        "1",
+        "3",
         "--permission-mode",
         "dontAsk",
         "--output-format",

@@ -46,7 +46,9 @@ MAX_STDIN_BYTES = 10 * 1024 * 1024
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
-MAX_TURNS = 1
+# Structured output can need more than one turn; with one, some rows failed
+# with error_max_turns on a real run.
+MAX_TURNS = 3
 CLAUDE_CODE_DISABLE_ENV = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
 CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV = "CLAUDE_CODE_SKIP_PROMPT_HISTORY"
 NO_SESSION_PERSISTENCE_FLAG = "--no-session-persistence"

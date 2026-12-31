@@ -480,13 +480,14 @@ usable.
 The invocation is `-p` with `--output-format json --json-schema <schema>` and
 the required CLI isolation flags `--setting-sources project`,
 `--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
-`--no-session-persistence`, `--max-turns 1`, and
+`--no-session-persistence`, `--max-turns 3`, and
 `--permission-mode dontAsk`. drt sets
 `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` as an additional session-history guard.
 The provider checks `claude --version` and `claude --help` before the first
 model request and refuses a binary that does not document the required
 isolation and structured-output flags with `claude binary too old: upgrade`.
-`--max-turns 1` is still passed on every invocation, but is not required to
+`--max-turns 3` is passed on every invocation (structured output can need more
+than one turn, so a row may use more of your usage limit), but is not required to
 appear in `claude --help` because current Claude Code accepts it without
 listing it there. The provider is serialized to one child
 process at a time; `sync.ai.concurrency` defaults to 1 for this provider and
