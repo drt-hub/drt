@@ -148,6 +148,11 @@ class SyncResult:
     # Content-safe metadata for a non-fatal project ``on_run_end`` failure in
     # realtime entry points. Appended for positional-constructor compatibility.
     run_hook_failure: dict[str, object] | None = None
+    # Subset of ``skipped``: rows whose schema-validated AI output did not
+    # satisfy ``sync.ai.deliver_if``. These rows never reach a destination,
+    # DLQ, or idempotency ledger. Appended for positional-constructor
+    # compatibility.
+    skipped_ai_filter: int = 0
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

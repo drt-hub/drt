@@ -207,6 +207,17 @@
           "title": "Output Schema",
           "type": "object"
         },
+        "deliver_if": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDeliverIfConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "output_columns": {
           "additionalProperties": {
             "type": "string"
@@ -470,6 +481,26 @@
         "name"
       ],
       "title": "AiContextBlock",
+      "type": "object"
+    },
+    "AiDeliverIfConfig": {
+      "additionalProperties": false,
+      "description": "Exact match against one required top-level per-row AI output property.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "equals": {
+          "title": "Equals"
+        }
+      },
+      "required": [
+        "path",
+        "equals"
+      ],
+      "title": "AiDeliverIfConfig",
       "type": "object"
     },
     "AiNarrativeConfig": {
