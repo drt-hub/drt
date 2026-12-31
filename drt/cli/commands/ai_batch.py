@@ -364,11 +364,14 @@ def ai_batch_discard(
         print_error(f"Cannot discard a batch in state '{record.state}'; use `{command}` instead.")
         raise typer.Exit(1)
     question = (
-        "Confirm the provider batch is terminal and that failed rows may be abandoned; "
-        "discard the recovery record?"
+        "Confirm no `drt run` for this sync is still active, including one stalled in a "
+        "state-store call; confirm the provider batch is terminal and that failed rows "
+        "may be abandoned; discard the recovery record?"
         if record.state == "ended"
         else (
-            "Confirm provider results for this expired batch are gone; discard the recovery record?"
+            "Confirm no `drt run` for this sync is still active, including one stalled in a "
+            "state-store call, and that provider results for this expired batch are gone; "
+            "discard the recovery record?"
         )
     )
     if not confirm_destructive(question, yes):

@@ -100,12 +100,15 @@ extraction or any AI provider call.
 
 Delivery is at-least-once into the keyed target. A crash after a destination
 write, or a lease expiring during a long load, may replay a result; the
-allowlisted keyed upsert/merge target makes that replay converge. The `ended`
-sidecar is marked `applied` and cleaned only after every successful AI result
-has been delivered by the destination. Any destination failure keeps the paid
-batch pending, regardless of `on_error: skip` or `on_error: fail`; the watermark
-does not advance. The next run resumes that same provider batch and does not
-submit a new paid batch.
+allowlisted keyed upsert/merge target makes that replay converge. After a lost
+lease, delivery is still at-least-once: drt records the returned destination
+result before surfacing the lease error, but leaves the provider batch
+replayable. A hung state-store call can stall the run while that result is being
+persisted. The `ended` sidecar is marked `applied` and cleaned only after every
+successful AI result has been delivered by the destination. Any destination
+failure keeps the paid batch pending, regardless of `on_error: skip` or
+`on_error: fail`; the watermark does not advance. The next run resumes that
+same provider batch and does not submit a new paid batch.
 
 #### Batch recovery
 
@@ -117,9 +120,12 @@ submit a new paid batch.
   call Anthropic or inspect it automatically; do not delete the record by hand.
 - **Permanently failing destination rows:** rerun to retry delivery of the same
   paid results. If the provider batch is terminal and the rows are intentionally
-  being abandoned, use `drt ai-batch discard <sync> --yes`; it scrubs the
-  recovery manifest and permits a future run to start fresh. It refuses active
-  or ambiguous submissions. Expired results require the same confirmation.
+  being abandoned, first confirm that no `drt run` for the sync is still active,
+  including one stalled in a state-store call. Only then use `drt ai-batch
+  discard <sync> --yes`; it scrubs the recovery manifest and permits a future
+  run to start fresh. It refuses active or ambiguous submissions. Expired
+  results require the same operator confirmation; an expired lease alone does
+  not prove that a run has stopped.
 
 `drt ai-batch status` prints only bounded state, batch ID, timestamps, counts,
 and next-action guidance; it never prints keys, prompts, or row values.
