@@ -1,4 +1,4 @@
-"""Tests for the fail-closed run-level narrative boundary and pure engine seam."""
+"""Tests for the bounded run-level narrative lifecycle and pure engine seam."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from drt.engine.narrative import (
     materialize_narrative_snapshot,
     serialized_ai_request_bytes,
 )
+from drt.engine.narrative_artifact import write_narrative_artifact
 from drt.engine.sync import _accumulate_result, run_sync
 from drt.sources.duckdb import DuckDBSource
 
@@ -180,6 +181,15 @@ def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
         _sync(max_rows=True)
     with pytest.raises(ValueError, match="max_rows"):
         _sync(max_rows=MAX_NARRATIVE_ROWS + 1)
+    with pytest.raises(ValueError, match="only prepared_rows"):
+        _sync(input="row_ai_outputs")
+    with pytest.raises(ValueError, match="only run_artifact"):
+        _sync(
+            delivery={
+                "type": "slack",
+                "path": "narratives/{sync_name}/{sync_run_id}.json",
+            }
+        )
 
 
 @pytest.mark.parametrize(
@@ -256,7 +266,7 @@ def test_narrative_validates_safe_prompt_file_and_artifact_path(tmp_path: Path) 
                 "path": "narratives/{sync_name}.json",
             }
         )
-    with pytest.raises(ValueError, match="must name a \.json artifact"):
+    with pytest.raises(ValueError, match=r"must name a \.json artifact"):
         _sync(
             delivery={
                 "type": "run_artifact",
@@ -297,6 +307,120 @@ def test_narrative_run_fails_before_extraction_or_provider_call(tmp_path: Path) 
 
     assert source.extract_calls == 0
     assert client.generated == 0
+
+
+def test_narrative_run_executes_after_load_and_writes_only_the_artifact(tmp_path: Path) -> None:
+    sync = _sync(
+        order_by=["id"],
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    sync.sync.mask = {"email": "redact"}
+    source = _RowsSource(
+        [
+            {"id": 2, "email": "two@example.com"},
+            {"id": 1, "email": "one@example.com"},
+        ]
+    )
+    chunk_output = {"observations": ["masked"], "source_refs": ["chunk:0"]}
+    client = _NarrativeSequenceClient(
+        [
+            AiOutcome("success", output=chunk_output),
+            AiOutcome("success", output={"narrative": "A bounded summary."}),
+        ]
+    )
+
+    result = run_sync(
+        sync,
+        source,
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="sync-run-1",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    artifact = tmp_path / "narratives" / "narrative" / "sync-run-1.json"
+    payload = json.loads(artifact.read_text())
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "delivered"
+    assert result.ai_narrative["artifact_path"] == "narratives/narrative/sync-run-1.json"
+    assert payload["output"] == {"narrative": "A bounded summary."}
+    assert "one@example.com" not in json.dumps(payload)
+    assert "two@example.com" not in json.dumps(payload)
+    assert "one@example.com" not in client.requests[0].prompt
+    assert "two@example.com" not in client.requests[0].prompt
+    assert "[REDACTED]" in client.requests[0].prompt
+    assert client.generated == 2
+    assert source.extract_calls == 1
+
+
+def test_narrative_skips_incomplete_destination_run_without_provider_call(tmp_path: Path) -> None:
+    class _FailedDestination(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del records, config, sync_options
+            return SyncResult(failed=1)
+
+    sync = _sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        }
+    )
+    client = _NarrativeSequenceClient([])
+    result = run_sync(
+        sync,
+        _Source(),
+        _FailedDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="sync-run-2",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["reason"] == "incomplete_run"
+    assert client.generated == 0
+    assert not (tmp_path / "narratives").exists()
+
+
+def test_narrative_delivery_unknown_is_not_retried(tmp_path: Path) -> None:
+    sync = _sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        }
+    )
+    client = _NarrativeSequenceClient(
+        [AiOutcome("delivery_unknown", error_category="delivery_unknown")]
+    )
+    result = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="sync-run-3",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
+    assert client.generated == 1
+    assert not (tmp_path / "narratives").exists()
 
 
 def test_narrative_capability_is_additive_to_the_ai_client_protocol() -> None:

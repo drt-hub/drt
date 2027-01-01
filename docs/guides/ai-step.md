@@ -145,7 +145,8 @@ output, delivery-unknown, and exhausted retries from the HTTP providers
 (`anthropic`, `gemini`, `openai`, and `openai_compatible`). Configuration,
 authentication (including provider HTTP 401/403), `max_rows`, and
 `max_input_tokens` errors remain fatal. The option is rejected for
-`mode: batch`, for the currently non-executable run-level `narrative`, and for
+`mode: batch`, for run-level `narrative` (which has its separate artifact
+failure policy), and for
 `provider: claude_code`; Claude Code process exits, expired or missing login,
 missing binary, and workspace/setup failures cannot be distinguished safely
 from an ambiguous invocation. Plan and `drt plan --generate-ai` continue to
@@ -458,10 +459,10 @@ table. A column whose type cannot hold the value fails at write time, after the
 model has been called. Before a large run, try one row with
 `drt run --select <sync> --limit 1`.
 
-### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
+### Run-level narrative snapshot, chunk/reduce, and artifact execution (ADR 0032)
 
-`sync.ai.narrative` is currently a snapshot-and-plan capability only. A
-read-only `drt run --dry-run` or `drt plan` performs one source extraction,
+`sync.ai.narrative` uses one run-scoped post-mask snapshot. A
+`drt run --dry-run` or `drt plan` performs one source extraction,
 applies the normal lookup/computed-field/mapping/mask order, and materializes
 the bounded post-mask rows in process memory. It then canonicalizes the rows in
 the configured `order_by` order (using `snapshot_key` as an explicit tie
@@ -470,18 +471,19 @@ digest. Source arrival order is never used. Missing order fields and duplicate
 order keys fail closed.
 
 The snapshot metadata is safe to include in dry-run output, plan JSON and run
-results; raw rows, prompts and model output are not included. Slice 3 adds a
-pure, provider-neutral chunk/reduce request-plan seam for tests and future
-lifecycle wiring. It partitions the in-memory post-mask snapshot by bounded
-row count, serialized bytes and provider token estimates, reserves the complete
-call/input/output budget before generation, and validates both bounded chunk
-outputs and the configured final schema. It has no state, destination, artifact,
-retry, or lifecycle behavior. No provider client is called by dry-run, and a
-real `drt run` still refuses before source extraction; narrative generation and
-delivery remain later ADR 0032 slices. Data-dependent templates can render a
-larger final request after real chunk outputs are available; drt refuses that
-final call when it exceeds the size reserved during planning, even if chunk
-calls have already been spent.
+results; raw rows and prompts are not included. The chunk/reduce plan
+partitions by bounded row count, serialized bytes and provider token estimates,
+reserves the complete call/input/output budget before generation, and validates
+both bounded chunk outputs and the configured final schema. On a real `drt run`,
+generation happens only after the destination has finalized a complete,
+failure-free run. The only supported delivery is an explicit `run_artifact`
+path such as `narratives/{sync_name}/{sync_run_id}.json`; the artifact contains
+the validated output and bounded metadata, never the prompt, input rows, chunk
+summaries, credentials or raw provider errors. `on_error: skip` leaves the
+table run successful and records a bounded warning; `on_error: fail` records a
+partial/failed run and does not advance its watermark. `skip_unchanged`,
+destination-row delivery, Slack/alert delivery, Claude Code, and batch mode are
+not supported yet. A delivery-unknown provider outcome is not retried.
 
 ### Repository prompt files
 
@@ -1185,16 +1187,16 @@ writes one prose result per aggregate row.
 This recipe does not make the numbers trustworthy merely by putting them in
 the prompt. The model can still misstate a number in its explanation, so keep
 the SQL fields as the source of truth and treat the prose as a lossy summary.
-There is also no built-in run-level narrative over an arbitrary collection of
-rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
-budgeting, caching, and delivery lifecycle.
+The run-level narrative below is a separate, explicitly delivered capability;
+it does not turn per-row AI into an arbitrary collection-wide prompt. ADR 0032
+keeps its aggregation, budgeting, caching and delivery boundaries distinct.
 
-## Run-level narrative configuration (v1.6, configuration only)
+## Run-level narrative configuration (v1.6, artifact execution)
 
-ADR 0032 defines a separate run-level narrative boundary. PR 1 accepts the
-configuration but does not execute it yet. A configured narrative therefore
-fails closed before source extraction and before any provider call; use the
-ordinary aggregate-row recipe above for an executable narrative today.
+ADR 0032 defines a separate run-level narrative boundary. `drt run` executes
+the bounded artifact slice when `delivery.type: run_artifact` is configured.
+Dry-run and plan remain provider-free; use the ordinary aggregate-row recipe
+when a narrative should be written as a normal destination row instead.
 
 The accepted shape is intentionally bounded and explicit:
 
@@ -1222,7 +1224,7 @@ sync:
       max_input_tokens: 100000
       max_output_tokens: 512
       max_total_output_tokens: 25600
-      skip_unchanged: true
+      skip_unchanged: false # narrative sidecar caching is not supported yet
       key: weekly-segment-distribution
       on_error: skip
       delivery:
@@ -1230,7 +1232,7 @@ sync:
         path: narratives/{sync_name}/{sync_run_id}.json
 ```
 
-Only `input: prepared_rows` and `delivery.type: run_artifact` are accepted in
+Only `input: prepared_rows` and `delivery.type: run_artifact` are executable in
 this slice. The prompt source must be exactly one inline Jinja template or a
 bounded UTF-8 project-relative `prompt_file`; absolute paths, URIs, traversal,
 symlinks, interpolation in file paths, and credential-like artifact paths are
@@ -1238,11 +1240,11 @@ rejected. `order_by` or `snapshot_key` is required so later execution cannot
 rely on source arrival order. Artifact paths must include both run-scoped
 placeholders and end in `.json`.
 
-`row_ai_outputs`, dynamic retrieval, remote prompts, additional destinations,
-and narrative execution are not part of PR 1. The additive
-`NarrativeCapableAiClient` seam is present for the later chunk/reduce lifecycle;
-the frozen `Source`, `Destination`, `StateManager`, and existing `AiClient`
-Protocol surfaces remain unchanged.
+`row_ai_outputs`, dynamic retrieval, remote prompts, destination rows, Slack or
+alert delivery, narrative caching, and batch mode are not supported yet. The
+additive `NarrativeCapableAiClient` seam leaves the frozen `Source`,
+`Destination`, `StateManager`, and existing `AiClient` Protocol surfaces
+unchanged.
 
 ## Google Gemini provider
 

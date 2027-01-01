@@ -106,6 +106,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact-replay sidecar; batch, narrative, live providers, MCP and new storage
   backends remain out of scope.
 
+- **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
+  one post-mask snapshot, waits for complete destination finalization, reserves
+  all chunk/reduce budgets before provider generation, validates every response,
+  and atomically writes only the configured run artifact. Optional narrative
+  failures skip safely; required failures do not advance the watermark. Prompts,
+  input rows, chunk summaries, outputs in ordinary results, credentials and raw
+  provider errors remain out of logs/artifacts outside the explicit narrative
+  output. Narrative caching, destination-row/Slack/alert delivery, batch mode
+  and Claude Code remain unsupported.
+
 ## [1.5.1] - 2027-01-01
 
 - **CLI-only labelled AI prompt comparison** ([#1583](https://github.com/drt-hub/drt/pull/1583), issue [#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.

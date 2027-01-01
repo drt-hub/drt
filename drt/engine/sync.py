@@ -125,7 +125,10 @@ from drt.engine.masking import apply_mask
 from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
 from drt.engine.narrative import (
     MAX_NARRATIVE_SNAPSHOT_BYTES,
+    NarrativeEngineError,
+    build_narrative_request_plan,
     canonical_narrative_row_bytes,
+    execute_narrative_request_plan,
     materialize_narrative_snapshot,
 )
 from drt.engine.observer import (
@@ -2041,6 +2044,7 @@ def run_sync(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_entry_point: str = "library",
@@ -2551,6 +2555,7 @@ def run_sync(
                         ai_batch=ai_batch,
                         ai_batch_clock=ai_batch_clock,
                         ai_batch_sleep=ai_batch_sleep,
+                        narrative_artifact_writer=narrative_artifact_writer,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
                         cache_warning_reporter=cache_warning_reporter,
@@ -2590,6 +2595,7 @@ def run_sync(
                     ai_batch=ai_batch,
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
+                    narrative_artifact_writer=narrative_artifact_writer,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                     generate_ai=generate_ai,
@@ -3026,6 +3032,7 @@ def _run_backfill_body(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     generate_ai: bool = False,
@@ -3263,6 +3270,7 @@ def _run_backfill_body(
                     ai_parent_context=ai_parent_context,
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
+                    narrative_artifact_writer=narrative_artifact_writer,
                     cache_warning_reporter=cache_warning_reporter,
                 )
             except BaseException as exc:
@@ -3707,6 +3715,7 @@ def _run_sync_body(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     generate_ai: bool = False,
@@ -4122,7 +4131,9 @@ def _run_sync_body(
         if ai_config.narrative is None:
             input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
             ai_adapter = ai_client or get_ai_client(ai_config)
-        if ai_config.narrative is None and allow_ai_execution and (not dry_run or generate_ai):
+        elif allow_ai_execution and not dry_run:
+            ai_adapter = ai_client or get_ai_client(ai_config)
+        if ai_adapter is not None and allow_ai_execution and (not dry_run or generate_ai):
             ensure_available = getattr(ai_adapter, "ensure_available", None)
             if callable(ensure_available):
                 ensure_available(ai_config)
@@ -4213,6 +4224,7 @@ def _run_sync_body(
                     narrative_config.prompt_file,
                     expected=narrative_config._prompt_file_info,
                 )
+                narrative_config._prompt_file_info = narrative_prompt_file_info
                 ai_prompt_metadata = narrative_prompt_file_info.metadata
             elif ai_config.prompt_file is not None:
                 ai_prompt_file_info = load_prompt_file(
@@ -4311,9 +4323,7 @@ def _run_sync_body(
         # one-record-at-a-time in that mode so a large source batch cannot be
         # materialized before the next row trips the narrative guard.
         narrative_batch_size = (
-            1
-            if ai_config is not None and ai_config.narrative is not None and dry_run
-            else sync.sync.batch_size
+            1 if ai_config is not None and ai_config.narrative is not None else sync.sync.batch_size
         )
         for record_batch in batch(records_iter, narrative_batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
@@ -4564,7 +4574,7 @@ def _run_sync_body(
             batch_ai_provenance: list[AiProvenance | None] = [None] * len(record_batch)
             batch_ai_failed_flags: list[bool] = [False] * len(record_batch)
 
-            if ai_config is not None and ai_config.narrative is not None and dry_run:
+            if ai_config is not None and ai_config.narrative is not None:
                 for record in record_batch:
                     if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
                         raise ValueError(
@@ -4593,7 +4603,12 @@ def _run_sync_body(
             # the destination write.  A failed row is sent to the existing
             # observer/DLQ path with only a stable reference and category; its
             # prompt and model output never enter a result or dead letter.
-            if ai_config is not None and (not dry_run or generate_ai) and not exact:
+            if (
+                ai_config is not None
+                and ai_config.narrative is None
+                and (not dry_run or generate_ai)
+                and not exact
+            ):
                 assert ai_adapter is not None
                 if ai_config.mode == "batch":
                     # Rows are only collected here. Nothing is durable, submitted or
@@ -5534,6 +5549,96 @@ def _run_sync_body(
     ):
         snapshot = materialize_narrative_snapshot(narrative_snapshot_records, ai_config.narrative)
         total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
+
+    # Run-level narrative generation is deliberately after every destination
+    # finalization and post-load hook. The in-process snapshot is the same
+    # post-mask data that was loaded; no second source extraction is allowed.
+    if (
+        ai_config is not None
+        and ai_config.narrative is not None
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        and not total_result.interrupted
+        and total_result.failed == 0
+        and getattr(total_result, "_stream_consumed", True)
+    ):
+        narrative_config = ai_config.narrative
+        try:
+            assert ai_adapter is not None
+            snapshot = materialize_narrative_snapshot(narrative_snapshot_records, narrative_config)
+            plan = build_narrative_request_plan(snapshot, sync, ai_adapter)
+            narrative_execution = execute_narrative_request_plan(plan, sync, ai_adapter)
+            if narrative_artifact_writer is None:
+                raise NarrativeEngineError(
+                    "sync.ai.narrative artifact delivery is available only through drt run."
+                )
+            artifact_path = narrative_artifact_writer(
+                project_dir,
+                sync_name=sync.name,
+                sync_run_id=total_result.sync_run_id or new_correlation_id(),
+                ai_provider=ai_config.provider,
+                ai_model=ai_config.model,
+                narrative=narrative_config,
+                snapshot=snapshot,
+                plan=plan,
+                execution=narrative_execution,
+            )
+            total_result.ai_narrative = {
+                "status": "delivered",
+                "input": narrative_config.input,
+                "row_count": snapshot.row_count,
+                "digest": snapshot.digest,
+                "order_by": list(snapshot.order_by),
+                "snapshot_key": snapshot.snapshot_key,
+                "delivery": "run_artifact",
+                "artifact_path": artifact_path,
+                "provider_calls": narrative_execution.calls,
+                "generation": "validated",
+                "budget": {
+                    "rows": plan.reservation.rows,
+                    "chunks": plan.reservation.chunks,
+                    "calls": plan.reservation.calls,
+                    "input_tokens": plan.reservation.input_tokens,
+                    "output_tokens": plan.reservation.output_tokens,
+                },
+            }
+        except NarrativeEngineError as exc:
+            reason = str(exc)
+            total_result.ai_narrative = {
+                "status": "failed" if narrative_config.on_error == "fail" else "skipped",
+                "delivery": "run_artifact",
+                "provider_calls": 0,
+                "generation": "unavailable",
+            }
+            if narrative_config.on_error == "fail":
+                total_result.failed += 1
+                total_result.errors.append(f"sync.ai.narrative failed: {reason}")
+                new_cursor_value = durable_cursor_value
+            else:
+                total_result.warnings.append(f"sync.ai.narrative skipped: {reason}")
+        except Exception:  # noqa: BLE001 - never expose provider or filesystem text
+            total_result.ai_narrative = {
+                "status": "failed" if narrative_config.on_error == "fail" else "skipped",
+                "delivery": "run_artifact",
+                "provider_calls": 0,
+                "generation": "unavailable",
+            }
+            safe_message = "sync.ai.narrative encountered an unexpected bounded failure."
+            if narrative_config.on_error == "fail":
+                total_result.failed += 1
+                total_result.errors.append(safe_message)
+                new_cursor_value = durable_cursor_value
+            else:
+                total_result.warnings.append(safe_message)
+    elif ai_config is not None and ai_config.narrative is not None and not dry_run:
+        total_result.ai_narrative = {
+            "status": "skipped",
+            "delivery": "run_artifact",
+            "provider_calls": 0,
+            "generation": "unavailable",
+            "reason": "incomplete_run",
+        }
 
     # Promote this run's snapshot to be the next diff's baseline (#755) —
     # only after a run with zero row failures across extraction and any

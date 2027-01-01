@@ -69,6 +69,10 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
   for Slack, Discord, Teams, SMTP email, and Twilio template destinations. It
   cannot be combined with `output_columns` or `deliver_if`; review the
   `ai_rows_delivered_without_ai` counter in the result.
+- A run-level narrative is different from per-row AI: it is provider-free in
+  plan/dry-run, executes only after a complete successful `drt run`, and writes
+  only the explicit `run_artifact`. Check its budgets and `on_error` policy;
+  cache sidecars and destination-row/Slack delivery are not supported yet.
 - `skip_unchanged` cache read/write failures do not fail the run. They produce
   one bounded warning per operation and the run continues without cache
   support. AI provenance columns (`ai_provider`, `ai_model`,

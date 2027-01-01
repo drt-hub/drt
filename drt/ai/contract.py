@@ -160,11 +160,12 @@ class BatchCapableAiClient(AiClient, Protocol):
 
 @runtime_checkable
 class NarrativeCapableAiClient(AiClient, Protocol):
-    """Optional capability for the future run-level narrative lifecycle.
+    """Optional capability for the run-level narrative lifecycle.
 
     The seam is additive to the frozen ``AiClient`` contract. No current
-    provider advertises it and narrative execution remains fail-closed until
-    the snapshot, reduction, delivery and replay lifecycle is implemented.
+    provider advertises it. The current lifecycle uses this additive seam for
+    the explicit run-artifact target; other narrative delivery targets remain
+    fail-closed.
     """
 
     def render_narrative_request(
@@ -238,10 +239,12 @@ def ensure_ai_execution_allowed(
     if ai.narrative is not None:
         if dry_run:
             return
-        raise ValueError(
-            "sync.ai.narrative execution is not implemented yet; no source extraction or "
-            "provider call was made."
-        )
+        if getattr(ai.narrative, "delivery", None) is None:
+            raise ValueError(
+                "sync.ai.narrative execution is not implemented yet without an explicit "
+                "run_artifact delivery; destination-row and Slack delivery are not supported yet."
+            )
+        return
     if entrypoint == "plan" and allow_plan_generation:
         if ai.mode != "realtime":
             raise ValueError(

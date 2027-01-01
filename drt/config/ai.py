@@ -221,12 +221,22 @@ class AiContextBlock(BaseModel):
 
 
 class NarrativeDeliveryConfig(BaseModel):
-    """Explicit delivery target for a future run-level narrative."""
+    """Explicit delivery target for a run-level narrative artifact."""
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["run_artifact"]
     path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unsupported_delivery(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("type") not in (None, "run_artifact"):
+            raise ValueError(
+                "sync.ai.narrative.delivery type is not supported yet; "
+                "only run_artifact delivery is available."
+            )
+        return value
 
     @field_validator("path")
     @classmethod
@@ -299,6 +309,10 @@ class AiNarrativeConfig(BaseModel):
     def _require_one_prompt_source(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        if value.get("input") not in (None, "prepared_rows"):
+            raise ValueError(
+                "sync.ai.narrative.input is not supported yet; only prepared_rows is available."
+            )
         has_prompt = value.get("prompt") is not None
         has_prompt_file = value.get("prompt_file") is not None
         if has_prompt == has_prompt_file:
@@ -404,9 +418,9 @@ class AiConfig(BaseModel):
         "anthropic"
     )
     mode: Literal["realtime", "batch"] = "realtime"
-    # A failed row normally fails the sync / reaches the DLQ.  The opt-in
+    # A failed row normally fails the sync / reaches the DLQ. The opt-in
     # degradation is deliberately realtime-only: async batch recovery has a
-    # separate durable lifecycle and narrative execution is not implemented.
+    # separate durable lifecycle and narrative execution is artifact-only.
     on_failure: Literal["error", "deliver_without_ai"] = Field(
         default="error",
         description=(
@@ -579,6 +593,27 @@ class AiConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
         validate_ai_on_failure_config(self)
+        if self.narrative is not None:
+            if self.provider == "claude_code":
+                raise ValueError(
+                    "sync.ai.narrative with provider 'claude_code' is not supported yet; "
+                    "use an API-key provider (anthropic, openai, openai_compatible, or gemini)."
+                )
+            if self.skip_unchanged:
+                raise ValueError(
+                    "sync.ai.narrative.skip_unchanged is not supported yet; "
+                    "narrative cache sidecars are a later ADR 0032 slice."
+                )
+            if self.on_failure != "error":
+                raise ValueError(
+                    "sync.ai.narrative cannot use on_failure: deliver_without_ai; "
+                    "narrative failure policy is controlled by narrative.on_error."
+                )
+            if self.output_columns:
+                raise ValueError(
+                    "sync.ai.narrative cannot use sync.ai.output_columns; "
+                    "destination-row narrative delivery is not supported yet."
+                )
         if self.deliver_if is not None:
             properties = self.output_schema.get("properties")
             required = self.output_schema.get("required")
@@ -620,6 +655,8 @@ class AiConfig(BaseModel):
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
                 "narrative execution is realtime-only in the first slice."
             )
+        if self.narrative is not None and self.provider in {"openai", "openai_compatible"}:
+            _validate_openai_schema(self.narrative.output_schema)
         if self.mode == "batch":
             if self.provider != "anthropic":
                 raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")

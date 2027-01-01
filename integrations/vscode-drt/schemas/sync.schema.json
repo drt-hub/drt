@@ -4408,7 +4408,7 @@
     },
     "NarrativeDeliveryConfig": {
       "additionalProperties": false,
-      "description": "Explicit delivery target for a future run-level narrative.",
+      "description": "Explicit delivery target for a run-level narrative artifact.",
       "properties": {
         "type": {
           "const": "run_artifact",
