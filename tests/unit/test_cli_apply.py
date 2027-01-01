@@ -935,6 +935,59 @@ def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
     assert not (project / "plan.json.payload").exists()
 
 
+def test_exact_apply_refuses_partial_ai_review_with_sealed_counts(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    _exact_plan(project, monkeypatch)
+    path = project / "plan.json"
+    document = json.loads(path.read_text())
+    document["ai"] = {
+        "realtime": {"status": "generated"},
+        "review": {"hidden": 4, "shortened": 2},
+    }
+    document["digest"] = digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
+        document["ai"],
+    )
+    document["plan_id"] = plan_id_of(
+        document["digest"], document["fingerprints"]["cursor_hash"], document["created_at"]
+    )
+    document["seal"] = seal_of(document, load_plan_key(project))
+    path.write_text(json.dumps(document))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "4 output(s) hidden" in result.output
+    assert "2 value(s) shortened/bounded" in result.output
+    assert "name" not in result.output
+    assert _writes(world) == []
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
+def test_accept_partial_review_is_rejected_without_exact_or_for_non_ai_plan(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _exact_plan(project, monkeypatch)
+
+    without_exact = runner.invoke(app, ["apply", "plan.json", "--accept-partial-review"])
+    assert without_exact.exit_code == 1
+    assert "only valid with --exact" in without_exact.output
+
+    with_exact = runner.invoke(
+        app, ["apply", "plan.json", "--exact", "--accept-partial-review", "--auto-approve"]
+    )
+    assert with_exact.exit_code == 1
+    assert "only valid for an exact replay plan with generated AI output" in with_exact.output
+    assert _writes(world) == []
+
+
 @pytest.mark.parametrize(
     ("ai_update", "match"),
     [
@@ -1238,10 +1291,11 @@ def test_output_columns_round_trip_through_plan_review_and_exact_apply(
             return SyncResult(success=len(records))
 
     _use_real_engine_with_io(monkeypatch, world, Destination())
+    long_label = "x" * 600
     monkeypatch.setattr(
         sync_module,
         "get_ai_client",
-        lambda _config: FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        lambda _config: FakeAiClient(outcome=AiOutcome("success", output={"label": long_label})),
     )
     ai = {
         "provider": "anthropic",
@@ -1278,13 +1332,24 @@ def test_output_columns_round_trip_through_plan_review_and_exact_apply(
 
     assert result.exit_code == 0, result.output
     assert "ai_label" in result.output
-    assert "safe" in result.output
-    assert "safe" not in (project / "plan.json").read_text()
+    assert long_label not in (project / "plan.json").read_text()
+    document = json.loads((project / "plan.json").read_text())
+    assert document["ai"]["review"] == {"hidden": 0, "shortened": 1}
 
-    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+    refused = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+    assert refused.exit_code == 1
+    assert "0 output(s) hidden" in refused.output
+    assert "1 value(s) shortened/bounded" in refused.output
+    assert long_label not in refused.output
+    assert loaded_rows == []
+
+    result = runner.invoke(
+        app,
+        ["apply", "plan.json", "--exact", "--accept-partial-review", "--auto-approve"],
+    )
 
     assert result.exit_code == 0, result.output
-    assert loaded_rows == [{"id": 1, "name": "a", "ai_label": "safe"}]
+    assert loaded_rows == [{"id": 1, "name": "a", "ai_label": long_label}]
 
 
 def test_generated_ai_exact_apply_refuses_configured_hooks_without_opt_in(

@@ -253,7 +253,7 @@ def test_plan_carries_only_safe_narrative_snapshot_metadata() -> None:
     assert build_plan(_diff(), **_BASE, ai_narrative=changed).digest != plan.digest
 
 
-def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
+def test_realtime_ai_review_values_are_rendered_but_only_counts_are_sealed() -> None:
     long_ai = {"label": "x" * 600}
     plan = build_plan(
         _diff(),
@@ -270,7 +270,10 @@ def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
         ],
     )
 
-    assert plan.to_dict()["ai"] == {"realtime": {"status": "generated"}}
+    assert plan.to_dict()["ai"] == {
+        "realtime": {"status": "generated"},
+        "review": {"hidden": 0, "shortened": 1},
+    }
     assert "safe" not in plan.to_json()
     assert "safe" in render_text(plan)
     assert "changed" in render_markdown(plan)
@@ -565,6 +568,7 @@ def test_ai_review_says_what_it_does_not_show() -> None:
     )
 
     assert (len(plan.ai_review), plan.ai_review_total) == (50, 53)
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 3, "shortened": 1}
     for rendered in (render_text(plan), render_markdown(plan)):
         assert "NOT SHOWN: 3 of 53 AI outputs" in rendered
         assert "SHORTENED: 1 shown value(s)" in rendered

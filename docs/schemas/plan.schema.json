@@ -25,6 +25,15 @@
           "properties": {"status": {"const": "generated"}},
           "required": ["status"],
           "type": "object"
+        },
+        "review": {
+          "additionalProperties": false,
+          "properties": {
+            "hidden": {"minimum": 0, "type": "integer"},
+            "shortened": {"minimum": 0, "type": "integer"}
+          },
+          "required": ["hidden", "shortened"],
+          "type": "object"
         }
       },
       "anyOf": [{"required": ["narrative"]}, {"required": ["realtime"]}],

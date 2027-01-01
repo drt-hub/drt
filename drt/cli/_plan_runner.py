@@ -572,6 +572,10 @@ def compute_plan_from_records(
         guards=sync.sync.guards,
         ddl=planned_ddl,
         ai_realtime={"status": "generated"} if generated_ai else None,
+        ai_review_rows=records if generated_ai else None,
+        ai_output_columns=(
+            sync.sync.ai.output_columns if generated_ai and sync.sync.ai is not None else None
+        ),
         hook_digest=hook_digest,
         hook_phases=hook_phases,
     )

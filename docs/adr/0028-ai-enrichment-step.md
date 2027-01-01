@@ -150,8 +150,13 @@ They report AI changes as unavailable/non-deterministic rather than pretending
 to produce a stable change set. `--diff` may show source-side deterministic
 changes and the AI prompt/hash decision, but it must not claim the future
 `row.ai.*` value. `drt apply --exact` cannot apply a plan containing an AI
-generation result unless a later ADR defines a captured, approved output
-artifact; Phase 1 rejects that case.
+generation result unless the captured output artifact and its review metadata
+are present. The generated-AI plan amendment below supplies that artifact. Its
+bounded human review is fail-closed: the authenticated plan records the number
+of outputs hidden beyond the 50-row review limit and values shortened/bounded
+over 500 characters, and exact apply refuses before any destination write when
+either count is non-zero unless the operator passes
+`--accept-partial-review`.
 
 `skip_unchanged` uses a stable configured row identity (the sync key, or an
 explicit AI key) and a canonical hash of the post-mask rendered prompt plus
@@ -1482,6 +1487,14 @@ reuses its validated `row.ai` result and is excluded from both spend guards;
 misses consume the guards and call the model. Both hits and newly generated
 outputs are captured in the payload so exact apply delivers the reviewed rows.
 Exact apply bypasses this cache interaction entirely.
+
+The review itself is bounded to 50 displayed outputs and 500 characters per
+displayed value. The sealed `ai.review.hidden` and `ai.review.shortened` counts
+are metadata only; no AI output value is placed in `plan.json`. Exact apply
+reports both counts without values and requires `--accept-partial-review` to
+continue when either count is non-zero. The flag is not accepted for ordinary
+apply or non-AI plans. MCP remains value-free and has no exact replay path, so
+`drt_apply` cannot use this acknowledgment to bypass the generated-AI refusal.
 
 Provider refusal, invalid/truncated/schema-invalid output, delivery-unknown
 failure, prompt failure, or a guard failure makes the plan unavailable. A

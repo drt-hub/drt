@@ -330,7 +330,9 @@ def create_server(
         approval prompt. It recomputes the plan first (mirrors ``drt apply``,
         #1217) and refuses, writing nothing, when the plan drifted, was edited,
         is older than ``max_age``, was made in another environment, or was
-        already applied. A plan is single-use.
+        already applied. A plan is single-use. MCP has no exact-replay or
+        payload-decryption path; generated-AI plans are refused and cannot
+        bypass the CLI exact-apply partial-review gate.
 
         Args:
             plan_id: The id ``drt_plan`` returned. Plans not fetched with

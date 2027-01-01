@@ -1278,5 +1278,11 @@ Destinations with `manage_table: true`, `on_schema_change` or `version_column` a
 not supported with `--generate-ai` yet. The
 source is read once, so the rows that were checked are the rows the model sees.
 
-The review prints at most 50 rows and shortens values over 500 characters. It
-says how many outputs it did not show; applying the plan delivers those too.
+The review prints at most 50 rows and shortens values over 500 characters. The
+authenticated `plan.json` records the hidden and shortened counts under
+`ai.review`, without storing the values. `drt apply --exact` refuses before any
+destination write when either count is non-zero and reports both counts without
+printing output values. An operator who accepts that incomplete review must
+pass `--accept-partial-review`; the flag is invalid without `--exact` and on a
+non-AI plan. MCP does not expose exact replay or payload decryption, so its
+`drt_apply` path cannot bypass this check.

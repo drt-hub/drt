@@ -95,7 +95,8 @@ class Plan:
     # Safe metadata only; narrative input rows never enter a plan artifact.
     ai: dict[str, Any] | None = None
     # Bounded, sensitive review values. These are rendered for text/Markdown
-    # review only and deliberately never enter the JSON artifact or its seal.
+    # review only and deliberately never enter the JSON artifact. The aggregate
+    # counts are safe metadata and are sealed in the ``ai.review`` block.
     ai_review: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # Changed rows with AI output, and how many shown values were shortened, so
     # a review can never look complete when it is not.
@@ -356,6 +357,13 @@ def build_plan(
     with a reason and no entries, never a partial one: a reviewer must not
     mistake "we could not look" for "nothing changes".
     """
+    ai_metadata: dict[str, Any] = {
+        **({"narrative": dict(ai_narrative)} if ai_narrative is not None else {}),
+        **({"realtime": dict(ai_realtime)} if ai_realtime is not None else {}),
+    }
+    if ai_realtime is not None:
+        ai_metadata["review"] = {"hidden": 0, "shortened": 0}
+
     plan = Plan(
         sync_name=sync_name,
         sync_mode=sync_mode,
@@ -376,13 +384,7 @@ def build_plan(
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
         ddl=list(ddl or []),
-        ai=(
-            {
-                **({"narrative": dict(ai_narrative)} if ai_narrative is not None else {}),
-                **({"realtime": dict(ai_realtime)} if ai_realtime is not None else {}),
-            }
-            or None
-        ),
+        ai=ai_metadata or None,
     )
 
     if not diff.supported:
@@ -488,6 +490,12 @@ def build_plan(
                     plan.ai_review_shortened += 1
                 item["output_columns"] = bounded_mapped
             plan.ai_review.append(item)
+    if ai_realtime is not None:
+        assert plan.ai is not None
+        plan.ai["review"] = {
+            "hidden": max(plan.ai_review_total - len(plan.ai_review), 0),
+            "shortened": plan.ai_review_shortened,
+        }
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
         counts = plan.summary
@@ -802,6 +810,15 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
                     "required": ["status"],
                     "additionalProperties": False,
                     "properties": {"status": {"const": "generated"}},
+                },
+                "review": {
+                    "type": "object",
+                    "required": ["hidden", "shortened"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "hidden": {"type": "integer", "minimum": 0},
+                        "shortened": {"type": "integer", "minimum": 0},
+                    },
                 },
             },
         },
