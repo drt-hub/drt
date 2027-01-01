@@ -367,9 +367,7 @@ class PipedriveDestination:
 
         result = SyncResult()
         base_url = (config.base_url or _PIPEDRIVE_API).rstrip("/")
-        known_ids = self._known_ids.setdefault(
-            (base_url, config.object, config.match_field), {}
-        )
+        known_ids = self._known_ids.setdefault((base_url, config.object, config.match_field), {})
         with httpx.Client(timeout=30.0) as client:
             api = _PipedriveApi(
                 client,
@@ -437,9 +435,7 @@ class PipedriveDestination:
         result: SyncResult,
     ) -> None:
         if config.object != "person":
-            PipedriveDestination._load_non_person(
-                api, config, policy, record, known_ids, result
-            )
+            PipedriveDestination._load_non_person(api, config, policy, record, known_ids, result)
             return
 
         term = _match_value(record.get(config.match_field))

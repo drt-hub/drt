@@ -41,13 +41,9 @@ def test_supported_objects_and_match_fields(object_type: str, match_field: str) 
     ("object_type", "match_field"),
     [("person", "title"), ("organization", "email"), ("deal", "name")],
 )
-def test_unsupported_object_match_fields_are_rejected(
-    object_type: str, match_field: str
-) -> None:
+def test_unsupported_object_match_fields_are_rejected(object_type: str, match_field: str) -> None:
     with pytest.raises(ValidationError, match="not supported"):
-        PipedriveDestinationConfig(
-            type="pipedrive", object=object_type, match_field=match_field
-        )
+        PipedriveDestinationConfig(type="pipedrive", object=object_type, match_field=match_field)
 
 
 def test_parses_from_a_sync_dict() -> None:
