@@ -361,6 +361,75 @@ def test_anthropic_batch_engine_uses_masked_rows_and_duckdb(
     assert "raw-secret" not in json.dumps(payload)
 
 
+def test_anthropic_batch_engine_writes_nullable_ai_provenance_columns(tmp_path: Path) -> None:
+    database = tmp_path / "batch-provenance.duckdb"
+    connection = duckdb.connect(str(database))
+    try:
+        connection.execute(
+            "CREATE TABLE users ("
+            "id INTEGER PRIMARY KEY, secret VARCHAR, ai JSON, "
+            "ai_provider VARCHAR, ai_model VARCHAR, ai_template_hash VARCHAR, "
+            "ai_generated_at VARCHAR)"
+        )
+    finally:
+        connection.close()
+
+    sync = _incremental_sync(
+        database,
+        metadata_columns={
+            "ai_provider": "ai_provider",
+            "ai_model": "ai_model",
+            "ai_template_hash": "ai_template_hash",
+            "ai_generated_at": "ai_generated_at",
+        },
+    )
+    handler, _ = _batch_handler([])
+    _run_recovery_case(tmp_path, sync, _adapter(handler), rows=[{"id": 1, "secret": "one"}])
+
+    connection = duckdb.connect(str(database))
+    try:
+        row = connection.execute(
+            "SELECT ai_provider, ai_model, ai_template_hash, ai_generated_at FROM users"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row[0] == "anthropic"
+    assert row[1] is None
+    assert isinstance(row[2], str) and len(row[2]) == 64
+    assert isinstance(row[3], str)
+
+
+def test_legacy_metadata_columns_preserve_origin_main_batch_fingerprint() -> None:
+    sync = _incremental_sync(Path("users.duckdb"), metadata_columns={"synced_at": "synced_at"})
+    assert sync.sync.ai is not None
+    scope = batch_delivery_scope(sync)
+    assert scope["sync"]["metadata_columns"] == {
+        "synced_at": "synced_at",
+        "run_id": None,
+        "sync_name": None,
+    }
+    assert (
+        sync_module.batch_config_fingerprint(sync.sync.ai, delivery_scope=scope)
+        == "13ece5723a09f600d5b1ecbe26f929586047869da20ae625c77fd7314998f841"
+    )
+
+
+def test_changed_metadata_target_is_rejected_while_batch_is_pending(tmp_path: Path) -> None:
+    database = tmp_path / "changed-metadata.duckdb"
+    _prepare_database(database)
+    clock = [datetime(2000, 1, 1, tzinfo=timezone.utc)]
+    handler, counts = _batch_handler([], crash_on_first_poll=True)
+    sync = _incremental_sync(database, metadata_columns={"ai_model": "ai_model"})
+    with pytest.raises(_Killed):
+        _run_recovery_case(tmp_path, sync, _adapter(handler), clock=lambda: clock[0])
+    clock[0] += timedelta(seconds=301)
+
+    changed = _incremental_sync(database, metadata_columns={"ai_model": "different_ai_model"})
+    with pytest.raises(AiBatchFingerprintMismatchError, match="different configuration"):
+        _run_recovery_case(tmp_path, changed, _adapter(handler), clock=lambda: clock[0])
+    assert counts["post"] == 1
+
+
 def _prepare_database(path: Path) -> None:
     connection = duckdb.connect(str(path))
     try:

@@ -373,6 +373,12 @@ def run_sync(
         "failed": result.failed,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
     }
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
+    if getattr(result, "ai_rows_delivered_without_ai", 0):
+        response["ai_rows_delivered_without_ai"] = result.ai_rows_delivered_without_ai
+    if result.warnings:
+        response["warnings"] = list(result.warnings)
     if result.ddl:
         response["ddl"] = result.ddl
     if result.hook_outcomes:

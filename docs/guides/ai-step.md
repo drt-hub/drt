@@ -1,5 +1,12 @@
 # AI enrichment step (`sync.ai`)
 
+> New here? Start with the [AI step quickstart](ai-step-quickstart.md), then
+> return here for the full configuration and provider behavior reference.
+>
+> If output must be reviewed before it reaches a downstream table, use the
+> [warehouse approval recipe](ai-warehouse-approval.md), which separates the
+> enrichment sync from the approved delivery sync.
+
 Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run applies `sync.mask` to source fields before rendering the prompt, then renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
@@ -17,6 +24,158 @@ configured state's atomic AI sidecar.
 
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
+
+### Tune a realtime step with `drt ai-preview`
+
+Use the explicit, spend-bearing CLI command when tuning a prompt or
+`output_schema`:
+
+```bash
+drt ai-preview classify_users --rows 5
+drt ai-preview classify_users --rows 3 --output json
+```
+
+`claude_code` is not supported by `ai-preview`, because its output cannot be capped per call.
+
+`--rows` limits model calls, not the source read: the sync's query is sent to the
+source as written. On a warehouse that bills by data scanned, such as BigQuery, a
+three-row preview can cost the same query as a full run. Point the sync at a small
+or partition-filtered model while tuning.
+
+The default sample is 5 rows and the hard maximum is 20. `--rows` caps model
+calls and rows read from the returned result. Each selected row gets exactly
+one provider attempt; preview never retries, even when the sync retry policy
+allows retries. It does not add a SQL limit: the source query still runs as it
+would for `drt run`, so a warehouse may scan and bill the full query.
+Destination lookup tables are read as they are for `drt run`. The command
+accepts only `sync.ai.mode: realtime`; it rejects batch mode and
+`sync.ai.narrative` before reading the source or calling a provider.
+It uses the real row order:
+
+```text
+lookups → computed_fields → field_mappings → sync.mask → prompt → model → row.ai
+```
+
+This means values added by a destination lookup and values renamed by a field
+mapping are available to the prompt, while configured masked values remain
+masked. The command preflights the selected rows before the first generation,
+enforces `sync.ai.max_rows` and `sync.ai.max_input_tokens`, and sends the
+configured `sync.ai.max_output_tokens` on every request. Provider output is
+validated against `sync.ai.output_schema`.
+
+Preview output is terminal-only: text mode renders a small table and
+`--output json` renders one JSON object. Prompts, source rows and model output
+are not logged or persisted. The command never calls a destination load or
+finalizer, state/watermark/AI sidecar, DLQ, or history write, and it runs no
+hooks. It does read the source and any destination lookup tables, and those
+reads can still incur the normal warehouse/database cost. For cursor-based
+incremental syncs it reads the existing watermark and applies the same
+filtering as `drt run`; it never writes the watermark. Incremental snapshot-diff
+and windowed-backfill modes are refused because their normal run lifecycle
+cannot be reproduced cleanly by this command.
+
+This is intentionally a CLI-only gap. It is not exposed through MCP because
+it performs explicit model generation and displays potentially sensitive
+output directly to the operator who opted in.
+
+### Compare prompt versions with `drt ai-compare`
+
+Use labelled examples to compare prompt files without reading the sync source:
+
+```bash
+drt ai-compare classify_users \
+  --examples eval/examples.yml \
+  --version baseline=prompts/classify-v1.j2 \
+  --version candidate=prompts/classify-v2.j2 \
+  --value-field label \
+  --output json
+```
+
+The examples file is versioned and strict; unknown fields are rejected:
+
+```yaml
+version: 1
+examples:
+  - id: first                  # optional and never printed
+    input: {name: Ada}
+    expected: "person"
+```
+
+`input` is prepared like an AI source row before it is rendered as `row`: pure
+`computed_fields`, `field_mappings`, and `sync.mask` transformations are applied
+in that order. Destination lookups are not read by this source-free command.
+`--value-field` must name a non-null string property in
+`sync.ai.output_schema`, optionally with a string-only `enum`. Matching uses
+exact string equality. The command reports only total, correct, and incorrect
+counts per prompt version and expected value; it never prints inputs, prompts,
+predictions, example IDs, or provider error text.
+
+Every version receives the complete examples file. The row hard maximum (20)
+still limits the examples file, while `sync.ai.max_rows` limits the total
+provider calls across all examples and versions (`examples × prompt versions`).
+`sync.ai.max_input_tokens` likewise limits the aggregate estimated input tokens
+across all versions. Both guards are checked before the first generation;
+examples are never truncated. Configured `sync.ai.max_output_tokens` is checked
+per response. Each row gets one provider attempt with no retries. Only realtime
+API providers are supported; batch mode and `claude_code` are refused. The
+command refuses `sync.ai.output_columns` and `sync.ai.deliver_if`, because those
+options describe destination delivery rather than comparison. It never reads the source, writes a destination, state, cache, history,
+DLQ, or run result.
+## Delivering a row when AI fails
+
+The default is fail-closed:
+
+```yaml
+sync:
+  ai:
+    on_failure: error # default; refusal, invalid output/truncation,
+                      # delivery-unknown, and exhausted provider retries fail the row
+```
+
+Realtime `drt run` can opt into delivery without model output:
+
+```yaml
+sync:
+  ai:
+    on_failure: deliver_without_ai
+```
+
+Only row-level model outcomes are degradable: refusal, invalid or truncated
+output, delivery-unknown, and exhausted retries from the HTTP providers
+(`anthropic`, `gemini`, `openai`, and `openai_compatible`). Configuration,
+authentication (including provider HTTP 401/403), `max_rows`, and
+`max_input_tokens` errors remain fatal. The option is rejected for
+`mode: batch`, for the currently non-executable run-level `narrative`, and for
+`provider: claude_code`; Claude Code process exits, expired or missing login,
+missing binary, and workspace/setup failures cannot be distinguished safely
+from an ambiguous invocation. Plan and `drt plan --generate-ai` continue to
+fail closed.
+
+With `on_failure: error` (the default), successful destination records are
+unchanged by the AI failure policy: drt never adds `ai_failed` or another
+synthetic field. `deliver_without_ai` is a configuration error unless the
+destination type is `slack`, `discord`, `teams`, `email_smtp`, or `twilio`. Those
+five loaders build their outgoing payload from user templates only; destinations
+such as REST, SQL, storage, staged upload, and SendGrid copy raw record fields
+or otherwise have a non-template payload shape and are rejected. Slack,
+Discord, and Teams must set `destination.message_template` explicitly because
+their default sends the raw row.
+
+For an allowed destination, every delivered row has the same synthetic shape:
+successful rows carry `row.ai` plus `row.ai_failed == false`; degraded rows
+carry `row.ai` with every top-level `output_schema` property set to `null` plus
+`row.ai_failed == true`. These keys are always available to the destination
+templates, so no template-reference detection or per-field allowlist is
+needed. DLQ records strip both synthetic keys before persistence and replay;
+they are never sent with the AI-only shape into another destination.
+
+The run result and CLI summary include the additive counter
+`ai_rows_delivered_without_ai`. A destination failure for such a row is an
+ordinary destination failure. Failed model rows are never written to the
+`skip_unchanged` cache. With an incremental sync, a row delivered without AI
+is considered delivered and is **not retried** merely because its model call
+failed; use the normal source/destination replay mechanisms if a later model
+attempt is required.
 
 Before any AI provider call, drt checks each configured `sync.mask` field on
 the first non-empty batch after destination lookups, `computed_fields`, and
@@ -444,6 +603,64 @@ After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
 
+Cache storage is best-effort. If a cache read or write raises an exception, drt
+treats the read as a miss or continues after the write, emits one bounded
+warning for that operation in the run result/logs, and carries on without cache
+support. The warning names only the sync, operation (`read` or `write`), and
+exception class; the exception text and cached/model data are not exposed.
+
+### `deliver_if` (owner-approved first slice)
+
+Use `deliver_if` to deliver only rows whose validated per-row AI output has an
+exact value:
+
+```yaml
+sync:
+  ai:
+    prompt: 'Classify {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+      required: [segment]
+    deliver_if:
+      path: segment
+      equals: qualified
+```
+
+`path` must name a declared, required top-level property in `output_schema`.
+`equals` is one exact JSON value. The first slice intentionally has no
+expressions, comparisons, regex, AND/OR, or source-field predicates. Invalid
+shapes are configuration errors.
+
+The condition is evaluated after the provider result is schema-validated and
+attached under `row.ai`, including `skip_unchanged` cache hits. A non-matching
+row is a normal skip: it is not a failure, DLQ entry, destination input, or
+idempotency-ledger mark. A fresh non-matching result is still cached by
+`skip_unchanged`, and changing only `deliver_if` does not invalidate that cache.
+The text summary reports `AI deliver_if skipped`; JSON and `run_results.json`
+report `rows_skipped_ai_filter`.
+
+In incremental cursor mode, a filtered row may be passed by the cursor, so
+loosening the condition later does not resend rows whose cursor was already
+passed. `--limit` retains its existing behavior and never advances the
+watermark.
+
+`deliver_if` cannot be combined with `on_failure: deliver_without_ai`: a row
+whose AI call failed has no condition value to evaluate. Likewise,
+`output_columns` cannot be combined with `deliver_without_ai`, because degraded
+rows do not have safely renderable mapped values for destination templates.
+
+This slice is supported for ordinary realtime `drt run` and opted-in realtime
+MCP/serve/integration execution for providers those entry points permit. The
+experimental `claude_code` provider remains a normal-`drt run`-only path, as
+documented above. It is
+refused before extraction/provider work for mirror and replace modes, batch
+AI, dry-run, `drt plan`, `drt apply`/exact replay, backfill, and staged
+destinations. `drt retry` remains refused for `sync.ai` by the existing
+fail-closed retry behavior; it does not rerun AI or re-evaluate the condition,
+and deliver_if-filtered rows never enter the DLQ.
+
 ### OpenTelemetry metadata spans
 
 When OpenTelemetry tracing is configured, each realtime provider generation
@@ -504,11 +721,13 @@ those rows only when their destination confirmation already wrote the AI
 sidecar. A staged destination does not finalize interrupted buffers, so its
 rows are not checkpointed and are not added to that sidecar.
 
-A fatal provider error also sets a shared stop flag: workers do not start new
-provider calls after the flag is set. HTTP calls already in flight cannot be
+With `on_error: fail`, a shared stop flag prevents workers from starting new
+provider calls once they observe the flag. A worker that already passed that
+check can race with the failure and start its call anyway; at most
+`sync.ai.concurrency - 1` such calls may still be made and billed after the
+failure. For a fatal provider error, HTTP calls already in flight cannot be
 force-cancelled, so drt ignores their results and waits for at most one second
-for them to exit before returning the fatal error. Calls already sent may still
-be billed by the provider.
+for them to exit before returning the fatal error.
 
 The OpenAI API adapter follows [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [input token counting](https://developers.openai.com/api/docs/guides/token-counting), and [rate-limit](https://developers.openai.com/api/docs/guides/rate-limits) documentation. It sends Chat Completions `response_format` with `json_schema` and `strict: true`, validates the complete response against the configured schema, and rejects unsupported schema keywords before spend.
 
@@ -585,6 +804,11 @@ Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 are authoritative for the quoted behavior. drt does not send an empty
 `CLAUDE_CONFIG_DIR`, `--settings`, or `--mcp-config`, and does not claim to
 disable telemetry because no documented telemetry-disable variable was found.
+
+`claude_code` cannot be combined with `on_failure: deliver_without_ai`.
+Non-zero exits, expired or missing login, a missing binary, and workspace/setup
+failures remain fatal: no destination write is attempted and an incremental
+watermark is not advanced.
 The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not
 inherited from the parent.
 

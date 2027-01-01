@@ -138,6 +138,7 @@ Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 ### What's new in v1.5
 
 - `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the user's Anthropic API key.
+- **Start with the [AI step quickstart](docs/guides/ai-step-quickstart.md)** for a local DuckDB source and destination.
 - `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
 - Project `on_run_start` / `on_run_end` hooks run once around a normal `drt run` invocation; dry-runs skip them, and apply runs supported phases only when the entry point owner opts in. Hook templates use project vars and `DRT_VAR_*`, never per-invocation `--vars` / MCP vars.
 - DuckDB is available as a local keyed-merge destination.
@@ -486,8 +487,9 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | **v1.0.0** ✅        | **Stable Release** — Source/Destination/StateManager Protocol freeze (semver-guaranteed) · migration guide for connector/plugin authors · `Development Status :: 5 - Production/Stable` · hardening pass: `drt serve --auth oidc`, `klaviyo.backfill`, `target/drt/run_results.json` run artifact, `google_ads.cloud_project_id`, DLQ/destination-batch correctness fixes |
 | **v1.1.0** ✅        | **Warehouse parity** — managed tables · warehouse-backed state/history/DLQ · diff-based incremental · `replace`/`mirror` and `mirror.strategy: diff` across Snowflake, Databricks and BigQuery |
 | **v1.2.0** ✅        | **Reviewable syncs** — `drt plan` / `drt apply` (a saved, redacted change set; apply only if the world still matches) · change guards (`max_deletes` / `max_delete_pct`) at plan, apply and run on every mirror/replace destination · `write_policy: fill_empty` · CI PR review loop (`deploy github-actions --with-plan`) · MCP `drt_plan` / `drt_apply` with human approval · `drt init --from-ossie` · Amazon SQS destination |
+| **v1.5.1** *(planned)* | **AI output and review follow-ups on `main`, release pending** — `sync.ai.output_columns` · exact `deliver_if` filtering · opt-in `deliver_without_ai` for supported template destinations · AI provenance metadata columns · `drt ai-preview` · non-fatal AI cache read/write warnings · MCP partial-delivery counters · AI first-run quickstart · warehouse approval recipe |
 
-**Next:** [v1.3 Depth and durability](ROADMAP.md#v13--depth-and-durability) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
+**Next:** [v1.5.1 planned release work](ROADMAP.md#v151--ai-output-and-docs-pass-planned) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
 
 ---
 

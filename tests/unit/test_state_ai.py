@@ -113,6 +113,30 @@ def test_local_cache_non_object_root_is_a_miss(tmp_path: Path) -> None:
     assert LocalAiCacheStore(tmp_path).get("enrich", "one", ttl_seconds=None) is None
 
 
+def test_old_cache_entries_load_with_null_ai_provenance_without_missing(tmp_path: Path) -> None:
+    path = tmp_path / ".drt/state/ai/enrich.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "one": {
+                    "fingerprint": "fingerprint",
+                    "output": {"label": "safe"},
+                    "cached_at": datetime.now(timezone.utc).isoformat(),
+                }
+            }
+        )
+    )
+
+    entry = LocalAiCacheStore(tmp_path).get("enrich", "one", ttl_seconds=None)
+    assert entry is not None
+    assert entry.output == {"label": "safe"}
+    assert entry.ai_provider is None
+    assert entry.ai_model is None
+    assert entry.ai_template_hash is None
+    assert entry.ai_generated_at is None
+
+
 def test_local_cache_writes_through_atomic_replace(tmp_path: Path) -> None:
     store = LocalAiCacheStore(tmp_path)
     with patch("drt.state._atomic.os.replace", wraps=os.replace) as replace:

@@ -26,6 +26,13 @@ class AiCacheEntry:
     fingerprint: str
     output: dict[str, Any]
     cached_at: str
+    # Additive provenance fields. Defaults keep old constructors and sidecars
+    # readable; old entries deliberately produce null metadata rather than
+    # becoming cache misses.
+    ai_provider: str | None = None
+    ai_model: str | None = None
+    ai_template_hash: str | None = None
+    ai_generated_at: str | None = None
 
 
 @runtime_checkable
@@ -56,7 +63,23 @@ def _decode_entries(value: Any) -> dict[str, AiCacheEntry]:
         output = raw.get("output")
         cached_at = raw.get("cached_at")
         if isinstance(fingerprint, str) and isinstance(output, dict) and isinstance(cached_at, str):
-            entries[identity] = AiCacheEntry(fingerprint, output, cached_at)
+            entries[identity] = AiCacheEntry(
+                fingerprint,
+                output,
+                cached_at,
+                raw.get("ai_provider") if isinstance(raw.get("ai_provider"), str) else None,
+                raw.get("ai_model") if isinstance(raw.get("ai_model"), str) else None,
+                (
+                    raw.get("ai_template_hash")
+                    if isinstance(raw.get("ai_template_hash"), str)
+                    else None
+                ),
+                (
+                    raw.get("ai_generated_at")
+                    if isinstance(raw.get("ai_generated_at"), str)
+                    else None
+                ),
+            )
     return entries
 
 

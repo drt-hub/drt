@@ -271,6 +271,8 @@ def _outcome_from_message(message: Any, output_schema: dict[str, Any]) -> AiOutc
         return AiOutcome("invalid_output", error_category="invalid_output")
     stop_reason = message.get("stop_reason")
     safe_stop_reason = stop_reason if isinstance(stop_reason, str) else None
+    response_model = message.get("model") if isinstance(message.get("model"), str) else None
+    response_id = message.get("id") if isinstance(message.get("id"), str) else None
     usage = _usage_from_mapping(message.get("usage"))
     if safe_stop_reason == "refusal":
         return AiOutcome(
@@ -311,7 +313,14 @@ def _outcome_from_message(message: Any, output_schema: dict[str, Any]) -> AiOutc
         return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
     if not isinstance(output, dict) or not Draft202012Validator(output_schema).is_valid(output):
         return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
-    return AiOutcome("success", output=output, usage=usage, stop_reason=safe_stop_reason)
+    return AiOutcome(
+        "success",
+        output=output,
+        usage=usage,
+        stop_reason=safe_stop_reason,
+        response_model=response_model,
+        response_id=response_id,
+    )
 
 
 @dataclass
@@ -927,6 +936,8 @@ class AnthropicAdapter(AiClient):
                                                 "error_category": outcome.error_category,
                                                 "retry_after_seconds": outcome.retry_after_seconds,
                                                 "attempts": outcome.attempts,
+                                                "response_model": outcome.response_model,
+                                                "response_id": outcome.response_id,
                                             },
                                         },
                                         ensure_ascii=True,  # keeps a lone surrogate encodable
@@ -974,6 +985,8 @@ class AnthropicAdapter(AiClient):
                         error_category=outcome_value.get("error_category"),
                         retry_after_seconds=outcome_value.get("retry_after_seconds"),
                         attempts=outcome_value.get("attempts", 1),
+                        response_model=outcome_value.get("response_model"),
+                        response_id=outcome_value.get("response_id"),
                     ),
                 )
         finally:
