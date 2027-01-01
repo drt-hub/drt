@@ -4836,8 +4836,12 @@
           "title": "Base Url"
         },
         "object": {
-          "const": "person",
           "default": "person",
+          "enum": [
+            "person",
+            "organization",
+            "deal"
+          ],
           "title": "Object",
           "type": "string"
         },
@@ -4846,7 +4850,8 @@
           "enum": [
             "email",
             "name",
-            "phone"
+            "phone",
+            "title"
           ],
           "title": "Match Field",
           "type": "string"
