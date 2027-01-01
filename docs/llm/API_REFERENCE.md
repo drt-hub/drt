@@ -410,11 +410,13 @@ sync:                       # optional: all fields have defaults
     max_rows_per_group: 1000
     max_group_input_bytes: 262144
     max_total_output_tokens: 25600
+    on_error: skip            # only supported group-summary policy; fail is not supported yet
     group_summary_delivery:
       type: run_artifact
       path: summaries/{sync_name}/{sync_run_id}.json
     # Group summaries are realtime run/dry-run only; batch, plan/apply,
     # compare/preview, lookups, narrative, and claude_code are not supported yet.
+    # Calls are one-shot; skipped summaries are not automatically retried.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none

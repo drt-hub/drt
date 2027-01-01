@@ -86,8 +86,17 @@ The first slice is realtime `drt run` / `drt run --dry-run` only. Batch,
 plan/apply, `drt ai-preview`, AI compare, A1 lookups, run-level narrative,
 degraded row delivery, and providers without the bounded token and structured
 schema contract are rejected as not supported yet at the relevant config or
-entry-point boundary. Generation uses the existing provider-neutral retry and
-delivery-unknown policy; it does not blindly replay an ambiguous request.
+entry-point boundary. Group summaries support only `on_error: skip`; `fail` is
+rejected as not supported yet. Cap, provider, schema, capture, and artifact
+failures produce a bounded warning, skip the optional summaries, and do not
+change ordinary row delivery or watermark behavior. Skipped summaries are not
+automatically retried.
+
+Group generation is one-shot: there are no automatic provider retries, so the
+preflight reservation is a real ceiling. Before paid calls, the run requires
+an artifact writer and reuses a valid matching run-scoped artifact. Concurrent
+runs with the same `sync_run_id`, or a crash after generation and before the
+atomic artifact write, can pay twice; no durable generation ledger is claimed.
 
 This remains distinct from ADR 0032: B1 produces many keyed summaries within a
 sync, while the narrative produces one explanation for one run snapshot.

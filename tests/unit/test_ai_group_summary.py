@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from drt.ai import AiOutcome, FakeAiClient
+from drt.ai import AiOutcome, AiUsage, FakeAiClient
 from drt.config.ai import AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.engine import group_summary_artifact as group_summary_artifact_module
 from drt.engine.group_summary import (
     GroupSummaryError,
+    GroupSummaryExecution,
     build_group_summary_plan,
     execute_group_summary_plan,
     materialize_group_summary_snapshot,
+)
+from drt.engine.group_summary_artifact import (
+    GroupSummaryArtifactError,
+    deliver_group_summary,
+    read_group_summary_artifact,
     write_group_summary_artifact,
 )
 from drt.engine.sync import run_sync
@@ -82,6 +91,15 @@ class _Destination:
         return SyncResult(success=len(records))
 
 
+class _FailingDestination(_Destination):
+    def load(
+        self, records: list[dict[str, Any]], config: DestinationConfig, sync_options: SyncOptions
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        return SyncResult(failed=len(records), errors=["destination failure"])
+
+
 def test_group_config_rejects_unsupported_combinations_before_execution() -> None:
     with pytest.raises(ValueError, match="not supported yet.*batch"):
         _sync(mode="batch")
@@ -102,6 +120,49 @@ def test_group_config_rejects_unsupported_combinations_before_execution() -> Non
             binary="claude",
             auth=None,
         )
+    with pytest.raises(ValueError, match=r"group_summary\.on_error: fail is not supported yet"):
+        _sync(on_error="fail")
+    AiConfig.model_validate(
+        {
+            "provider": "anthropic",
+            "model": "fake-model",
+            "prompt": "summarize",
+            "output_schema": {"type": "object"},
+            "on_error": "skip",
+        }
+    )
+
+
+def test_group_calls_are_one_shot_after_preflight_reservation() -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+    plan = build_group_summary_plan(snapshot, sync, FakeAiClient())
+    client = _SequenceClient(
+        [
+            AiOutcome("retryable"),
+            AiOutcome("success", output={"summary": "would be a retry"}),
+        ]
+    )
+
+    with pytest.raises(GroupSummaryError, match="not usable"):
+        execute_group_summary_plan(plan, sync, client)
+    assert client.generated == 1
+
+
+def test_group_provider_exception_is_wrapped_without_retry() -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+    plan = build_group_summary_plan(snapshot, sync, FakeAiClient())
+
+    class RaisingClient(FakeAiClient):
+        def generate(self, request: Any) -> AiOutcome:
+            del request
+            raise RuntimeError("provider details must stay bounded")
+
+    with pytest.raises(GroupSummaryError, match="provider call failed"):
+        execute_group_summary_plan(plan, sync, RaisingClient())
 
 
 def test_group_snapshot_is_masked_input_ordered_and_does_not_count() -> None:
@@ -181,7 +242,9 @@ def test_group_plan_executes_one_schema_validated_summary_per_group(tmp_path: Pa
     )
     client = _SequenceClient(
         [
-            AiOutcome("success", output={"summary": "A"}),
+            AiOutcome(
+                "success", output={"summary": "A"}, usage=AiUsage(input_tokens=7, output_tokens=2)
+            ),
             AiOutcome("success", output={"summary": "B"}),
         ]
     )
@@ -191,19 +254,22 @@ def test_group_plan_executes_one_schema_validated_summary_per_group(tmp_path: Pa
     result = execute_group_summary_plan(plan, sync, client)
     assert result.outputs == ({"summary": "A"}, {"summary": "B"})
     assert client.generated == 2
+    assert client.reported_usage[0].output_tokens == 2
     assert "segment" in client.requests[0].prompt
     assert "value" in client.requests[0].prompt
 
     artifact = write_group_summary_artifact(
         tmp_path,
-        "summaries/{sync_name}/{sync_run_id}.json",
         sync_name="grouped",
         sync_run_id="run-1",
+        config=sync.sync.ai,
         snapshot=snapshot,
-        outputs=result.outputs,
+        plan=plan,
+        execution=result,
     )
-    assert artifact.exists()
-    text = artifact.read_text()
+    artifact_path = tmp_path / artifact
+    assert artifact_path.exists()
+    text = artifact_path.read_text()
     assert '"summary": "A"' in text
     assert "Summarize" not in text
 
@@ -233,10 +299,13 @@ def test_group_preflight_and_provider_result_failures_are_safe(
     with pytest.raises(GroupSummaryError, match="safe provider request"):
         build_group_summary_plan(snapshot, sync, BrokenClient())
 
-    monkeypatch.setattr("drt.engine.sync._estimate_ai_tokens_with_policy", lambda *args: -1)
+    class BadEstimator(FakeAiClient):
+        def estimate_tokens(self, request: Any) -> int:
+            del request
+            return -1
+
     with pytest.raises(GroupSummaryError, match="safe input-token estimate"):
-        build_group_summary_plan(snapshot, sync, FakeAiClient())
-    monkeypatch.undo()
+        build_group_summary_plan(snapshot, sync, BadEstimator())
 
     plan = build_group_summary_plan(snapshot, sync, FakeAiClient())
     with pytest.raises(GroupSummaryError, match="not usable"):
@@ -268,16 +337,204 @@ def test_group_artifact_write_failure_is_safe(
         del args
         raise OSError("disk")
 
-    monkeypatch.setattr("drt.engine.group_summary.atomic_write_json", fail_write)
-    with pytest.raises(GroupSummaryError, match="artifact delivery failed"):
+    monkeypatch.setattr("drt.engine.group_summary_artifact.atomic_write_json", fail_write)
+    with pytest.raises(GroupSummaryArtifactError, match="could not be written"):
         write_group_summary_artifact(
             tmp_path,
-            "summaries/{sync_name}/{sync_run_id}.json",
             sync_name="grouped",
             sync_run_id="run-1",
+            config=sync.sync.ai,
             snapshot=snapshot,
-            outputs=({"summary": "A"},),
+            plan=build_group_summary_plan(snapshot, sync, FakeAiClient()),
+            execution=GroupSummaryExecution(({"summary": "A"},), 1),
         )
+
+
+def test_group_artifact_path_validation_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = AiConfig(
+        provider="anthropic",
+        model="fake-model",
+        prompt="summarize",
+        output_schema={"type": "object"},
+    )
+    with pytest.raises(GroupSummaryArtifactError, match="artifact writer"):
+        group_summary_artifact_module._artifact_target(
+            tmp_path, sync_name="grouped", sync_run_id="run-1", config=config
+        )
+
+    escaped = SimpleNamespace(group_summary_delivery=SimpleNamespace(path="../out.json"))
+    with pytest.raises(GroupSummaryArtifactError, match="inside the project"):
+        group_summary_artifact_module._artifact_target(
+            tmp_path, sync_name="grouped", sync_run_id="run-1", config=escaped
+        )
+
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    symlink_config = SimpleNamespace(group_summary_delivery=SimpleNamespace(path="target.json"))
+    target.unlink()
+    target.symlink_to(tmp_path / "elsewhere.json")
+    with pytest.raises(GroupSummaryArtifactError, match="must not be a symlink"):
+        group_summary_artifact_module._artifact_target(
+            tmp_path, sync_name="grouped", sync_run_id="run-1", config=symlink_config
+        )
+
+    original_resolve = Path.resolve
+    calls = 0
+
+    def fail_parent_resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("path unavailable")
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_parent_resolve)
+    with pytest.raises(GroupSummaryArtifactError, match="could not be resolved"):
+        group_summary_artifact_module._artifact_target(
+            tmp_path,
+            sync_name="grouped",
+            sync_run_id="run-1",
+            config=_sync().sync.ai,
+        )
+
+
+def test_existing_group_artifact_validation_rejects_each_mismatch(tmp_path: Path) -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+    plan = build_group_summary_plan(snapshot, sync, FakeAiClient())
+    execution = GroupSummaryExecution(({"summary": "A"},), 1)
+    artifact = write_group_summary_artifact(
+        tmp_path,
+        sync_name="grouped",
+        sync_run_id="run-1",
+        config=sync.sync.ai,
+        snapshot=snapshot,
+        plan=plan,
+        execution=execution,
+    )
+    path = tmp_path / artifact
+    valid = json.loads(path.read_text())
+
+    path.write_text("[]")
+    with pytest.raises(GroupSummaryArtifactError, match="invalid shape"):
+        read_group_summary_artifact(
+            tmp_path,
+            sync_name="grouped",
+            sync_run_id="run-1",
+            config=sync.sync.ai,
+            snapshot=snapshot,
+            provider=sync.sync.ai.provider,
+            model=sync.sync.ai.model,
+        )
+
+    cases = [
+        ({"sync_run_id": "other"}, "does not match"),
+        ({"summaries": []}, "invalid summaries"),
+        (
+            {"summaries": [{"group": {"segment": "other"}, "summary": {"summary": "A"}}]},
+            "invalid groups",
+        ),
+        (
+            {"summaries": [{"group": {"segment": "a"}, "summary": {"wrong": "A"}}]},
+            "failed its schema",
+        ),
+        ({"budget": None}, "missing bounded metadata"),
+    ]
+    for changes, message in cases:
+        payload = dict(valid)
+        payload.update(changes)
+        path.write_text(json.dumps(payload))
+        with pytest.raises(GroupSummaryArtifactError, match=message):
+            read_group_summary_artifact(
+                tmp_path,
+                sync_name="grouped",
+                sync_run_id="run-1",
+                config=sync.sync.ai,
+                snapshot=snapshot,
+                provider=sync.sync.ai.provider,
+                model=sync.sync.ai.model,
+            )
+
+
+def test_existing_group_artifact_is_reused_or_not_overwritten(tmp_path: Path) -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+    plan = build_group_summary_plan(snapshot, sync, FakeAiClient())
+    execution = GroupSummaryExecution(({"summary": "A"},), 1)
+    kwargs = {
+        "project_dir": tmp_path,
+        "sync_name": "grouped",
+        "sync_run_id": "run-1",
+        "config": sync.sync.ai,
+        "snapshot": snapshot,
+        "plan": plan,
+        "execution": execution,
+    }
+    artifact = write_group_summary_artifact(**kwargs)
+    assert write_group_summary_artifact(**kwargs) == artifact
+    path = tmp_path / artifact
+
+    path.write_text("not json")
+    with pytest.raises(GroupSummaryArtifactError, match="unreadable"):
+        write_group_summary_artifact(**kwargs)
+
+    path.write_text(json.dumps({"different": True}))
+    with pytest.raises(GroupSummaryArtifactError, match="differs"):
+        write_group_summary_artifact(**kwargs)
+
+
+def test_group_delivery_requires_run_id_and_lazily_initializes_provider(tmp_path: Path) -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+
+    def writer(*args: Any, **kwargs: Any) -> str:
+        del args, kwargs
+        return "summaries/grouped/run-1.json"
+
+    with pytest.raises(GroupSummaryError, match="sync run id"):
+        deliver_group_summary(
+            tmp_path,
+            sync_name="grouped",
+            sync_run_id=None,
+            config=sync.sync.ai,
+            snapshot=snapshot,
+            client=None,
+            client_factory=FakeAiClient,
+            sync_config=sync,
+            prompt_template=None,
+            artifact_writer=writer,
+        )
+
+    class AvailableClient(_SequenceClient):
+        def __init__(self) -> None:
+            super().__init__([AiOutcome("success", output={"summary": "A"})])
+            self.available = False
+
+        def ensure_available(self, config: AiConfig) -> None:
+            del config
+            self.available = True
+
+    client = AvailableClient()
+    result = deliver_group_summary(
+        tmp_path,
+        sync_name="grouped",
+        sync_run_id="run-1",
+        config=sync.sync.ai,
+        snapshot=snapshot,
+        client=None,
+        client_factory=lambda: client,
+        sync_config=sync,
+        prompt_template=None,
+        artifact_writer=writer,
+    )
+    assert client.available
+    assert client.generated == 1
+    assert result["generation"] == "validated"
 
 
 def test_group_defaults_are_bounded() -> None:
@@ -307,12 +564,14 @@ def test_run_sync_delivers_only_validated_group_artifact_after_normal_load(tmp_p
         ai_client=client,
         allow_ai_execution=True,
         sync_run_id="run-1",
+        group_summary_artifact_writer=write_group_summary_artifact,
     )
     assert result.success == 2
     assert client.generated == 2
     assert destination.calls == [[{"segment": "b", "value": 2}, {"segment": "a", "value": 1}]]
     assert result.ai_group_summary == {
         "status": "complete",
+        "delivery": "run_artifact",
         "group_by": ["segment"],
         "groups": 2,
         "rows": 2,
@@ -320,11 +579,184 @@ def test_run_sync_delivers_only_validated_group_artifact_after_normal_load(tmp_p
         "provider_calls": 2,
         "input_tokens_estimate": 14,
         "output_tokens_reserved": 2048,
-        "delivery": "run_artifact",
+        "artifact_path": "summaries/grouped/run-1.json",
+        "generation": "validated",
     }
     artifact = tmp_path / "summaries" / "grouped" / "run-1.json"
     assert artifact.exists()
     assert "Summarize" not in artifact.read_text()
+
+
+def test_group_summary_requires_writer_without_blocking_rows(tmp_path: Path) -> None:
+    sync = _sync()
+    client = _SequenceClient([AiOutcome("success", output={"summary": "unused"})])
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="writer-required",
+    )
+
+    assert result.success == 1
+    assert result.failed == 0
+    assert client.generated == 0
+    assert destination.calls == [[{"segment": "a", "value": 1}]]
+    assert result.ai_group_summary is not None
+    assert result.ai_group_summary["status"] == "skipped"
+    assert len(result.warnings) == 1
+
+
+def test_group_summary_artifact_writer_exception_is_non_fatal(tmp_path: Path) -> None:
+    sync = _sync()
+    client = _SequenceClient([AiOutcome("success", output={"summary": "unused"})])
+
+    def fail_writer(**kwargs: Any) -> str:
+        del kwargs
+        raise RuntimeError("filesystem details must stay bounded")
+
+    result = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="writer-error",
+        group_summary_artifact_writer=fail_writer,
+    )
+
+    assert result.success == 1
+    assert result.failed == 0
+    assert client.generated == 1
+    assert result.ai_group_summary is not None
+    assert result.ai_group_summary["status"] == "skipped"
+    assert "artifact or unexpected bounded error" in result.warnings[0]
+
+
+def test_group_summary_reuses_existing_artifact_without_provider_call(tmp_path: Path) -> None:
+    sync = _sync()
+    first_client = _SequenceClient([AiOutcome("success", output={"summary": "reused"})])
+    first = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+        sync_run_id="reused-run",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+    assert first.success == 1
+    assert first_client.generated == 1
+
+    second_client = _SequenceClient([])
+    second = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+        sync_run_id="reused-run",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+
+    assert second.success == 1
+    assert second_client.generated == 0
+    assert second.ai_group_summary is not None
+    assert second.ai_group_summary["generation"] == "reused"
+    assert second.ai_group_summary["provider_calls"] == 1
+
+
+def test_invalid_existing_group_artifact_is_skipped_without_regeneration(tmp_path: Path) -> None:
+    sync = _sync()
+    first = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceClient([AiOutcome("success", output={"summary": "old"})]),
+        allow_ai_execution=True,
+        sync_run_id="bad-artifact",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+    assert first.success == 1
+    artifact = tmp_path / "summaries" / "grouped" / "bad-artifact.json"
+    artifact.write_text("not json")
+
+    second_client = _SequenceClient([])
+    second = run_sync(
+        sync,
+        _Source([{"segment": "a", "value": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+        sync_run_id="bad-artifact",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+
+    assert second.success == 1
+    assert second.failed == 0
+    assert second_client.generated == 0
+    assert second.ai_group_summary is not None
+    assert second.ai_group_summary["status"] == "skipped"
+
+
+def test_group_capture_cap_skips_summary_but_delivers_all_rows(tmp_path: Path) -> None:
+    sync = _sync(max_rows=1)
+    destination = _Destination()
+    client = _SequenceClient([AiOutcome("success", output={"summary": "unused"})])
+
+    result = run_sync(
+        sync,
+        _Source([{"segment": "a"}, {"segment": "b"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="capture-cap",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+
+    assert result.success == 2
+    assert result.failed == 0
+    assert client.generated == 0
+    assert len(destination.calls[0]) == 2
+    assert result.ai_group_summary is not None
+    assert result.ai_group_summary["status"] == "skipped"
+    assert "capture budget exceeded" in result.warnings[0]
+
+
+def test_group_summary_is_unavailable_after_an_incomplete_normal_run(tmp_path: Path) -> None:
+    sync = _sync()
+    result = run_sync(
+        sync,
+        _Source([{"segment": "a"}]),
+        _FailingDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceClient([]),
+        allow_ai_execution=True,
+        sync_run_id="incomplete",
+        group_summary_artifact_writer=write_group_summary_artifact,
+    )
+
+    assert result.failed == 1
+    assert result.ai_group_summary is not None
+    assert result.ai_group_summary["reason"] == "incomplete_run"
 
 
 def test_group_dry_run_never_generates_or_writes_artifact(tmp_path: Path) -> None:

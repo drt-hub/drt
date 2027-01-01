@@ -11,7 +11,6 @@ import hashlib
 import json
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -19,7 +18,6 @@ from jsonschema import Draft202012Validator
 from drt.ai.contract import AiClient, AiOutcome, AiRequest
 from drt.config.ai import MAX_GROUP_SUMMARY_INPUT_BYTES, AiConfig
 from drt.config.models import SyncConfig
-from drt.state._atomic import atomic_write_json
 from drt.templates.renderer import render_sandboxed_template_with_context
 
 
@@ -208,16 +206,16 @@ def build_group_summary_plan(
 
     requests: list[GroupSummaryRequest] = []
     input_tokens = 0
-    from drt.engine.sync import _estimate_ai_tokens_with_policy
 
     for index, group in enumerate(snapshot.groups):
         try:
             prompt = _render_prompt(template, group)
             request = client.render_request(ai_config, prompt)
             request = replace(request, max_output_tokens=ai_config.max_output_tokens)
-            estimate = _estimate_ai_tokens_with_policy(
-                client, request, sync_config.sync.retry, _group_limiter(sync_config)
-            )
+            # Group calls are deliberately one-shot.  The complete request
+            # plan is the spend ceiling; retrying estimation or generation
+            # would make that reservation misleading.
+            estimate = client.estimate_tokens(request)
         except GroupSummaryError:
             raise
         except Exception as exc:  # noqa: BLE001 - safe preflight boundary
@@ -267,63 +265,24 @@ def build_group_summary_plan(
     )
 
 
-def _group_limiter(sync_config: SyncConfig) -> Any:
-    # Group planning is sequential. The provider-faithful estimator is still
-    # called through the existing retry policy, but no generation can happen in
-    # this function.
-    from drt.engine.sync import _ai_limiter
-
-    return _ai_limiter(sync_config.sync.ai, sync_config.sync)
-
-
 def execute_group_summary_plan(
     plan: GroupSummaryPlan,
     sync_config: SyncConfig,
     client: AiClient,
 ) -> GroupSummaryExecution:
-    """Generate one validated result per group using the existing retry policy."""
+    """Generate one validated result per group, without automatic retries."""
     ai_config = sync_config.sync.ai
     if ai_config is None or ai_config.group_by is None:
         raise GroupSummaryError("sync.ai.group_by is not configured.")
     outputs: list[dict[str, Any]] = []
-    from drt.engine.sync import _generate_ai_with_policy
-
     for item in plan.requests:
-        outcome = _generate_ai_with_policy(
-            client,
-            item.request,
-            sync_config.sync.retry,
-            _group_limiter(sync_config),
-        )
+        try:
+            outcome = client.generate(item.request)
+            if outcome.usage is not None:
+                client.report_usage(outcome.usage)
+        except Exception as exc:  # noqa: BLE001 - the sync boundary redacts it
+            raise GroupSummaryError(
+                "sync.ai.group_by provider call failed; no summary was delivered."
+            ) from exc
         outputs.append(_validate_output(outcome, plan.output_schema))
     return GroupSummaryExecution(tuple(outputs), len(outputs))
-
-
-def write_group_summary_artifact(
-    project_dir: Path,
-    path_template: str,
-    *,
-    sync_name: str,
-    sync_run_id: str,
-    snapshot: GroupSummarySnapshot,
-    outputs: tuple[dict[str, Any], ...],
-) -> Path:
-    """Write only validated summaries to the explicit run-scoped artifact."""
-    path = project_dir / path_template.format(sync_name=sync_name, sync_run_id=sync_run_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise GroupSummaryError(
-            "sync.ai.group_summary artifact delivery failed before completion."
-        ) from exc
-    body = [
-        {"group": group.key, "summary": output}
-        for group, output in zip(snapshot.groups, outputs, strict=True)
-    ]
-    try:
-        atomic_write_json(path, body)
-    except OSError as exc:
-        raise GroupSummaryError(
-            "sync.ai.group_summary artifact delivery failed before completion."
-        ) from exc
-    return path

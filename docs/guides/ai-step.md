@@ -1267,6 +1267,7 @@ sync:
     max_input_tokens: 100000
     max_output_tokens: 512
     max_total_output_tokens: 25600
+    on_error: skip
     group_summary_delivery:
       type: run_artifact
       path: summaries/{sync_name}/{sync_run_id}.json
@@ -1283,12 +1284,20 @@ are grouped and rendered; prompts, rows, and model outputs never enter logs,
 run results, plans, DLQ records, or ordinary alerts. Validated summaries are
 written only to the explicit run artifact.
 
-The existing provider retry policy is used per group. A delivery-unknown
-provider result is not blindly replayed. A failed group-summary run does not
-complete when the sync's `on_error` is `fail`; with `on_error: skip`, the normal
-sync can complete and records a bounded warning without exposing the prompt or
-output. No live provider behavior is claimed by the fake-provider behavior
-tests.
+Group summaries support only `on_error: skip`; `fail` is rejected as not
+supported yet. This policy is independent of the normal sync `on_error`: a
+group-summary cap, provider, schema, capture, or artifact error records one
+bounded warning, skips the summaries, delivers ordinary rows, and leaves the
+normal watermark behavior unchanged. Skipped summaries are not automatically
+retried.
+
+There are no automatic provider retries for group calls. The complete
+preflight reservation is therefore a real ceiling: each group gets at most
+one generation attempt. Before any paid call, `drt run` requires the explicit
+artifact writer and checks for a matching run-scoped artifact. A valid existing
+artifact is reused without another provider call. Concurrent runs with the
+same `sync_run_id`, or a crash after generation but before the artifact write,
+can still pay twice; there is no separate generation ledger.
 
 ## Run-level narrative configuration (v1.6, configuration only)
 

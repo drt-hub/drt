@@ -562,6 +562,10 @@ class AiConfig(BaseModel):
     max_group_input_bytes: int = Field(default=MAX_GROUP_SUMMARY_INPUT_BYTES, gt=0)
     max_total_output_tokens: int = Field(default=25_600, gt=0)
     group_summary_delivery: AiGroupSummaryDeliveryConfig | None = None
+    # Group summaries are informational and always best effort.  This is
+    # intentionally separate from sync.on_error, which still governs row and
+    # destination failures.
+    on_error: Literal["skip"] = "skip"
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
     skip_unchanged: bool = False
@@ -609,6 +613,10 @@ class AiConfig(BaseModel):
         has_prompt_file = value.get("prompt_file") is not None
         if has_prompt == has_prompt_file:
             raise ValueError("sync.ai requires exactly one of prompt or prompt_file.")
+        if value.get("group_by") is not None and value.get("on_error") == "fail":
+            raise ValueError(
+                "sync.ai.group_summary.on_error: fail is not supported yet; only skip is supported."
+            )
         return value
 
     @model_validator(mode="before")

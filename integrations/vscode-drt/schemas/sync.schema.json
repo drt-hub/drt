@@ -313,6 +313,12 @@
           ],
           "default": null
         },
+        "on_error": {
+          "const": "skip",
+          "default": "skip",
+          "title": "On Error",
+          "type": "string"
+        },
         "max_rows": {
           "default": 1000,
           "exclusiveMinimum": 0,

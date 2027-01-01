@@ -394,6 +394,7 @@ def run_sync_once(
     extension seams; the default path is registry-backed and CLI-independent.
     """
     from drt.ai import ensure_ai_execution_allowed
+    from drt.engine.group_summary_artifact import write_group_summary_artifact
     from drt.engine.sync import run_sync
     from drt.security import PermissionAction, get_permission_checker
 
@@ -448,6 +449,7 @@ def run_sync_once(
         ai_client=ctx.ai_client,
         ai_cache=ctx.ai_cache,
         ai_batch=ctx.ai_batch,
+        group_summary_artifact_writer=write_group_summary_artifact,
         audit_trail=ctx.audit_trail,
         audit_fields=ctx.audit_fields,
         audit_retain_days=ctx.audit_retain_days,
