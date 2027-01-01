@@ -19,7 +19,6 @@ with DAG(
     start_date=datetime(2024, 1, 1),
     catchup=False,
 ) as dag:
-
     sync_users = PythonOperator(
         task_id="sync_users",
         python_callable=run_drt_sync,

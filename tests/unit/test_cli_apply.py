@@ -144,7 +144,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: _World) -> P
     (tmp_path / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(SYNC_YML))
 
     def fake_run_sync(*args: Any, **kwargs: Any) -> _Result:
-        world.calls.append({"dry_run": args[5], "source": args[1], **kwargs})
+        world.calls.append({"dry_run": args[5], "source": args[1], "sync": args[0], **kwargs})
         return _Result(world, bool(args[5]))
 
     world.real_run_sync = sync_module.run_sync
@@ -337,6 +337,63 @@ def test_plan_binds_hook_phases_and_digest_without_publishing_sql(
     assert secret not in json.dumps(document)
     assert "project-secret" not in json.dumps(document)
     assert all(call["dry_run"] for call in world.calls)
+
+
+def test_generate_ai_plan_keeps_hook_execution_in_dry_run_mode(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "ai": ai,
+                    "hooks": {
+                        "pre_extract": [{"sql": "SELECT 'source write hook'"}],
+                        "post_load": [{"sql": "SELECT 'destination write hook'"}],
+                    },
+                },
+            }
+        )
+    )
+    world.added = [{"id": 1, "name": "a", "ai": {"label": "safe"}}]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    [call] = world.calls
+    assert call["dry_run"] is True
+    assert call["allow_hooks"] is True
+    assert call["allow_project_run_hooks"] is True
+    assert call["allow_ai_execution"] is True
+    assert call["generate_ai"] is True
+    assert "source write hook" not in json.dumps(json.loads((project / "plan.json").read_text()))
+    assert "destination write hook" not in json.dumps(
+        json.loads((project / "plan.json").read_text())
+    )
 
 
 def test_apply_runs_source_hook_after_claim_once_and_marks_engine_skip(
@@ -876,8 +933,475 @@ def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
     assert replayed[0] == {"id": 1, "name": "a"}
     assert write["exact"] is True
     assert not (project / "plan.json.payload").exists()
+
+
+def test_exact_apply_refuses_partial_ai_review_with_sealed_counts(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    _exact_plan(project, monkeypatch)
+    path = project / "plan.json"
+    document = json.loads(path.read_text())
+    document["ai"] = {
+        "realtime": {"status": "generated"},
+        "review": {"hidden": 4, "shortened": 2},
+    }
+    document["digest"] = digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
+        document["ai"],
+    )
+    document["plan_id"] = plan_id_of(
+        document["digest"], document["fingerprints"]["cursor_hash"], document["created_at"]
+    )
+    document["seal"] = seal_of(document, load_plan_key(project))
+    path.write_text(json.dumps(document))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "4 output(s) hidden" in result.output
+    assert "2 value(s) shortened/bounded" in result.output
+    assert "name" not in result.output
+    assert _writes(world) == []
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
+def test_accept_partial_review_is_rejected_without_exact_or_for_non_ai_plan(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _exact_plan(project, monkeypatch)
+
+    without_exact = runner.invoke(app, ["apply", "plan.json", "--accept-partial-review"])
+    assert without_exact.exit_code == 1
+    assert "only valid with --exact" in without_exact.output
+
+    with_exact = runner.invoke(
+        app, ["apply", "plan.json", "--exact", "--accept-partial-review", "--auto-approve"]
+    )
+    assert with_exact.exit_code == 1
+    assert "only valid for an exact replay plan with generated AI output" in with_exact.output
+    assert _writes(world) == []
+
+
+@pytest.mark.parametrize(
+    ("ai_update", "match"),
+    [
+        (
+            {"ai": {"on_failure": "deliver_without_ai"}},
+            "on_failure.*deliver_without_ai.*apply --exact",
+        ),
+        (
+            {"metadata_columns": {"ai_generated_at": "_ai_generated_at"}},
+            "metadata_columns.*ai_generated_at",
+        ),
+    ],
+)
+def test_exact_apply_refuses_ai_config_it_cannot_replay(
+    project: Path,
+    world: _World,
+    ai_update: dict[str, Any],
+    match: str,
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {
+                    "type": "slack",
+                    "webhook_url_env": "SLACK_WEBHOOK",
+                    "message_template": "{{ row.name }}",
+                },
+                "sync": {
+                    "mode": "upsert",
+                    "ai": {**ai, **ai_update.get("ai", {})},
+                    **{key: value for key, value in ai_update.items() if key != "ai"},
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match=match):
+        compute_plan_from_records(
+            "orders_to_pg",
+            [{"id": 1, "name": "a", "ai": {"label": "approved"}}],
+            project_dir=project,
+            generated_ai=True,
+        )
+
+    assert _writes(world) == []
+
+
+def test_generated_ai_plan_refuses_non_exact_apply(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    _plan(project)
+    path = project / "plan.json"
+    document = json.loads(path.read_text())
+    document["ai"] = {"realtime": {"status": "generated"}}
+    document["digest"] = digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
+        document["ai"],
+    )
+    document["plan_id"] = plan_id_of(
+        document["digest"], document["fingerprints"]["cursor_hash"], document["created_at"]
+    )
+    document["seal"] = seal_of(document, load_plan_key(project))
+    path.write_text(json.dumps(document))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "only be applied with --exact" in result.output
+    assert _writes(world) == []
+
+
+def test_generated_ai_non_exact_refusal_precedes_hooks_claim_and_provider(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.cli import _apply_flow, _plan_runner
+    from drt.engine import sync as sync_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+    }
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "ai": ai,
+                    "hooks": {"pre_extract": [{"sql": "SELECT 2"}]},
+                },
+            }
+        )
+    )
+    world.added = [{"id": 1, "name": "a", "ai": {"label": "safe"}}]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("generated-AI non-exact refusal ran work before refusing")
+
+    monkeypatch.setattr(_plan_runner, "compute_plan", unexpected)
+    monkeypatch.setattr(_apply_flow, "_claim", unexpected)
+    monkeypatch.setattr(sync_module, "execute_pre_extract_hook", unexpected)
+    monkeypatch.setattr(
+        "drt.engine.sync.get_ai_client",
+        lambda _config: pytest.fail("generated-AI non-exact apply called a model"),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1, result.output
+    assert "only be applied with --exact" in result.output
+    assert _writes(world) == []
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
+def test_generated_ai_exact_apply_uses_payload_without_ai_provider(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.cli import _helpers
+    from drt.engine import diff as diff_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+        "output_columns": {"label": "ai_label"},
+        "include_ai": False,
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "sync": {"mode": "upsert", "ai": ai}})
+    )
+    world.added = [
+        {"id": 1, "name": "a", "ai_label": "safe"},
+        {"id": 2, "name": "b", "ai_label": "safe"},
+    ]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+    monkeypatch.setattr(diff_module, "fetch_rows_by_keys", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "drt.engine.sync.get_ai_client",
+        lambda _config: (_ for _ in ()).throw(AssertionError("AI provider was called")),
+    )
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    monkeypatch.setattr(
+        _helpers,
+        "get_source",
+        lambda _profile: pytest.fail("exact replay read the source connector"),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    [write] = _writes(world)
+    assert write["sync"].sync.ai is None
+    assert type(write["source"]).__name__ == "_ExactReplaySource"
+    assert not (project / "plan.json.payload").exists()
     artifact = json.loads((project / "target" / "drt" / "run_results.json").read_text())
     assert artifact["results"][0]["exact"] is True
+
+
+def test_generated_ai_exact_apply_refuses_changed_mapped_output(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.cli._plan_payload import encrypt_rows
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine import diff as diff_module
+    from drt.engine.plan import seal_of
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+        "output_columns": {"label": "ai_label"},
+        "include_ai": False,
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "sync": {"mode": "upsert", "ai": ai}})
+    )
+    world.added = [{"id": 1, "name": "a", "ai_label": "safe"}]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    monkeypatch.setattr(diff_module, "fetch_rows_by_keys", lambda *_a, **_k: [])
+
+    changed_payload, metadata = encrypt_rows(
+        [{"id": 1, "name": "a", "ai_label": "changed"}], [str(identity.to_public())]
+    )
+    (project / "plan.json.payload").write_bytes(changed_payload)
+    plan_path = project / "plan.json"
+    document = json.loads(plan_path.read_text())
+    document["payload"] = metadata
+    document["seal"] = seal_of(document, load_plan_key(project))
+    plan_path.write_text(json.dumps(document))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1, result.output
+    assert "no longer matches" in result.output
+    assert _writes(world) == []
+    assert (project / "plan.json.payload").exists()
+
+
+def test_output_columns_round_trip_through_plan_review_and_exact_apply(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.ai import AiOutcome, FakeAiClient
+    from drt.destinations.base import SyncResult
+    from drt.engine import sync as sync_module
+
+    loaded_rows: list[dict[str, Any]] = []
+
+    class Destination:
+        def load(self, records: list[dict[str, Any]], *_args: Any) -> SyncResult:
+            loaded_rows.extend(dict(record) for record in records)
+            return SyncResult(success=len(records))
+
+    _use_real_engine_with_io(monkeypatch, world, Destination())
+    long_label = "x" * 600
+    monkeypatch.setattr(
+        sync_module,
+        "get_ai_client",
+        lambda _config: FakeAiClient(outcome=AiOutcome("success", output={"label": long_label})),
+    )
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+        "output_columns": {"label": "ai_label"},
+        "include_ai": False,
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "sync": {"mode": "upsert", "ai": ai}})
+    )
+    world.added = [{"id": 1, "name": "a"}]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "ai_label" in result.output
+    assert long_label not in (project / "plan.json").read_text()
+    document = json.loads((project / "plan.json").read_text())
+    assert document["ai"]["review"] == {"hidden": 0, "shortened": 1}
+
+    refused = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+    assert refused.exit_code == 1
+    assert "0 output(s) hidden" in refused.output
+    assert "1 value(s) shortened/bounded" in refused.output
+    assert long_label not in refused.output
+    assert loaded_rows == []
+
+    result = runner.invoke(
+        app,
+        ["apply", "plan.json", "--exact", "--accept-partial-review", "--auto-approve"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert loaded_rows == [{"id": 1, "name": "a", "ai_label": long_label}]
+
+
+def test_generated_ai_exact_apply_refuses_configured_hooks_without_opt_in(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    from drt.engine import diff as diff_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "ai": ai,
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    world.added = [{"id": 1, "name": "a", "ai": {"label": "safe"}}]
+    identity = x25519.Identity.generate()
+    monkeypatch.setenv("DRT_SECRETS_KEY", str(identity))
+    monkeypatch.setattr(diff_module, "fetch_rows_by_keys", lambda *_a, **_k: [])
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--generate-ai",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1, result.output
+    assert "--allow-hooks" in result.output
+    assert _writes(world) == []
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
 
 
 def test_exact_apply_preserves_post_transform_payload_with_column_contract(

@@ -73,6 +73,62 @@ class LoadedExactPayload:
     identity: tuple[int, int]
 
 
+def _validate_partial_review_option(
+    doc: dict[str, Any], *, exact: bool, accept_partial_review: bool
+) -> None:
+    """Refuse an unacknowledged incomplete generated-AI review.
+
+    The counts are part of the sealed plan document. Exact replay callers must
+    therefore use the recorded counts rather than trying to infer completeness
+    from the decrypted payload or from a newly rendered review.
+    """
+    if accept_partial_review and not exact:
+        raise ApplyRefused("--accept-partial-review is only valid with --exact.")
+
+    ai = doc.get("ai")
+    generated_ai = (
+        isinstance(ai, dict)
+        and isinstance(ai.get("realtime"), dict)
+        and ai["realtime"].get("status") == "generated"
+    )
+    if not generated_ai:
+        if accept_partial_review:
+            raise ApplyRefused(
+                "--accept-partial-review is only valid for an exact replay plan with "
+                "generated AI output."
+            )
+        return
+    if not exact:
+        return
+
+    review = ai.get("review") if isinstance(ai, dict) else None
+    if (
+        not isinstance(review, dict)
+        or not isinstance(review.get("hidden"), int)
+        or not isinstance(review.get("shortened"), int)
+    ):
+        raise ApplyRefused(
+            "The generated-AI plan has no authenticated AI review counts; re-run "
+            "`drt plan --generate-ai`."
+        )
+    hidden = review["hidden"]
+    shortened = review["shortened"]
+    if hidden < 0 or shortened < 0:
+        raise ApplyRefused(
+            "The generated-AI plan has invalid authenticated AI review counts; re-run "
+            "`drt plan --generate-ai`."
+        )
+    if hidden or shortened:
+        if accept_partial_review:
+            return
+        raise ApplyRefused(
+            "Exact apply refuses this incomplete AI review: "
+            f"{hidden} output(s) hidden beyond the review row limit and "
+            f"{shortened} value(s) shortened/bounded. Pass --accept-partial-review "
+            "to acknowledge these counts and apply."
+        )
+
+
 class _ExactReplaySource:
     """In-memory source whose rows already passed source-side transforms."""
 
@@ -107,6 +163,10 @@ def _exact_replay_sync(sync: Any) -> Any:
     replay.sync.computed_fields = None
     replay.sync.field_mappings = None
     replay.sync.mask = None
+    # A generated-AI payload is authoritative. Removing the config before the
+    # engine sees the replay makes exact verification and delivery incapable of
+    # consulting the cache, estimating tokens, or calling a provider.
+    replay.sync.ai = None
     if hasattr(replay.destination, "lookups"):
         replay.destination.lookups = None
     return replay
@@ -347,9 +407,11 @@ def load_exact_payload(
     *,
     project_dir: Path = Path("."),
     max_age: timedelta = timedelta(hours=24),
+    accept_partial_review: bool = False,
 ) -> LoadedExactPayload:
     """Vetted, decrypted sidecar rows. Plaintext never leaves memory."""
     doc = preflight_document(plan_text, project_dir=project_dir, max_age=max_age)
+    _validate_partial_review_option(doc, exact=True, accept_partial_review=accept_partial_review)
     expected = doc.get("payload")
     if not isinstance(expected, dict):
         raise ApplyRefused(
@@ -395,8 +457,9 @@ def load_exact_payload(
     from drt.cli._plan_payload import PlanPayloadError, decrypt_rows
 
     try:
+        records = decrypt_rows(ciphertext, expected)
         return LoadedExactPayload(
-            records=decrypt_rows(ciphertext, expected),
+            records=records,
             identity=(file_stat.st_dev, file_stat.st_ino),
         )
     except PlanPayloadError as e:
@@ -489,6 +552,7 @@ def apply_plan(
     expect_plan_id: str | None = None,
     exact_records: list[dict[str, Any]] | None = None,
     allow_hooks: bool = False,
+    accept_partial_review: bool = False,
 ) -> ApplyOutcome:
     """Verify a plan against the live world and, only if it still matches, write it.
 
@@ -517,6 +581,8 @@ def apply_plan(
         raise ApplyRefused("allow_drift_pct must be between 0 and 100.")
 
     doc = preflight_document(plan_text, project_dir=project_dir, max_age=max_age)
+    exact = exact_records is not None
+    _validate_partial_review_option(doc, exact=exact, accept_partial_review=accept_partial_review)
     plan_id = doc["plan_id"]
     sync_name = doc["sync"]["name"]
     if expect_plan_id is not None and plan_id != expect_plan_id:
@@ -527,7 +593,17 @@ def apply_plan(
             f"The stored plan is {plan_id}, not the requested {expect_plan_id}; refusing it. "
             "Call drt_plan again."
         )
-    exact = exact_records is not None
+    ai = doc.get("ai")
+    generated_ai = (
+        isinstance(ai, dict)
+        and isinstance(ai.get("realtime"), dict)
+        and ai["realtime"].get("status") == "generated"
+    )
+    if generated_ai and not exact:
+        raise ApplyRefused(
+            "This plan contains generated AI output and can only be applied with --exact; "
+            "refusing non-exact apply so it cannot call a model or regenerate row.ai."
+        )
     if exact and not isinstance(doc.get("payload"), dict):
         raise ApplyRefused(
             "The plan has no exact replay payload. Re-run `drt plan --include-values`."
@@ -559,6 +635,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                generated_ai=generated_ai,
             )
         else:
             ctx_plan = compute_plan(

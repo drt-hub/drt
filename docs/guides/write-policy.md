@@ -109,10 +109,14 @@ POST-409-to-PATCH fallback.
 - **Key columns / HubSpot's `id_property`** are never filtered out, so the
   policy never applies to them.
 - Works with `match_policy: upsert` on every destination listed below, and with
-  `update_only` on PostgreSQL, MySQL, and HubSpot (a missing row is still skipped,
-  never created). Snowflake, Databricks, and BigQuery do not implement
-  `update_only`; their existing engine guard refuses that policy before any I/O.
-  `create_only` never updates, so there is nothing to fill.
+  `update_only` on PostgreSQL, MySQL, ClickHouse, and HubSpot (a missing row is
+  still skipped, never created). ClickHouse uses synchronous `ALTER TABLE ...
+  UPDATE` mutations for matched rows. Snowflake, Databricks, and BigQuery do
+  not implement `update_only`; their existing engine guard refuses that policy
+  before any I/O. `create_only` never updates, so there is nothing to fill;
+  ClickHouse rejects it during configuration validation because its eventual
+  `ReplacingMergeTree` merges and non-atomic insert path cannot guarantee that
+  an existing logical row remains untouched.
 - `mode: replace` is rejected: it rebuilds the table, so there is no existing
   value to keep.
 - A name in `write_policy_overrides` that is not a column of the destination
@@ -140,6 +144,7 @@ POST-409-to-PATCH fallback.
 | Databricks | yes: in the staging-sourced Delta `MERGE`, composed with sparse-row presence flags (including `mode: mirror` before its unchanged delete pass); requires the destination's `mode: merge` for ordinary upserts |
 | BigQuery | yes: in each typed-temp-table `MERGE`, with sparse runs preserved (including `mode: mirror` before its unchanged delete pass); requires the destination's `mode: merge` for ordinary upserts |
 | HubSpot | yes: one fail-closed `batch/read` per ≤100 rendered records, then filtered PATCHes; new objects are POSTed in full |
+| ClickHouse | no: `write_policy: fill_empty` remains unsupported; its separate `match_policy: update_only` path uses synchronous mutations |
 | Others | refused up front with a clear message, never silently overwritten. |
 
 The generated SQL for a fill column is, for Postgres (the target is aliased,

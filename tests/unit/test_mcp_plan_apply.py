@@ -258,6 +258,43 @@ async def test_an_edited_stored_plan_is_refused(project_dir: Path, world: _World
     refused = await call(server, "drt_apply", plan_id=planned["plan_id"], approved_by="me")
 
     assert refused["applied"] is False and "modified" in refused["error"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_cannot_bypass_generated_ai_exact_review_gate(
+    project_dir: Path, world: _World
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    server = create_server(project_dir)
+    planned = await call(server, "drt_plan", sync_name="orders_to_pg")
+    stored = Path(planned["plan_file"])
+    document = json.loads(stored.read_text())
+    document["ai"] = {
+        "realtime": {"status": "generated"},
+        "review": {"hidden": 3, "shortened": 1},
+    }
+    document["digest"] = digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
+        document["ai"],
+    )
+    document["plan_id"] = plan_id_of(
+        document["digest"], document["fingerprints"]["cursor_hash"], document["created_at"]
+    )
+    document["seal"] = seal_of(document, load_plan_key(project_dir))
+    replacement = stored.with_name(f"{document['plan_id']}.json")
+    stored.unlink()
+    replacement.write_text(json.dumps(document))
+
+    refused = await call(server, "drt_apply", plan_id=document["plan_id"], approved_by="me")
+
+    assert refused["applied"] is False
+    assert "only be applied with --exact" in refused["error"]
+    assert _writes(world) == []
     assert _writes(world) == []
 
 
