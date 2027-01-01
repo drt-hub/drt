@@ -12,7 +12,9 @@ from typing import Any, cast
 import pytest
 
 from drt.ai import (
+    AiErrorKind,
     AiOutcome,
+    AiProviderError,
     AiRequest,
     AiUsage,
     FakeAiClient,
@@ -31,14 +33,17 @@ from drt.engine.narrative import (
     MAX_NARRATIVE_CHUNK_TEXT,
     MAX_NARRATIVE_SOURCE_REFERENCE,
     NarrativeEngineError,
+    NarrativeExecution,
     build_narrative_request_plan,
     execute_narrative_request_plan,
     materialize_narrative_snapshot,
     serialized_ai_request_bytes,
 )
-from drt.engine.narrative_artifact import write_narrative_artifact
+from drt.engine.narrative_artifact import NarrativeArtifactError, write_narrative_artifact
+from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import _accumulate_result, run_sync
 from drt.sources.duckdb import DuckDBSource
+from drt.state.watermark import LocalWatermarkStorage
 
 
 def _narrative(**overrides: Any) -> dict[str, Any]:
@@ -73,6 +78,29 @@ def _sync(**narrative: Any) -> SyncConfig:
                     "output_schema": {"type": "object"},
                     "narrative": _narrative(**narrative),
                 }
+            },
+        }
+    )
+
+
+def _incremental_sync(**narrative: Any) -> SyncConfig:
+    return SyncConfig.model_validate(
+        {
+            "name": "narrative",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "watermark": {"storage": "local"},
+                "ai": {
+                    "provider": "anthropic",
+                    "mode": "realtime",
+                    "model": "claude-sonnet-test",
+                    "prompt": "unused row prompt",
+                    "output_schema": {"type": "object"},
+                    "narrative": _narrative(order_by=["id"], **narrative),
+                },
             },
         }
     )
@@ -146,6 +174,39 @@ class _NarrativeSequenceClient(_NarrativeFakeClient):
         self.requests.append(request)
         self.generated += 1
         return self.outcomes.pop(0)
+
+
+class _RaisingNarrativeClient(_NarrativeFakeClient):
+    def __init__(self, *, error_category: AiErrorKind = "delivery_unknown") -> None:
+        super().__init__()
+        self.error_category = error_category
+
+    def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
+        del error, request_sent
+        return self.error_category
+
+    def generate(self, request: AiRequest) -> AiOutcome:
+        self.requests.append(request)
+        self.generated += 1
+        raise AiProviderError("provider details must not escape", request_sent=True)
+
+
+def _artifact_components(
+    tmp_path: Path, artifact_path: str = "narratives/{sync_name}/{sync_run_id}.json"
+) -> tuple[SyncConfig, Any, Any, Any, Any]:
+    del tmp_path
+    sync = _sync(
+        delivery={
+            "type": "run_artifact",
+            "path": artifact_path,
+        }
+    )
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    narrative = sync.sync.ai.narrative
+    snapshot = materialize_narrative_snapshot([{"report_week": "2026-12-29"}], narrative)
+    plan = build_narrative_request_plan(snapshot, sync, _NarrativeSequenceClient([]))
+    execution = NarrativeExecution({"narrative": "ok"}, (), 1)
+    return sync, narrative, snapshot, plan, execution
 
 
 def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
@@ -359,6 +420,182 @@ def test_narrative_run_executes_after_load_and_writes_only_the_artifact(tmp_path
     assert source.extract_calls == 1
 
 
+def test_narrative_artifact_reuses_identical_payload_and_rejects_changes(tmp_path: Path) -> None:
+    _, narrative, snapshot, plan, execution = _artifact_components(tmp_path)
+
+    first = write_narrative_artifact(
+        tmp_path,
+        sync_name="narrative",
+        sync_run_id="same-run",
+        ai_provider="anthropic",
+        ai_model="model",
+        narrative=narrative,
+        snapshot=snapshot,
+        plan=plan,
+        execution=execution,
+    )
+    second = write_narrative_artifact(
+        tmp_path,
+        sync_name="narrative",
+        sync_run_id="same-run",
+        ai_provider="anthropic",
+        ai_model="model",
+        narrative=narrative,
+        snapshot=snapshot,
+        plan=plan,
+        execution=execution,
+    )
+    assert second == first
+
+    with pytest.raises(NarrativeArtifactError, match="differs"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="same-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=replace(execution, output={"narrative": "changed"}),
+        )
+
+
+def test_narrative_artifact_refuses_unreadable_and_symlink_targets(tmp_path: Path) -> None:
+    _, narrative, snapshot, plan, execution = _artifact_components(
+        tmp_path, "narratives/{sync_name}/unreadable-{sync_run_id}.json"
+    )
+    target = tmp_path / "narratives" / "narrative" / "unreadable-unreadable.json"
+    target.parent.mkdir(parents=True)
+    target.write_text("not json")
+    with pytest.raises(NarrativeArtifactError, match="unreadable"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="unreadable",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+    _, narrative, snapshot, plan, execution = _artifact_components(
+        tmp_path, "narratives/{sync_name}/linked-{sync_run_id}.json"
+    )
+    symlink_target = tmp_path / "narratives" / "narrative" / "linked-linked.json"
+    symlink_target.symlink_to(tmp_path / "outside.json")
+    with pytest.raises(NarrativeArtifactError, match="symlink"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="linked",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+    outside = _artifact_components(tmp_path)[1]
+    outside.delivery.path = "../outside/{sync_name}-{sync_run_id}.json"
+    with pytest.raises(NarrativeArtifactError, match="inside the project"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="outside",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=outside,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+
+def test_narrative_artifact_rejects_missing_delivery_and_atomic_write_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    narrative = sync.sync.ai.narrative
+    snapshot = materialize_narrative_snapshot([{"report_week": "2026-12-29"}], narrative)
+    plan = build_narrative_request_plan(snapshot, sync, _NarrativeSequenceClient([]))
+    execution = NarrativeExecution({"narrative": "ok"}, (), 1)
+
+    with pytest.raises(NarrativeArtifactError, match="explicit run_artifact"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="missing-delivery",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+    _, narrative, snapshot, plan, execution = _artifact_components(
+        tmp_path, "narratives/{sync_name}/collision-{sync_run_id}.json"
+    )
+    target = tmp_path / "narratives" / "narrative" / "collision-collision.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.parent / ".collision-collision.json.collision.tmp"
+    temporary.write_text("occupied")
+    with pytest.raises(NarrativeArtifactError, match="already in progress"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="collision",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+    temporary.unlink()
+    _, narrative, snapshot, plan, execution = _artifact_components(
+        tmp_path, "narratives/{sync_name}/atomic-failure-{sync_run_id}.json"
+    )
+    monkeypatch.setattr(Path, "replace", lambda self, target: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(NarrativeArtifactError, match="written atomically"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="atomic-failure",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+    _, narrative, snapshot, plan, execution = _artifact_components(
+        tmp_path, "narratives/{sync_name}/cleanup-{sync_run_id}.json"
+    )
+    monkeypatch.setattr(
+        Path, "unlink", lambda self, missing_ok=False: (_ for _ in ()).throw(OSError())
+    )
+    with pytest.raises(NarrativeArtifactError, match="written atomically"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="cleanup",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+
 def test_narrative_skips_incomplete_destination_run_without_provider_call(tmp_path: Path) -> None:
     class _FailedDestination(_Destination):
         def load(
@@ -420,6 +657,188 @@ def test_narrative_delivery_unknown_is_not_retried(tmp_path: Path) -> None:
     assert result.ai_narrative is not None
     assert result.ai_narrative["status"] == "skipped"
     assert client.generated == 1
+    assert not (tmp_path / "narratives").exists()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        AiOutcome("refusal", error_category="refusal"),
+        AiOutcome("success", output={"narrative": "partial"}, stop_reason="max_tokens"),
+        AiOutcome("success", output={"unexpected": "field"}),
+    ],
+    ids=["refusal", "truncated", "invalid-output"],
+)
+@pytest.mark.parametrize(
+    ("on_error", "status", "failed", "expected_watermark"),
+    [("skip", "skipped", 0, "1"), ("fail", "failed", 1, "0")],
+)
+def test_narrative_provider_failure_obeys_policy_and_watermark(
+    tmp_path: Path,
+    outcome: AiOutcome,
+    on_error: str,
+    status: str,
+    failed: int,
+    expected_watermark: str,
+) -> None:
+    sync = _incremental_sync(
+        on_error=on_error,
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    watermark = LocalWatermarkStorage(tmp_path)
+    watermark.save("narrative", "0")
+    client = _NarrativeSequenceClient([outcome])
+
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        watermark_storage=watermark,
+        observer=StatePersistingObserver(None, watermark),
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id=f"sync-{on_error}",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.failed == failed
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == status
+    assert any("narrative" in message for message in (result.errors + result.warnings))
+    assert watermark.get("narrative") == expected_watermark
+    assert client.generated == 1
+    assert not (tmp_path / "narratives").exists()
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_narrative_budget_failure_is_reported_without_provider_spend(
+    tmp_path: Path, on_error: str
+) -> None:
+    sync = _incremental_sync(
+        max_input_tokens=1,
+        on_error=on_error,
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    watermark = LocalWatermarkStorage(tmp_path)
+    watermark.save("narrative", "0")
+    client = _NarrativeSequenceClient([])
+
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        watermark_storage=watermark,
+        observer=StatePersistingObserver(None, watermark),
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id=f"budget-{on_error}",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == ("failed" if on_error == "fail" else "skipped")
+    assert result.failed == (1 if on_error == "fail" else 0)
+    assert client.generated == 0
+    assert watermark.get("narrative") == ("0" if on_error == "fail" else "1")
+
+
+def test_narrative_artifact_failure_is_safe_and_required(tmp_path: Path) -> None:
+    sync = _incremental_sync(
+        on_error="fail",
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    watermark = LocalWatermarkStorage(tmp_path)
+    watermark.save("narrative", "0")
+    client = _NarrativeSequenceClient([AiOutcome("success", output={"narrative": "ok"})])
+
+    def failing_writer(*args: Any, **kwargs: Any) -> str:
+        del args, kwargs
+        raise OSError("filesystem details must not escape")
+
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        watermark_storage=watermark,
+        observer=StatePersistingObserver(None, watermark),
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="artifact-failure",
+        narrative_artifact_writer=failing_writer,
+    )
+
+    assert result.failed == 1
+    assert result.ai_narrative == {
+        "status": "failed",
+        "delivery": "run_artifact",
+        "provider_calls": 0,
+        "generation": "unavailable",
+    }
+    assert result.errors == ["sync.ai.narrative encountered an unexpected bounded failure."]
+    assert watermark.get("narrative") == "0"
+    assert client.generated == 1
+
+
+def test_narrative_incomplete_run_skips_generation_and_preserves_watermark(tmp_path: Path) -> None:
+    class _FailedDestination(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del records, config, sync_options
+            return SyncResult(failed=1)
+
+    sync = _incremental_sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        }
+    )
+    watermark = LocalWatermarkStorage(tmp_path)
+    watermark.save("narrative", "0")
+    client = _NarrativeSequenceClient([])
+
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1}]),
+        _FailedDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        watermark_storage=watermark,
+        observer=StatePersistingObserver(None, watermark),
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="incomplete",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.ai_narrative == {
+        "status": "skipped",
+        "delivery": "run_artifact",
+        "provider_calls": 0,
+        "generation": "unavailable",
+        "reason": "incomplete_run",
+    }
+    assert result.failed == 1
+    assert client.generated == 0
+    assert watermark.get("narrative") == "0"
     assert not (tmp_path / "narratives").exists()
 
 
@@ -782,6 +1201,22 @@ def test_narrative_reduce_rejects_refused_or_truncated_output(outcome: AiOutcome
     plan = build_narrative_request_plan(snapshot, sync, client)
 
     with pytest.raises(NarrativeEngineError, match="output"):
+        execute_narrative_request_plan(plan, sync, client)
+    assert client.generated == 1
+
+
+@pytest.mark.parametrize("stage", ["chunk", "final"])
+def test_narrative_provider_exception_is_classified_without_leaking_text(stage: str) -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    rows = [{"report_week": "2026-12-29"}]
+    if stage == "chunk":
+        rows.append({"report_week": "2026-12-30"})
+    snapshot = materialize_narrative_snapshot(rows, sync.sync.ai.narrative)
+    client = _RaisingNarrativeClient(error_category="refusal")
+    plan = build_narrative_request_plan(snapshot, sync, client)
+
+    with pytest.raises(NarrativeEngineError, match=f"{stage} provider operation failed: refusal"):
         execute_narrative_request_plan(plan, sync, client)
     assert client.generated == 1
 
