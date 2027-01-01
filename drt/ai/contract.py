@@ -220,6 +220,7 @@ def ensure_ai_execution_allowed(
     dry_run: bool,
     entrypoint: str = "library",
     execution_enabled: bool = False,
+    allow_plan_generation: bool = False,
 ) -> None:
     """Allow only the implemented realtime ``drt run`` execution path.
 
@@ -241,6 +242,13 @@ def ensure_ai_execution_allowed(
             "sync.ai.narrative execution is not implemented yet; no source extraction or "
             "provider call was made."
         )
+    if entrypoint == "plan" and allow_plan_generation:
+        if ai.mode != "realtime":
+            raise ValueError(
+                "drt plan --generate-ai supports only sync.ai mode: realtime; "
+                "batch and narrative plans remain unavailable."
+            )
+        return
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
             "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."

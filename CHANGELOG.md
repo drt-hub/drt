@@ -89,6 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed before model spend. Lookup values participate in input-token guards
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
+- **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
+  now keeps its default no-spend behavior while `--generate-ai` explicitly
+  generates validated `row.ai` output only when an age-encrypted exact-replay
+  sidecar is requested. Reviews render bounded `row.ai` values, exact apply
+  delivers the sealed reviewed rows without model calls, and non-exact apply
+  refuses generated-AI plans. Coverage uses the existing fake provider and
+  exact-replay sidecar; batch, narrative, live providers, MCP and new storage
+  backends remain out of scope.
 
 ## [1.5.1] - 2027-01-01
 

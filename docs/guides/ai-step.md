@@ -1349,3 +1349,39 @@ request, and 429 guidance above were checked against Google's current
 [troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
 pages. Live model compatibility and billing/account behavior are not claimed
 by the fake-client test suite.
+
+## Reviewing AI output before delivery
+
+`drt plan --select <sync> --include-values --recipient <age key> --generate-ai --out plan.json`
+calls the model (it spends), prints the generated `row.ai` values for changed
+rows, and seals the reviewed rows in the encrypted payload. `drt apply --exact`
+delivers those rows without calling the model again.
+
+Before the first model call drt consumes the complete post-transform, post-mask
+source snapshot, checks the payload row cap, and reads the destination once with
+an empty `row.ai` stand-in. NULL or duplicate keys, unsupported destination
+values, or an unreadable destination therefore stop the plan before anything is
+spent. The 10 MiB payload cap is also checked against the snapshot without
+`row.ai`; generated output is unknowable until after the model call, so a plan
+can still become unavailable if the final reviewed payload crosses that
+remaining limit. `row.ai` is an object, so DuckDB destinations cannot be planned
+with `--generate-ai`; `drt run` still writes to them.
+
+Destinations with `manage_table: true`, `on_schema_change` or `version_column` are
+not supported with `--generate-ai` yet. The
+source is read once, so the rows that were checked are the rows the model sees.
+
+The review prints at most 50 rows and shortens values over 500 characters. The
+authenticated `plan.json` records the hidden and shortened counts under
+`ai.review`, without storing the values. `drt apply --exact` refuses before any
+destination write when either count is non-zero and reports both counts without
+printing output values. An operator who accepts that incomplete review must
+pass `--accept-partial-review`; the flag is invalid without `--exact` and on a
+non-AI plan. MCP does not expose exact replay or payload decryption, so its
+`drt_apply` path cannot bypass this check.
+
+The review lists and counts only the rows the plan marks as changed. Exact
+apply replays the whole snapshot, so rows the plan found unchanged are sent
+again with the values the destination already held when the plan was made. If
+one of them changes at the destination before apply, the drift check reports it;
+raising `--allow-drift-pct` lets the snapshot value overwrite that change.

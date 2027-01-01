@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -57,7 +58,12 @@ from drt.config.hooks import (
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
-from drt.config.sync_options import validate_ai_compatibility, validate_ai_degraded_destination
+from drt.config.sync_options import (
+    ensure_ai_exact_replay_policy,
+    ensure_ai_review_write_policy,
+    validate_ai_compatibility,
+    validate_ai_degraded_destination,
+)
 from drt.destinations.base import (
     Destination,
     ManagedDestinationTableCapable,
@@ -593,6 +599,8 @@ def _preflight_ai(
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     mask_fields_checked = False
+    plan_payload_max_rows = sync.sync._plan_payload_max_rows
+    plan_snapshot: list[dict[str, Any]] | None = [] if plan_payload_max_rows is not None else None
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
@@ -641,6 +649,15 @@ def _preflight_ai(
             record_batch = apply_ai_lookup_rows(record_batch, ai_lookup_maps)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
             ensure_ai_output_columns_available(record, ai_config)
+            if plan_snapshot is not None:
+                assert plan_payload_max_rows is not None
+                plan_snapshot.append(dict(record))
+                if len(plan_snapshot) > plan_payload_max_rows:
+                    raise ValueError(
+                        "exact replay payload has more than "
+                        f"{plan_payload_max_rows} rows; --max-payload-rows is "
+                        f"{plan_payload_max_rows}. No model call was made."
+                    )
             if not ai_config.skip_unchanged:
                 eligible_rows += 1
                 if eligible_rows > ai_config.max_rows:
@@ -710,6 +727,22 @@ def _preflight_ai(
                 )
                 if (prompt_source is None or prompt != effective_prompt) and not has_context_lookup:
                     previews.append(redact_prompt_preview(prompt))
+
+    if plan_snapshot is not None:
+        serializer = sync.sync._plan_payload_serializer
+        if serializer is not None and sync.sync._plan_payload_max_bytes is not None:
+            try:
+                snapshot_bytes = len(serializer(plan_snapshot))
+            except ValueError as exc:
+                raise ValueError(f"{exc}. No model call was made.") from exc
+            if snapshot_bytes > sync.sync._plan_payload_max_bytes:
+                raise ValueError(
+                    f"exact replay payload without row.ai output is {snapshot_bytes} bytes; "
+                    f"the byte cap is {sync.sync._plan_payload_max_bytes} bytes. "
+                    "No model call was made."
+                )
+        if plan_snapshot:
+            _probe_plan_destination(plan_snapshot, sync)
 
     # This iterator is intentionally empty because preflight must never itself
     # write or generate; the caller re-extracts after the guards pass.
@@ -1164,7 +1197,7 @@ def _ensure_ai_lookups_supported(
     reasons: list[str] = []
     if ai.mode == "batch":
         reasons.append("sync.ai.mode: batch")
-    if sync.sync._planning:
+    if sync.sync._planning or ai_entry_point == "plan":
         reasons.append("drt plan")
     if not dry_run and ai_entry_point != "run":
         reasons.append(f"entry point {ai_entry_point!r}")
@@ -1205,6 +1238,42 @@ def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None 
         f"stop_reason={stop_reason}, attempts={outcome.attempts}"
     )
     return f"{message}, row_ref={row_ref}" if row_ref is not None else message
+
+
+def _probe_plan_destination(records: list[dict[str, Any]], sync: SyncConfig) -> None:
+    """Refuse an unplannable destination before any model call is paid for.
+
+    Reads the destination once with empty stand-ins for AI output, so a missing
+    table or column, or a column type the diff cannot compare, stops the plan
+    while it is still free.
+    """
+    from drt.engine.diff import compute_diff
+
+    ai_config = sync.sync.ai
+    probe_records: list[dict[str, Any]] = []
+    for record in records:
+        probe = dict(record)
+        if ai_config is not None and ai_config.include_ai:
+            probe["ai"] = {}
+        else:
+            probe.pop("ai", None)
+        if ai_config is not None:
+            probe.update({column: None for column in ai_config.output_columns.values()})
+        probe_records.append(probe)
+    try:
+        result = compute_diff(
+            probe_records,
+            sync.destination,
+            sync.sync,
+            limit=sys.maxsize,
+        )
+    except ValueError as exc:
+        raise ValueError(f"{str(exc).rstrip('.')}. No model call was made.") from exc
+    reason = result.delete_preview_unavailable_reason
+    if not result.supported:
+        reason = result.fallback_reason or "destination cannot report its contents"
+    if reason:
+        raise ValueError(f"{reason.rstrip('.')}. No model call was made.")
 
 
 def _ai_failed_output(config: Any) -> dict[str, Any]:
@@ -2039,6 +2108,7 @@ def run_sync(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_entry_point: str = "library",
+    generate_ai: bool = False,
     diff_fields: list[str] | None = None,
     sync_run_id: str | None = None,
     pre_extract_hook_already_run: bool = False,
@@ -2136,6 +2206,14 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    if generate_ai and not (
+        ai_entry_point == "plan" and dry_run and compute_diff and sync.sync._capture_plan_payload
+    ):
+        raise ValueError(
+            "generate_ai requires ai_entry_point='plan', dry_run=True, compute_diff=True, "
+            "and exact payload capture; no source extraction, provider call, or "
+            "destination write was made."
+        )
     _ensure_ai_deliver_if_supported(
         sync,
         destination,
@@ -2164,6 +2242,24 @@ def run_sync(
         dry_run=dry_run,
         ai_entry_point=ai_entry_point,
     )
+    if generate_ai and ai_config is not None:
+        ensure_ai_review_write_policy(sync.sync)
+        ensure_ai_exact_replay_policy(sync.sync)
+        configured: set[str] = getattr(sync.destination, "model_fields_set", set())
+        if getattr(sync.destination, "manage_table", False) or (
+            {"on_schema_change", "version_column"} & configured
+        ):
+            # Table preparation and schema validation run at write time, after
+            # the model has been paid for, so they cannot be checked here.
+            raise ValueError(
+                "--generate-ai does not support destinations with manage_table, "
+                "on_schema_change or version_column yet. "
+                "No model call was made."
+            )
+        # The pre-generation checks must not depend on the caller having set a cap.
+        if sync.sync._plan_payload_max_rows is None:
+            sync.sync._plan_payload_max_rows = 10_000
+
     if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
         validate_ai_on_failure_config(ai_config)
         validate_ai_degraded_destination(ai_config, sync.destination)
@@ -2191,11 +2287,17 @@ def run_sync(
             "narrative is a dry-run snapshot and cannot be submitted as a batch."
         )
     if ai_config is not None and ai_config.narrative is not None:
+        effective_ai_entry_point = (
+            ai_entry_point
+            if ai_entry_point != "library"
+            else ("run" if allow_ai_execution else "library")
+        )
         ensure_ai_execution_allowed(
             sync,
             dry_run=dry_run,
-            entrypoint="run" if allow_ai_execution else "library",
+            entrypoint=effective_ai_entry_point,
             execution_enabled=allow_ai_execution,
+            allow_plan_generation=generate_ai,
         )
         if extract_limit is not None:
             raise ValueError(
@@ -2233,6 +2335,12 @@ def run_sync(
             "sync.ai mode: batch is supported only by `drt run`; MCP, serve, "
             "library/orchestrator, plan/apply, and retry do not submit batches."
         )
+    effective_ai_entry_point = (
+        ai_entry_point
+        if ai_entry_point != "library"
+        else ("run" if allow_ai_execution else "library")
+    )
+
     if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
         if ai_config.mode != "realtime":
             raise ValueError(
@@ -2253,8 +2361,9 @@ def run_sync(
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
-        entrypoint="run" if allow_ai_execution else "library",
+        entrypoint=effective_ai_entry_point,
         execution_enabled=allow_ai_execution,
+        allow_plan_generation=generate_ai,
     )
     if ai_config is not None and ai_config.mode == "batch":
         if ai_batch is None and (
@@ -2443,7 +2552,7 @@ def run_sync(
     # Provider startup warnings belong to the run boundary, not the row loop.
     # Resolve the adapter once here so a windowed run also emits one warning.
     run_ai_client = ai_client
-    if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+    if sync.sync.ai is not None and allow_ai_execution and (not dry_run or generate_ai):
         run_ai_client = ai_client or get_ai_client(sync.sync.ai)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
@@ -2488,7 +2597,12 @@ def run_sync(
                 run_span.set_attribute("run.id", run_id)
             run_ai_parent_context = capture_current_context()
             try:
-                if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+                if (
+                    sync.sync.ai is not None
+                    and allow_ai_execution
+                    and (not dry_run or generate_ai)
+                    and not exact
+                ):
                     assert run_ai_client is not None
                     ensure_available = getattr(run_ai_client, "ensure_available", None)
                     if callable(ensure_available) and sync.sync.ai.mode != "batch":
@@ -2548,6 +2662,8 @@ def run_sync(
                     ai_batch_sleep=ai_batch_sleep,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    generate_ai=generate_ai,
+                    ai_entry_point=ai_entry_point,
                     ai_parent_context=run_ai_parent_context,
                     cache_warning_reporter=cache_warning_reporter,
                     diff_fields=diff_fields,
@@ -2982,6 +3098,8 @@ def _run_backfill_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    generate_ai: bool = False,
+    ai_entry_point: str = "library",
     ai_parent_context: Any = None,
     cache_warning_reporter: _AiCacheWarningReporter | None = None,
     sync_run_id: str | None = None,
@@ -3661,6 +3779,8 @@ def _run_sync_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    generate_ai: bool = False,
+    ai_entry_point: str = "library",
     ai_parent_context: Any = None,
     cache_warning_reporter: _AiCacheWarningReporter | None = None,
     pre_extract_hook_already_run: bool = False,
@@ -4006,6 +4126,19 @@ def _run_sync_body(
     # for REST/file sources and avoids per-dialect LIMIT/TOP SQL rendering).
     if extract_limit is not None:
         records_iter = islice(records_iter, extract_limit)
+
+    # A reviewed plan reads the source once: the rows that pass the checks are
+    # exactly the rows the model sees, even if the source changes meanwhile.
+    reviewed_rows: list[dict[str, Any]] | None = None
+    if generate_ai and sync.sync.ai is not None:
+        cap = sync.sync._plan_payload_max_rows or 10_000
+        reviewed_rows = list(islice(records_iter, cap + 1))
+        if len(reviewed_rows) > cap:
+            raise ValueError(
+                f"exact replay payload has more than {cap} rows; --max-payload-rows is "
+                f"{cap}. No model call was made."
+            )
+        records_iter = iter(reviewed_rows)
     new_cursor_value: str | None = last_cursor_value
     is_staged = isinstance(destination, StagedDestination)
     staged_count = 0
@@ -4059,7 +4192,7 @@ def _run_sync_body(
         if ai_config.narrative is None:
             input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
             ai_adapter = ai_client or get_ai_client(ai_config)
-        if ai_config.narrative is None and allow_ai_execution and not dry_run:
+        if ai_config.narrative is None and allow_ai_execution and (not dry_run or generate_ai):
             ensure_available = getattr(ai_adapter, "ensure_available", None)
             if callable(ensure_available):
                 ensure_available(ai_config)
@@ -4225,7 +4358,9 @@ def _run_sync_body(
                         identity_fields=ai_identity_fields,
                         prompt_template=ai_prompt_template,
                         prompt_source=ai_prompt_source,
-                        cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                        cache_skipped=(
+                            ai_preflight_cache_skipped if dry_run and not generate_ai else None
+                        ),
                         cache_warning_reporter=cache_warning_reporter,
                     )
                 )
@@ -4241,10 +4376,12 @@ def _run_sync_body(
                     total_result.failed += 1
                     total_result.errors.append(preflight_contract_error)
                 elif not contract_failed and not ai_batch_resume:
-                    records_iter = _reextract_for_ai()
+                    records_iter = (
+                        iter(reviewed_rows) if reviewed_rows is not None else _reextract_for_ai()
+                    )
                     if extract_limit is not None:
                         records_iter = islice(records_iter, extract_limit)
-                if not dry_run and not ai_batch_resume:
+                if (not dry_run or generate_ai) and not ai_batch_resume:
                     ai_spend_budget = _AiSpendBudget(
                         ai_config.max_rows,
                         ai_config.max_input_tokens if input_token_limit_enabled else None,
@@ -4541,7 +4678,7 @@ def _run_sync_body(
             # the destination write.  A failed row is sent to the existing
             # observer/DLQ path with only a stable reference and category; its
             # prompt and model output never enter a result or dead letter.
-            if ai_config is not None and not dry_run:
+            if ai_config is not None and (not dry_run or generate_ai) and not exact:
                 assert ai_adapter is not None
                 if ai_config.mode == "batch":
                     # Rows are only collected here. Nothing is durable, submitted or
@@ -4601,6 +4738,11 @@ def _run_sync_body(
                     total_result.ai_rows = ai_spend_budget.rows
                     total_result.ai_input_tokens_estimate = ai_spend_budget.input_tokens
                 if ai_failures:
+                    if generate_ai:
+                        raise ValueError(
+                            "sync.ai generation failed; the plan is unavailable and no "
+                            "partial AI output was retained."
+                        )
                     total_result.failed += len(ai_failures)
                     ai_dead_letters: list[DeadLetter] = []
                     for failed_index, failed_record, outcome in ai_failures:
