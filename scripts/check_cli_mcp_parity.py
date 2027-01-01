@@ -224,6 +224,10 @@ COMMAND_EXCLUSIONS: dict[str, dict[str, str]] = {
             "MCP approval is the client's permission prompt for drt_apply plus the "
             "mandatory approved_by, both recorded with the run (#1220)"
         ),
+        "--accept-partial-review": (
+            "accepting unreviewed AI output is an operator decision; this is "
+            "intentionally CLI-only, and MCP apply must refuse partial-review plans"
+        ),
         "--exact": (
             "agents must not decrypt or replay staged row values; MCP apply stays "
             "verify-by-replan and value-free (ADR 0014, #1221)"
