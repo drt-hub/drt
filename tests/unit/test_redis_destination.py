@@ -29,15 +29,19 @@ class FakePipeline:
     def persist(self, key: str) -> None:
         self.commands.append(("persist", key))
 
-    def execute(self) -> list[bool]:
+    def execute(self) -> list[int]:
+        results: list[int] = []
         for command, args in self.commands:
             if command == "hset":
                 self.client.hset(args[0], mapping=args[1])
+                results.append(0)
             elif command == "expire":
                 self.client.expire(*args)
+                results.append(1)
             else:
                 self.client.persist(args)
-        return [True] * len(self.commands)
+                results.append(0)
+        return results
 
 
 class FakeRedis:
@@ -203,6 +207,32 @@ def test_hash_upsert_without_ttl_and_value_serialization(
     assert client.persists == ["feature:u1"]
 
 
+def test_hash_upsert_does_not_treat_a_false_persist_reply_as_row_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PERSIST returns 0 when the key is already persistent, which is success."""
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+
+    class AlreadyPersistentPipeline(FakePipeline):
+        def execute(self) -> list[int]:
+            super().execute()
+            return [1, 0]
+
+    class AlreadyPersistentRedis(FakeRedis):
+        def pipeline(self, *, transaction: bool) -> AlreadyPersistentPipeline:
+            assert transaction is True
+            return AlreadyPersistentPipeline(self)
+
+    result = RedisDestination(_factory(AlreadyPersistentRedis(), {})).load(
+        [{"user_id": "u1", "score": 1}],
+        _config(value_format="hash"),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    assert result.failed == 0
+
+
 def test_type_mismatch_is_a_safe_row_failure_and_preserves_existing_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,7 +337,7 @@ def test_hash_pipeline_failure_is_recorded_without_driver_text(
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
 
     class FailingPipeline(FakePipeline):
-        def execute(self) -> list[bool]:
+        def execute(self) -> list[int]:
             raise RuntimeError("redis://user:password@example.invalid secret")
 
     class FailingRedis(FakeRedis):

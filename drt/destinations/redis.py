@@ -173,6 +173,11 @@ class RedisDestination:
             pipeline.persist(key)
         else:
             pipeline.expire(key, ttl_seconds)
+        # The transaction reply contains one result per command. Those are
+        # command-level values, not row success flags: HSET may return 0 when
+        # every field already exists, and PERSIST returns 0 when the key had
+        # no expiry. A successful EXEC (i.e. no exception) acknowledges the
+        # row; do not use the truthiness of either reply for that decision.
         pipeline.execute()
 
 
