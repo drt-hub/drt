@@ -322,13 +322,31 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 The release still carries the existing evidence caveats. Live AI and warehouse smokes that need owner credentials/accounts are not claims of completion; the v1.4 windowed-backfill live smoke remains outstanding, and the Databricks dwh-smoke leg remains blocked by the inactive workspace. Redshift and BigQuery read-back coverage also retain their changelog caveats where tests are fake-client or PostgreSQL-compatible rather than live-cloud verification.
 
-**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)**, **#1548 (AI output columns)**, **#1551 (try a prompt on a few rows)**, **#1555 (optionally deliver a row without AI output when the model call fails; the default stays fail-closed)**, and records of live checks with the version and date they were run.
+**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)** and records of live checks with the version and date they were run. The AI-output and docs items that are on `main` but still await a release are grouped below as v1.5.1.
 
 **Priority after v1.5.0:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors. #1555 is pulled ahead of the rest of the AI work because it does not depend on the other AI slices.
 
+## v1.5.1 — AI output and docs pass (planned)
+
+**Status: planned, not shipped.** The implementation is on `main`; this section
+groups the release work without claiming that a v1.5.1 package or tag exists.
+
+| Area | Status / scope |
+|---|---|
+| AI output | **#1548** — `sync.ai.output_columns` maps validated top-level model properties to dedicated destination columns; `include_ai` can omit the nested object. |
+| AI delivery policy | **#1550 / #1555** — exact `sync.ai.deliver_if` filtering counts skipped rows; realtime `on_failure: deliver_without_ai` can deliver degraded rows only through the supported template destinations and reports its counter. |
+| AI provenance | `metadata_columns.ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at` record per-row provenance; legacy cache entries without provenance write `null`. |
+| AI operator workflow | **#1551** — `drt ai-preview` previews up to 20 realtime rows without destination writes; AI cache read/write failures are non-fatal and produce bounded warnings. |
+| MCP | `drt_run_sync` documents and returns AI filter/degraded-delivery counters, including counters preserved in partial-failure responses. |
+| Docs / skills | AI first-run quickstart, warehouse approval recipe, LLM references, AI/metadata guides, and the paired `drt-create-sync` / `drt-review-sync` skills and commands are kept current. |
+
+The release remains subject to the existing live-service evidence caveats. The
+items above are not a CHANGELOG entry and do not change the current package
+version.
+
 ## v1.6.0 — Review AI output before sending (planned)
 
-**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1550 row filtering by AI output**, **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**).
+**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**). The row-filtering slice **#1550** is delivered on `main` and moved to the planned v1.5.1 release section above.
 
 The remaining v1.6 track is the work below that is not done: run-level AI narrative execution and delivery (the v1.5 planning seams are not execution); Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; the remaining Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
 

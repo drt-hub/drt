@@ -222,7 +222,7 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. AI results may include `rows_skipped_ai_filter` for `sync.ai.deliver_if` and `ai_rows_delivered_without_ai` for the opt-in degraded delivery policy; a partial failure keeps these delivery counters when available. Cache read/write failures are non-fatal and appear as bounded warnings. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
 | `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True`; runtime values and raw errors are removed from the response |
 | `drt_get_status(sync_name=None)` | Returns last run result(s); cursor values and raw errors are redacted |
 | `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
@@ -241,6 +241,8 @@ drt mcp run   # starts stdio MCP server
 | `drt_doctor()` | Returns structured environment diagnostics |
 
 The MCP server reads from the current working directory (the drt project root).
+
+For a minimal local AI setup, start with [the AI first-run quickstart](../guides/ai-step-quickstart.md). When model output needs a human approval gate before publication, use [the warehouse approval recipe](../guides/ai-warehouse-approval.md), which separates enrichment from approved delivery. `drt ai-preview` is deliberately CLI-only: it performs explicit provider generation on up to 20 rows and is not exposed as an MCP tool.
 
 ## Orchestration
 
