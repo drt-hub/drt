@@ -21,6 +21,9 @@ from drt.ai import (
     NarrativeCapableAiClient,
     ensure_ai_execution_allowed,
 )
+from drt.ai.providers.anthropic import AnthropicAdapter
+from drt.ai.providers.gemini import GeminiAdapter
+from drt.ai.providers.openai import OpenAIAdapter
 from drt.cli.output import print_dry_run_summary
 from drt.config.ai import MAX_NARRATIVE_ROWS, AiConfig, AiNarrativeConfig
 from drt.config.credentials import BigQueryProfile, DuckDBProfile
@@ -39,7 +42,11 @@ from drt.engine.narrative import (
     materialize_narrative_snapshot,
     serialized_ai_request_bytes,
 )
-from drt.engine.narrative_artifact import NarrativeArtifactError, write_narrative_artifact
+from drt.engine.narrative_artifact import (
+    NarrativeArtifactError,
+    read_narrative_artifact,
+    write_narrative_artifact,
+)
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import _accumulate_result, run_sync
 from drt.sources.duckdb import DuckDBSource
@@ -81,6 +88,23 @@ def _sync(**narrative: Any) -> SyncConfig:
             },
         }
     )
+
+
+def _sync_with_ai(**updates: Any) -> SyncConfig:
+    value = _sync().model_dump()
+    value["sync"]["ai"].update(updates)
+    if value["sync"]["ai"].get("provider") != "claude_code":
+        for field_name in {
+            "enabled",
+            "acknowledge_experimental",
+            "binary",
+            "effort",
+            "max_budget_usd",
+            "timeout",
+            "env_passthrough",
+        }:
+            value["sync"]["ai"].pop(field_name, None)
+    return SyncConfig.model_validate(value)
 
 
 def _incremental_sync(**narrative: Any) -> SyncConfig:
@@ -704,6 +728,117 @@ def test_narrative_artifact_rejects_missing_delivery_and_atomic_write_failures(
         )
 
 
+def test_read_narrative_artifact_rejects_unreadable_invalid_and_mismatched_payloads(
+    tmp_path: Path,
+) -> None:
+    _, narrative, snapshot, plan, execution = _artifact_components(tmp_path)
+    write_narrative_artifact(
+        tmp_path,
+        sync_name="narrative",
+        sync_run_id="read-run",
+        ai_provider="anthropic",
+        ai_model="model",
+        narrative=narrative,
+        snapshot=snapshot,
+        plan=plan,
+        execution=execution,
+    )
+    target = tmp_path / "narratives" / "narrative" / "read-run.json"
+    valid = json.loads(target.read_text())
+
+    target.write_text("not json")
+    with pytest.raises(NarrativeArtifactError, match="unreadable"):
+        read_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="read-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+        )
+
+    target.write_text("[]")
+    with pytest.raises(NarrativeArtifactError, match="invalid shape"):
+        read_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="read-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+        )
+
+    mismatched = dict(valid)
+    mismatched["sync_name"] = "other"
+    target.write_text(json.dumps(mismatched))
+    with pytest.raises(NarrativeArtifactError, match="does not match"):
+        read_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="read-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+        )
+
+    invalid_output = dict(valid)
+    invalid_output["output"] = {"narrative": 7}
+    target.write_text(json.dumps(invalid_output))
+    with pytest.raises(NarrativeArtifactError, match="failed its schema"):
+        read_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="read-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+        )
+
+    missing_metadata = dict(valid)
+    del missing_metadata["budget"]
+    target.write_text(json.dumps(missing_metadata))
+    with pytest.raises(NarrativeArtifactError, match="missing bounded metadata"):
+        read_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="read-run",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+        )
+
+
+def test_narrative_artifact_rejects_unresolvable_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, narrative, snapshot, plan, execution = _artifact_components(tmp_path)
+    original_resolve = Path.resolve
+
+    def fail_parent_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+        if self.name == "narrative":
+            raise OSError("cannot inspect parent")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_parent_resolve)
+    with pytest.raises(NarrativeArtifactError, match="parent could not be resolved"):
+        write_narrative_artifact(
+            tmp_path,
+            sync_name="narrative",
+            sync_run_id="unresolvable",
+            ai_provider="anthropic",
+            ai_model="model",
+            narrative=narrative,
+            snapshot=snapshot,
+            plan=plan,
+            execution=execution,
+        )
+
+
 def test_narrative_skips_incomplete_destination_run_without_provider_call(tmp_path: Path) -> None:
     class _FailedDestination(_Destination):
         def load(
@@ -843,6 +978,94 @@ def test_narrative_provider_error_leaves_sync_successful(tmp_path: Path) -> None
     assert result.ai_narrative is not None
     assert result.ai_narrative["status"] == "skipped"
     assert watermark.get("narrative") == "1"
+
+
+@pytest.mark.parametrize("estimate_mode", ["raises", "invalid"])
+def test_narrative_plan_fails_closed_on_unsafe_token_estimate(estimate_mode: str) -> None:
+    class _UnsafeEstimateClient(_NarrativeSequenceClient):
+        def estimate_tokens(self, request: AiRequest) -> Any:
+            del request
+            if estimate_mode == "raises":
+                raise RuntimeError("provider estimate details must not escape")
+            return -1
+
+    sync = _sync()
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29"}], sync.sync.ai.narrative
+    )
+
+    with pytest.raises(NarrativeEngineError, match="safe provider input-token estimate"):
+        build_narrative_request_plan(snapshot, sync, _UnsafeEstimateClient([]))
+
+
+def test_narrative_plan_and_execution_require_narrative_configuration() -> None:
+    configured = _sync()
+    assert configured.sync.ai is not None and configured.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29"}], configured.sync.ai.narrative
+    )
+    configured.sync.ai.narrative = None
+    client = _NarrativeSequenceClient([])
+
+    with pytest.raises(NarrativeEngineError, match="not configured"):
+        build_narrative_request_plan(snapshot, configured, client)
+
+    valid_sync = _sync()
+    assert valid_sync.sync.ai is not None and valid_sync.sync.ai.narrative is not None
+    valid_snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29"}], valid_sync.sync.ai.narrative
+    )
+    plan = build_narrative_request_plan(valid_snapshot, valid_sync, client)
+    valid_sync.sync.ai.narrative = None
+    with pytest.raises(NarrativeEngineError, match="not configured"):
+        execute_narrative_request_plan(plan, valid_sync, client)
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"provider": "claude_code"}, "provider 'claude_code' is not supported"),
+        ({"skip_unchanged": True}, "skip_unchanged is not supported"),
+        ({"on_failure": "deliver_without_ai"}, "cannot use on_failure"),
+        ({"output_columns": {"narrative": "string"}}, "cannot use sync.ai.output_columns"),
+    ],
+)
+def test_narrative_rejects_unsupported_ai_settings(updates: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _sync_with_ai(**updates)
+
+
+def test_narrative_openai_schema_validation_and_provider_rendering() -> None:
+    openai_sync = _sync_with_ai(
+        provider="openai",
+        auth={"api_key_env": "OPENAI_API_KEY"},
+        output_schema={
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    )
+    assert openai_sync.sync.ai is not None
+    assert openai_sync.sync.ai.narrative is not None
+    assert openai_sync.sync.ai.narrative.output_schema["type"] == "object"
+
+    anthropic = _sync().sync.ai
+    assert anthropic is not None and anthropic.narrative is not None
+    provider_configs = [
+        (AnthropicAdapter(), _sync().sync.ai),
+        (
+            GeminiAdapter(),
+            _sync_with_ai(provider="gemini", narrative=None).sync.ai,
+        ),
+        (OpenAIAdapter(), openai_sync.sync.ai),
+    ]
+    for adapter, config in provider_configs:
+        assert config is not None
+        request = adapter.render_narrative_request(config, anthropic.narrative, "prompt")
+        assert request.output_schema == anthropic.narrative.output_schema
+        assert request.max_output_tokens == anthropic.narrative.max_output_tokens
 
 
 def test_narrative_budget_failure_is_reported_without_provider_spend(tmp_path: Path) -> None:
@@ -1536,6 +1759,31 @@ def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
     assert source.rows_consumed == 3
     assert result.ai_narrative is not None
     assert result.ai_narrative["status"] == "skipped"
+
+
+def test_narrative_capture_unexpected_failure_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_canonicalization(row: dict[str, Any]) -> int:
+        del row
+        raise RuntimeError("capture internals must not escape")
+
+    monkeypatch.setattr("drt.engine.sync.canonical_narrative_row_bytes", fail_canonicalization)
+    result = run_sync(
+        _sync(),
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+    )
+
+    assert result.failed == 0
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
+    assert result.warnings == [
+        "sync.ai.narrative skipped: unexpected bounded capture failure; narrative capture stopped."
+    ]
 
 
 def test_sync_result_keeps_ai_narrative_after_warnings() -> None:
