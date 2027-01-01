@@ -12,11 +12,11 @@
   "15 public/frozen Protocols all `@runtime_checkable`" premise does not yet
   hold. Land #992 before (or in the same merge window as) this ADR.
 - **Implementation:** none directly. This ADR sets the policy #304 enforces
-  and the freeze-scope call each of the 23 Protocols below needs.
+  and the freeze-scope call each of the 24 Protocols below needs.
 
 ## Context
 
-drt has 23 `typing.Protocol` interfaces spanning destinations (`Destination`,
+drt has 24 `typing.Protocol` interfaces spanning destinations (`Destination`,
 `ConnectionTestable`, `MatchPolicyCapable`, `ModeCapable`, `StagedDestination`,
 `OrphanCleanup`, `QueryableDestination`, `RowCountable`, `RateLimitKeyed`,
 `RateLimiterBackend`, `LimiterFactory`), sources
@@ -64,7 +64,7 @@ unsafe once implementers are accounted for, not just callers.
 
 **The rule instead: treat any change to an already-shipped Protocol
 method's signature — parameters or return type, narrowing or widening — as
-breaking.** For any of the 23 Protocols:
+breaking.** For any of the 24 Protocols:
 
 | Change | Breaking? |
 |---|---|
@@ -78,10 +78,11 @@ breaking.** For any of the 23 Protocols:
 
 ## The sanctioned extension mechanism
 
-8 of the 23 Protocols already exist specifically to route around the
+9 of the 24 Protocols already exist specifically to route around the
 no-default-method problem: `ConnectionTestable`, `MatchPolicyCapable`,
-`ModeCapable`, `StagedDestination`, `OrphanCleanup`, `QueryableDestination`
-(destinations), and `IncrementalSource`, `ManagedTableCapable` (sources). Each is checked structurally —
+`ModeCapable`, `StagedDestination`, `OrphanCleanup`, `QueryableDestination`,
+and `OutcomeAwareFinalizer` (destinations), and `IncrementalSource`,
+`ManagedTableCapable` (sources). Each is checked structurally —
 `isinstance(dest, MatchPolicyCapable)` — rather than being a required part of
 `Destination`/`Source`. A destination that doesn't implement the capability
 is simply not that shape; the engine branches on it rather than requiring it.
@@ -162,6 +163,7 @@ One is explicitly internal:
 | `MatchPolicyCapable` | `drt/destinations/base.py` | Public, frozen (optional-capability) |
 | `ModeCapable` | `drt/destinations/base.py` | Public, frozen (optional-capability) — the `sync.mode: replace`/`mirror` fail-fast extension point ([#1042](https://github.com/drt-hub/drt/issues/1042)) |
 | `StagedDestination` | `drt/destinations/base.py` | Public, frozen (optional-capability) |
+| `OutcomeAwareFinalizer` | `drt/destinations/base.py` | Public, **not yet frozen** — additive commit/abort capability from [ADR 0030](0030-finalize-only-after-success.md); its distinct method names keep legacy `finalize_sync()` implementations outside the structural check |
 | `OrphanCleanup` | `drt/destinations/base.py` | Public, frozen (optional-capability) |
 | `QueryableDestination` | `drt/destinations/base.py` | Public, frozen (optional-capability extension of `Destination`) |
 | `NativeIdempotencyCapable` | `drt/destinations/base.py` | Public, **not yet frozen** — new in [#897](https://github.com/drt-hub/drt/issues/897), config surface only; no destination implements it yet, so its method set (`supports_native_idempotency_key(config)`) hasn't been exercised against a real caller. Freeze it the same way `ManagedTableCapable` was — once a first destination wires it, or once #304's freeze-scope review reaches it. |

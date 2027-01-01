@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Outcome-aware finalization foundation** ([ADR 0030](docs/adr/0030-finalize-only-after-success.md)): adds the additive `OutcomeAwareFinalizer` capability and an engine-owned completion gate. New-capability destinations commit only after normal, fully consumed, zero-failure runs; incomplete runs use non-destructive `abort_sync()` while `reset_write_state()` remains unconditional cleanup. Legacy `finalize_sync()` destinations retain their complete-run behavior, while destructive `replace`/`mirror` finalizers are blocked after incomplete or failed runs. Existing destinations are not migrated to the new capability in this first PR.
+
 - **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
 
 ### Added
