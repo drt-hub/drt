@@ -81,6 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
 
+- **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
+
+- **ClickHouse `sync.match_policy: update_only`** ([#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.
+
+- **Pipedrive organizations and deals** ([#1183](https://github.com/drt-hub/drt/issues/1183)): extends the existing Pipedrive destination with keyed search-then-create/update for `object: organization` (`match_field: name`) and `object: deal` (`match_field: title`). Uses the documented v2 exact-search, create and update endpoints, the existing per-sync key cache, ambiguous-create reconciliation and `retry_creates` safety gate, with PII-safe connector errors. Unsupported object/match-field combinations fail config validation. Persons and their request mappings/fingerprints are unchanged; coverage uses fake HTTP clients only, with no live calls.
+
+- **DuckDB ENUM upsert keys**: exact plan and dry-run diff read-back now accepts
+  `ENUM` columns as `upsert_key` values when source strings match the target's
+  declared labels. Invalid labels remain row errors; JSON and nested types
+  remain unavailable for keyed read-back.
+
 - **Opt-in OTLP/HTTP protobuf export**: the OpenTelemetry exporter now supports
   `http/protobuf` for traces and metrics through the standard global and
   per-signal OTLP protocol, endpoint, and header environment variables, plus

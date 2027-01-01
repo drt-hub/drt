@@ -76,10 +76,11 @@ destinations:
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_clickhouse_match_policy_smoke.py
       - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
       - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
-      - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
+      - "Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes. ClickHouse supports match_policy: update_only through synchronous ALTER TABLE ... UPDATE mutations; create_only is rejected because ReplacingMergeTree deduplication is eventual and ClickHouse has no atomic keyed insert/uniqueness primitive."
   postgres:
     evidence_tier: real local container
     tests:
