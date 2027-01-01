@@ -79,19 +79,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **CLI-only labelled AI prompt comparison** ([#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.
+## [1.5.1] - 2027-01-01
 
-- **AI cache warning coverage:** `sync.ai.deliver_if` now reports a content-safe
+- **CLI-only labelled AI prompt comparison** ([#1583](https://github.com/drt-hub/drt/pull/1583), issue [#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.
+
+- **AI cache warning coverage** ([#1578](https://github.com/drt-hub/drt/pull/1578), [#1584](https://github.com/drt-hub/drt/pull/1584)): `sync.ai.deliver_if` now reports a content-safe
   warning when caching filtered rows fails, matching the other AI cache paths;
   delivery remains unchanged and cache failures remain non-fatal.
 
-- **Per-row AI provenance metadata** ([#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
+- **Per-row AI provenance metadata** ([#1577](https://github.com/drt-hub/drt/pull/1577), issue [#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
 
 ### Documentation
 
-- **Warehouse approval recipe for the AI step** ([#1571](https://github.com/drt-hub/drt/issues/1571)): a two-sync DuckDB example that stores generated values, sends only rows whose value matches an approved one, and documents removing stale rows and where else values remain. BigQuery is not verified.
+- **Warehouse approval recipe for the AI step** ([#1576](https://github.com/drt-hub/drt/pull/1576), issue [#1571](https://github.com/drt-hub/drt/issues/1571)): a two-sync DuckDB example that stores generated values, sends only rows whose value matches an approved one, and documents removing stale rows and where else values remain. BigQuery is not verified.
 
-- **CLI-only AI step preview** ([#1551](https://github.com/drt-hub/drt/issues/1551)):
+- **AI first-run quickstart** ([#1575](https://github.com/drt-hub/drt/pull/1575), closes [#1574](https://github.com/drt-hub/drt/issues/1574)): added a short local DuckDB walkthrough for configuring, dry-running, and running the AI step. It does not claim live BigQuery verification or Gemini verification.
+
+- **CLI-only AI step preview** ([#1559](https://github.com/drt-hub/drt/pull/1559), issue [#1551](https://github.com/drt-hub/drt/issues/1551)):
   added explicit `drt ai-preview <sync> --rows N` generation for a small,
   hard-bounded realtime sample. It reuses the post-lookup,
   computed-field, field-mapping, mask, prompt, and `row.ai` order; performs
@@ -110,7 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   success, or null-valued `ai` properties plus `ai_failed: true` on degradation.
   DLQ records strip both synthetic fields before replay.
 
-- **Opt-in AI failure delivery** ([#1555](https://github.com/drt-hub/drt/issues/1555)):
+- **Opt-in AI failure delivery** ([#1563](https://github.com/drt-hub/drt/pull/1563), issue [#1555](https://github.com/drt-hub/drt/issues/1555)):
   realtime `sync.ai.on_failure: deliver_without_ai` can deliver rows whose
   model call refused, produced invalid/truncated output, became
   delivery-unknown, or exhausted provider retries. The default `error`
@@ -124,21 +128,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `output_columns`, because degraded rows do not provide a safe condition or
   mapped template value.
 
-- **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
+- **AI `sync.ai.deliver_if`** ([#1570](https://github.com/drt-hub/drt/pull/1570), issue [#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
 
-- **MCP failed-sync delivery counts** ([#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now returns a content-safe `partial` response with `success=rows_synced` and `failed=rows_failed` only when the engine raises after delivering at least one row; failures before delivery continue to propagate as MCP errors. The partial response preserves `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` without adding row data or additional error text.
+- **MCP failed-sync delivery counts** ([#1569](https://github.com/drt-hub/drt/pull/1569), issue [#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now returns a content-safe `partial` response with `success=rows_synced` and `failed=rows_failed` only when the engine raises after delivering at least one row; failures before delivery continue to propagate as MCP errors. The partial response preserves `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` without adding row data or additional error text.
 
-- **AI cache failure warnings:** `sync.ai.skip_unchanged` now reports one
+- **AI cache failure warnings** ([#1578](https://github.com/drt-hub/drt/pull/1578), [#1584](https://github.com/drt-hub/drt/pull/1584)): `sync.ai.skip_unchanged` now reports one
   content-safe warning per cache read or write failure per run, including the
   sync name and exception type without row values, prompts, paths, or raw
   exception text. Cache failures remain non-fatal and do not change delivery.
-- **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
+- **Opt-in AI output columns** ([#1548](https://github.com/drt-hub/drt/pull/1548)): `sync.ai.output_columns` maps validated
   `output_schema` properties to destination columns, while `include_ai` (default
   `true`) controls whether the original nested `ai` object is also delivered.
   Mapping targets are validated at config load against schema properties and
   source/mapped/reserved columns, before any model spend. Realtime results,
   `skip_unchanged` hits, Anthropic batch delivery, DLQ records, and managed
   destination-table schema reconciliation use the same destination-shaped row.
+
+- **AI documentation, skills and MCP guidance** ([#1582](https://github.com/drt-hub/drt/pull/1582)): updated the README, AI guides, LLM references, MCP server guidance, and paired create/review skills and commands for the v1.5.1 AI output, preview, cache, provenance, and approval workflows.
+
+- **AI live-smoke truncation assertions** ([#1579](https://github.com/drt-hub/drt/pull/1579)): tightened the smoke test to distinguish actual output truncation and accept both OpenAI truncation stop reasons. This is test coverage only; no Gemini or BigQuery live verification is claimed.
 
 ## [1.5.0] - 2026-12-31
 
@@ -396,7 +404,7 @@ Patch release cut from the v1.4.0 tag with a single fix (tag `v1.4.1`, branch `r
 
 ## [1.4.0] - 2026-12-04
 
-**Safe retries and backfill.** This release makes replays and long backfills safe. If you run drt against SaaS APIs, message queues or webhooks, read the ⚠️ behaviour changes under *Changed* before upgrading: a create whose response was lost is now reported as delivery-unknown instead of being sent a second time. Windowed backfill is verified against real BigQuery, Snowflake and Databricks, and the Kafka destination and Salesforce Bulk `match_policy` land.
+**Safe retries and backfill.** This release makes replays and long backfills safe. If you run drt against SaaS APIs, message queues or webhooks, read the ⚠️ behaviour changes under *Changed* before upgrading: a create whose response was lost is now reported as delivery-unknown instead of being sent a second time. Windowed backfill, the Kafka destination, and Salesforce Bulk `match_policy` land; this release record does not claim a live BigQuery verification.
 
 ### Added
 
