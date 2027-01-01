@@ -419,8 +419,7 @@ def profile_rest_scenario(
     )
     if observed != scenario.row_count:
         raise RuntimeError(
-            f"REST scenario {scenario.name!r} loaded {observed} rows; "
-            f"expected {scenario.row_count}"
+            f"REST scenario {scenario.name!r} loaded {observed} rows; expected {scenario.row_count}"
         )
     stats = _profile_stats(
         profiler,
@@ -522,9 +521,7 @@ def _write_result(result: RealIOProfileResult, profiles_dir: Path) -> Path:
     profiles_dir.mkdir(parents=True, exist_ok=True)
     timestamp_slug = result.timestamp.replace("-", "").replace(":", "").replace(".", "")
     latency_slug = (
-        f"-{result.controlled_latency_ms}ms"
-        if result.controlled_latency_ms is not None
-        else ""
+        f"-{result.controlled_latency_ms}ms" if result.controlled_latency_ms is not None else ""
     )
     path = profiles_dir / (
         f"{timestamp_slug}-{result.leg}-{result.scenario}{latency_slug}-"
@@ -553,9 +550,7 @@ def run_postgres_profiles(
                 profile,
                 git_commit=commit,
             )
-            artifacts.append(
-                RealIOProfileArtifact(result, _write_result(result, profiles_dir))
-            )
+            artifacts.append(RealIOProfileArtifact(result, _write_result(result, profiles_dir)))
     return artifacts
 
 
@@ -709,9 +704,7 @@ def run_rest_profiles(
                         f"REST scenario {scenario.name!r} made {observed_requests} requests; "
                         f"expected {result.request_count}"
                     )
-                artifacts.append(
-                    RealIOProfileArtifact(result, _write_result(result, profiles_dir))
-                )
+                artifacts.append(RealIOProfileArtifact(result, _write_result(result, profiles_dir)))
     return artifacts
 
 

@@ -94,6 +94,14 @@ class Plan:
     hook_phases: tuple[str, ...] = ()
     # Safe metadata only; narrative input rows never enter a plan artifact.
     ai: dict[str, Any] | None = None
+    # Bounded, sensitive review values. These are rendered for text/Markdown
+    # review only and deliberately never enter the JSON artifact. The aggregate
+    # counts are safe metadata and are sealed in the ``ai.review`` block.
+    ai_review: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # Changed rows with AI output, and how many shown values were shortened, so
+    # a review can never look complete when it is not.
+    ai_review_total: int = 0
+    ai_review_shortened: int = 0
     plan_key: bytes = field(default=b"", repr=False)
 
     @property
@@ -301,6 +309,22 @@ def _entry_sort_key(entry: PlanEntry) -> tuple[int, str, str, str, str]:
     )
 
 
+AI_REVIEW_ROWS = 50
+AI_REVIEW_VALUE_LIMIT = 500
+
+
+def _bounded_ai_review_value(value: Any) -> tuple[Any, bool]:
+    rendered = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    shortened = len(rendered) > AI_REVIEW_VALUE_LIMIT
+    if shortened:
+        rendered = f"{rendered[: AI_REVIEW_VALUE_LIMIT - 3]}..."
+    try:
+        bounded = json.loads(rendered)
+    except json.JSONDecodeError:
+        bounded = rendered
+    return bounded, shortened
+
+
 def build_plan(
     diff: DiffResult,
     *,
@@ -323,6 +347,9 @@ def build_plan(
     hook_digest: str | None = None,
     hook_phases: tuple[str, ...] = (),
     ai_narrative: dict[str, Any] | None = None,
+    ai_realtime: dict[str, Any] | None = None,
+    ai_review_rows: list[dict[str, Any]] | None = None,
+    ai_output_columns: dict[str, str] | None = None,
 ) -> Plan:
     """Build a :class:`Plan` from a *complete* (un-truncated) diff.
 
@@ -330,6 +357,13 @@ def build_plan(
     with a reason and no entries, never a partial one: a reviewer must not
     mistake "we could not look" for "nothing changes".
     """
+    ai_metadata: dict[str, Any] = {
+        **({"narrative": dict(ai_narrative)} if ai_narrative is not None else {}),
+        **({"realtime": dict(ai_realtime)} if ai_realtime is not None else {}),
+    }
+    if ai_realtime is not None:
+        ai_metadata["review"] = {"hidden": 0, "shortened": 0}
+
     plan = Plan(
         sync_name=sync_name,
         sync_mode=sync_mode,
@@ -350,7 +384,7 @@ def build_plan(
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
         ddl=list(ddl or []),
-        ai={"narrative": dict(ai_narrative)} if ai_narrative is not None else None,
+        ai=ai_metadata or None,
     )
 
     if not diff.supported:
@@ -413,6 +447,55 @@ def build_plan(
         )
 
     plan.entries = sorted(entries, key=_entry_sort_key)
+    if ai_review_rows:
+        changed_keys = {_canonical(entry.key) for entry in plan.entries if entry.action != "delete"}
+        for record in ai_review_rows:
+            review_field: str
+            review_value: Any
+            mapped_review: dict[str, Any] | None = None
+            if isinstance(record.get("ai"), dict):
+                review_field = "ai"
+                review_value = record["ai"]
+                if ai_output_columns:
+                    mapped_review = {
+                        destination_column: record[destination_column]
+                        for destination_column in ai_output_columns.values()
+                        if destination_column in record
+                    }
+            elif ai_output_columns:
+                mapped_review = {
+                    destination_column: record[destination_column]
+                    for destination_column in ai_output_columns.values()
+                    if destination_column in record
+                }
+                if not mapped_review:
+                    continue
+                review_field = "output_columns"
+                review_value = mapped_review
+            else:
+                continue
+            record_key = key(record)
+            if _canonical(record_key) not in changed_keys:
+                continue
+            plan.ai_review_total += 1
+            if len(plan.ai_review) >= AI_REVIEW_ROWS:
+                continue
+            bounded, shortened = _bounded_ai_review_value(review_value)
+            if shortened:
+                plan.ai_review_shortened += 1
+            item: dict[str, Any] = {"key": record_key, review_field: bounded}
+            if review_field == "ai" and mapped_review:
+                bounded_mapped, mapped_shortened = _bounded_ai_review_value(mapped_review)
+                if mapped_shortened:
+                    plan.ai_review_shortened += 1
+                item["output_columns"] = bounded_mapped
+            plan.ai_review.append(item)
+    if ai_realtime is not None:
+        assert plan.ai is not None
+        plan.ai["review"] = {
+            "hidden": max(plan.ai_review_total - len(plan.ai_review), 0),
+            "shortened": plan.ai_review_shortened,
+        }
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
         counts = plan.summary
@@ -693,8 +776,8 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         "seal": {"type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$"},
         "ai": {
             "type": "object",
-            "required": ["narrative"],
             "additionalProperties": False,
+            "anyOf": [{"required": ["narrative"]}, {"required": ["realtime"]}],
             "properties": {
                 "narrative": {
                     "type": "object",
@@ -721,7 +804,22 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
                         "provider_calls": {"type": "integer", "minimum": 0},
                         "generation": {"type": "string"},
                     },
-                }
+                },
+                "realtime": {
+                    "type": "object",
+                    "required": ["status"],
+                    "additionalProperties": False,
+                    "properties": {"status": {"const": "generated"}},
+                },
+                "review": {
+                    "type": "object",
+                    "required": ["hidden", "shortened"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "hidden": {"type": "integer", "minimum": 0},
+                        "shortened": {"type": "integer", "minimum": 0},
+                    },
+                },
             },
         },
         "payload": {
@@ -759,7 +857,7 @@ _MARKDOWN_REASON_LIMIT = 500
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
-def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
+def _code(text: str, limit: int | None = _MARKDOWN_CELL_LIMIT) -> str:
     """Render untrusted text as one inline code span that cannot escape itself.
 
     Keys and column names are user data. Inside a code span HTML, links and
@@ -769,12 +867,33 @@ def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
     and a ``|`` is escaped so it cannot split a table cell.
     """
     shown = _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
-    if len(shown) > limit:
+    if limit is not None and len(shown) > limit:
         shown = f"{shown[:limit]}... (+{len(shown) - limit} chars)"
     longest = max((len(run) for run in re.findall(r"`+", shown)), default=0)
     fence = "`" * (longest + 1)
     pad = " " if shown.startswith("`") or shown.endswith("`") else ""
     return f"{fence}{pad}{shown.replace('|', chr(92) + '|')}{pad}{fence}"
+
+
+def _ai_review_notes(plan: Plan) -> list[str]:
+    """Say what the AI review above does not show."""
+    notes: list[str] = []
+    hidden = plan.ai_review_total - len(plan.ai_review)
+    if hidden > 0:
+        notes.append(
+            f"NOT SHOWN: {hidden} of {plan.ai_review_total} AI outputs. "
+            "Applying this plan delivers them too."
+        )
+    if plan.ai_review_shortened:
+        notes.append(f"SHORTENED: {plan.ai_review_shortened} shown value(s) exceed 500 characters.")
+    return notes
+
+
+def _ai_review_value(item: dict[str, Any]) -> Any:
+    """Return the sensitive value from either AI review representation."""
+    if "output_columns" in item and "ai" in item:
+        return {"ai": item["ai"], "output_columns": item["output_columns"]}
+    return item.get("ai", item.get("output_columns"))
 
 
 def render_markdown(plan: Plan) -> str:
@@ -808,6 +927,22 @@ def render_markdown(plan: Plan) -> str:
     if plan.ddl:
         lines += ["", "DDL that would run:"]
         lines += [f"- {_code(statement, _MARKDOWN_REASON_LIMIT)}" for statement in plan.ddl]
+    if plan.ai_review:
+        lines += ["", "AI output review (sensitive):", "", "| Key | output |", "|---|---|"]
+        for item in plan.ai_review:
+            # AI review values are bounded by _bounded_ai_review_value before
+            # they enter the plan. Do not bound again after Markdown escaping:
+            # escaped pipes add characters and would create a visible
+            # truncation without increasing the sealed shortened count.
+            rendered_value = _code(
+                json.dumps(_ai_review_value(item), sort_keys=True, default=str),
+                limit=None,
+            )
+            lines.append(
+                f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "
+                f"{rendered_value} |"
+            )
+        lines += [f"**{note}**" for note in _ai_review_notes(plan)]
     for trip in plan.guard_trips:
         lines += ["", f"**Guard tripped:** {_code(trip.message, _MARKDOWN_REASON_LIMIT)}"]
     lines += ["", f"{_code(plan.plan_id)} - digest {_code(plan.digest[:23])}", ""]
@@ -832,6 +967,18 @@ def render_text(plan: Plan) -> str:
         lines.append(f"  Destination rows read: {plan.total_destination_rows}")
     for trip in plan.guard_trips:
         lines.append(f"  GUARD TRIPPED: {trip.message}")
+    if plan.ai_review:
+        lines.append("  AI output review (sensitive):")
+        for item in plan.ai_review:
+            lines.append(
+                "    "
+                + json.dumps(
+                    {"key": item["key"], "output": _ai_review_value(item)},
+                    sort_keys=True,
+                    default=str,
+                )
+            )
+        lines += [f"    {note}" for note in _ai_review_notes(plan)]
     lines.append(f"  plan_id: {plan.plan_id}")
     lines.append(f"  digest:  {plan.digest}")
     return "\n".join(lines) + "\n"

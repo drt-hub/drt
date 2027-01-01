@@ -15,6 +15,7 @@ from drt.config.models import (
     SyncConfig,
     SyncOptions,
 )
+from drt.config.sync_options import ensure_ai_review_write_policy
 from drt.destinations.base import WritePolicyCapable
 from drt.destinations.bigquery import BigQueryDestination
 from drt.destinations.databricks import DatabricksDestination
@@ -34,6 +35,47 @@ def test_defaults_overwrite_everything() -> None:
     assert options.write_policy == "overwrite" and options.write_policy_overrides == {}
     assert options.uses_fill_empty is False
     assert options.fill_empty_columns(["a", "b"]) == set()
+
+
+def test_generated_ai_requires_plain_overwrite_for_ai() -> None:
+    with pytest.raises(ValueError, match="plain overwrite for the ai column"):
+        ensure_ai_review_write_policy(SyncOptions(write_policy="fill_empty"))
+
+    with pytest.raises(ValueError, match="plain overwrite for the ai column"):
+        ensure_ai_review_write_policy(SyncOptions(write_policy_overrides={"ai": "fill_empty"}))
+
+
+def test_generated_ai_requires_plain_overwrite_for_mapped_outputs() -> None:
+    options = SyncOptions(
+        write_policy_overrides={"ai_label": "fill_empty"},
+        ai={
+            "provider": "anthropic",
+            "model": "test",
+            "prompt": "{{ row.name }}",
+            "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+            "output_columns": {"label": "ai_label"},
+            "include_ai": False,
+        },
+    )
+
+    with pytest.raises(ValueError, match="ai_label"):
+        ensure_ai_review_write_policy(options)
+
+
+def test_generated_ai_omits_reserved_column_when_include_ai_is_false() -> None:
+    options = SyncOptions(
+        write_policy_overrides={"ai": "fill_empty"},
+        ai={
+            "provider": "anthropic",
+            "model": "test",
+            "prompt": "{{ row.name }}",
+            "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+            "output_columns": {"label": "ai_label"},
+            "include_ai": False,
+        },
+    )
+
+    ensure_ai_review_write_policy(options)
 
 
 def test_default_fill_empty_with_an_overwrite_override() -> None:

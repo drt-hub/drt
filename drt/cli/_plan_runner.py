@@ -25,6 +25,7 @@ from drt.cli._helpers import (
     resolve_profile_name,
 )
 from drt.config.models import SyncConfig
+from drt.config.sync_options import ensure_ai_exact_replay_policy, ensure_ai_review_write_policy
 from drt.destinations.base import writes_disabled_reason
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
@@ -181,6 +182,8 @@ def compute_plan(
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
+    generate_ai: bool = False,
+    max_payload_rows: int = 10_000,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -232,6 +235,24 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if generate_ai and not include_values:
+        raise PlanCliError("--generate-ai requires --include-values and an age recipient.")
+    if generate_ai and (sync.sync.ai is None or sync.sync.ai.narrative is not None):
+        raise PlanCliError(
+            "--generate-ai requires a realtime sync.ai configuration; batch and narrative "
+            "plans remain unavailable."
+        )
+    if generate_ai:
+        try:
+            ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
+        except ValueError as exc:
+            raise PlanCliError(str(exc)) from None
+        from drt.cli._plan_payload import MAX_PAYLOAD_BYTES, serialize_rows
+
+        sync.sync._plan_payload_max_rows = max_payload_rows
+        sync.sync._plan_payload_max_bytes = MAX_PAYLOAD_BYTES
+        sync.sync._plan_payload_serializer = serialize_rows
     if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
         raise PlanCliError(
             "--include-values is not supported for sync.ai.narrative: narrative execution is "
@@ -241,7 +262,12 @@ def compute_plan(
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="plan")
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=True,
+            entrypoint="plan",
+            allow_plan_generation=generate_ai,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
@@ -292,6 +318,9 @@ def compute_plan(
                     project=project,
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
+                    allow_ai_execution=generate_ai,
+                    ai_entry_point="plan",
+                    generate_ai=generate_ai,
                     # This is still a read-only preview. The flag permits the
                     # configured hooks to reach the engine's dry-run skip
                     # seam; no hook connector call is made.
@@ -360,6 +389,15 @@ def compute_plan(
         hook_digest=hook_digest,
         hook_phases=hook_phases,
         ai_narrative=(getattr(result, "ai_narrative", None) if result is not None else None),
+        ai_realtime=(
+            {
+                "status": "generated",
+            }
+            if generate_ai
+            else None
+        ),
+        ai_review_rows=payload_records if generate_ai else None,
+        ai_output_columns=(sync.sync.ai.output_columns if sync.sync.ai is not None else None),
     )
     return PlanContext(
         plan,
@@ -383,6 +421,7 @@ def compute_plan_from_records(
     manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
+    generated_ai: bool = False,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
@@ -424,11 +463,41 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if generated_ai:
+        ai_config = sync.sync.ai
+        if ai_config is None:
+            raise PlanCliError(
+                "The generated-AI exact replay payload has no realtime AI configuration; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
+        if ai_config.include_ai:
+            missing_output = any(not isinstance(record.get("ai"), dict) for record in records)
+        else:
+            required = set(ai_config.output_schema.get("required", []))
+            required_columns = {
+                ai_config.output_columns[property_name]
+                for property_name in required
+                if property_name in ai_config.output_columns
+            }
+            missing_output = any(
+                any(column not in record for column in required_columns) for record in records
+            )
+            if not ai_config.output_columns:
+                missing_output = True
+        if missing_output:
+            raise PlanCliError(
+                "The generated-AI exact replay payload is missing validated AI output; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
     destination_impl = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        if not generated_ai:
+            ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        else:
+            ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
@@ -502,6 +571,11 @@ def compute_plan_from_records(
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         ddl=planned_ddl,
+        ai_realtime={"status": "generated"} if generated_ai else None,
+        ai_review_rows=records if generated_ai else None,
+        ai_output_columns=(
+            sync.sync.ai.output_columns if generated_ai and sync.sync.ai is not None else None
+        ),
         hook_digest=hook_digest,
         hook_phases=hook_phases,
     )
