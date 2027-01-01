@@ -25,7 +25,11 @@ def apply_ai_output(record: dict[str, Any], output: dict[str, Any], config: Any)
     ensure_ai_output_columns_available(record, config)
     enriched = dict(record)
     if config.include_ai:
-        enriched["ai"] = dict(output)
+        ai_output = dict(output)
+        existing_ai = record.get("ai")
+        if isinstance(existing_ai, dict) and isinstance(existing_ai.get("tools"), dict):
+            ai_output["tools"] = dict(existing_ai["tools"])
+        enriched["ai"] = ai_output
     else:
         enriched.pop("ai", None)
     for property_name, column_name in config.output_columns.items():
