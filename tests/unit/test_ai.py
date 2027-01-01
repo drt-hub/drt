@@ -2301,7 +2301,9 @@ def test_ai_deliver_if_writes_no_cache_when_skip_unchanged_is_off(tmp_path: Path
     assert result.success == 1
 
 
-def test_ai_deliver_if_ignores_a_cache_write_failure_for_filtered_rows(tmp_path: Path) -> None:
+def test_ai_deliver_if_reports_one_cache_write_failure_for_filtered_rows(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     sync = _sync(
         **_ai(
             skip_unchanged=True,
@@ -2323,6 +2325,7 @@ def test_ai_deliver_if_ignores_a_cache_write_failure_for_filtered_rows(tmp_path:
         destination,
         BigQueryProfile(type="bigquery", project="p", dataset="d"),
         tmp_path,
+        observer=LoggingObserver(),
         ai_cache=_PutManyFailingAiCache(),
         ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
         allow_ai_execution=True,
@@ -2331,6 +2334,10 @@ def test_ai_deliver_if_ignores_a_cache_write_failure_for_filtered_rows(tmp_path:
     assert result.skipped_ai_filter == 1
     assert result.success == 0
     assert destination.calls == []
+    assert result.warnings == [
+        "AI cache write failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert caplog.text.count("AI cache write failed") == 1
 
 
 def test_ai_deliver_if_filtered_incremental_row_can_pass_cursor_but_limit_cannot(
