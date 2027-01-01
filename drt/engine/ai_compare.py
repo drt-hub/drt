@@ -114,6 +114,12 @@ def _validate_compare_config(
             "config",
             "AI compare does not support sync.ai.narrative; use a per-row sync.ai configuration.",
         )
+    if ai_config.lookups:
+        raise AiPreviewError(
+            "config",
+            "AI compare does not support sync.ai.lookups; A1 lookups are supported only "
+            "by realtime drt run, dry-run, and ai-preview.",
+        )
     if ai_config.output_columns:
         raise AiPreviewError(
             "config",

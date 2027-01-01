@@ -56,6 +56,7 @@ from drt.config.destinations_saas import (
     MixpanelDestinationConfig,
     NotionDestinationConfig,
     PipedriveDestinationConfig,
+    RedisDestinationConfig,
     RestApiDestinationConfig,
     SalesforceBulkDestinationConfig,
     SendGridDestinationConfig,
@@ -830,6 +831,37 @@ class SyncOptions(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_ai_lookup_mask_conflicts(self) -> SyncOptions:
+        """Reject masked fields used to construct an AI lookup key.
+
+        AI lookup joins happen after ``sync.mask`` has transformed the source
+        row, while lookup result keys are indexed before result values are
+        masked. Transforming either side of a match would therefore make the
+        join semantics depend on an implicit key transformation. Require an
+        unmasked row field and result column instead.
+        """
+        if not self.mask or self.ai is None or not self.ai.lookups:
+            return self
+
+        masked_fields = set(self.mask)
+        conflicts: list[str] = []
+        for lookup in self.ai.lookups:
+            row_fields = sorted(set(lookup.match) & masked_fields)
+            result_columns = sorted(set(lookup.match.values()) & masked_fields)
+            if row_fields:
+                conflicts.append(f"{lookup.name} row field(s) {row_fields!r}")
+            if result_columns:
+                conflicts.append(f"{lookup.name} result column(s) {result_columns!r}")
+        if conflicts:
+            raise ValueError(
+                "sync.ai.lookups cannot use sync.mask fields in match mappings: "
+                + "; ".join(conflicts)
+                + ". Remove the mask or change the lookup match; key transformation is not "
+                "supported."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_watermark_lag_mode(self) -> SyncOptions:
         if (
             self.watermark is not None
@@ -1323,6 +1355,7 @@ DestinationConfig = Annotated[
     | Annotated[DatabricksDestinationConfig, Tag("databricks")]
     | Annotated[DuckDBDestinationConfig, Tag("duckdb")]
     | Annotated[ElasticsearchDestinationConfig, Tag("elasticsearch")]
+    | Annotated[RedisDestinationConfig, Tag("redis")]
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
     | Annotated[KlaviyoDestinationConfig, Tag("klaviyo")]
@@ -1706,6 +1739,17 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_redis_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, RedisDestinationConfig):
+            return self
+        if self.sync.mode in {"replace", "mirror"} or self.sync.mirror is not None:
+            raise ValueError(
+                "Redis destination supports upsert writes only; sync.mode replace/mirror "
+                "and sync.mirror are not supported."
             )
         return self
 
