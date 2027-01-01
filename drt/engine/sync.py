@@ -92,6 +92,15 @@ from drt.engine.ai_batch import (
     batch_delivery_scope,
     load_pending_batch,
 )
+from drt.engine.ai_lookups import (
+    AiLookupMap,
+    ai_lookup_values,
+    append_ai_lookup_context,
+    apply_ai_lookup_rows,
+    load_ai_lookup_maps,
+    lookup_descriptors,
+    strip_ai_lookup_context,
+)
 from drt.engine.ai_output import apply_ai_output, ensure_ai_output_columns_available
 from drt.engine.backfill import (
     BackfillBound,
@@ -525,12 +534,20 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
 
 
 def _missing_mask_fields(
-    record_batch: list[dict[str, Any]], mask: dict[str, Any] | None
+    record_batch: list[dict[str, Any]],
+    mask: dict[str, Any] | None,
+    *,
+    available_via_lookup: set[str] | None = None,
 ) -> list[str]:
     """Return configured mask fields absent from every row in a non-empty batch."""
     if not record_batch or not mask:
         return []
-    return [field for field in mask if not any(field in record for record in record_batch)]
+    lookup_fields = available_via_lookup or set()
+    return [
+        field
+        for field in mask
+        if field not in lookup_fields and not any(field in record for record in record_batch)
+    ]
 
 
 def _ai_mask_field_error(missing_fields: list[str]) -> str:
@@ -556,6 +573,7 @@ def _preflight_ai(
     sync: SyncConfig,
     ai_adapter: AiClient,
     lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]],
+    ai_lookup_maps: AiLookupMap | None = None,
     *,
     ai_preview: bool,
     ai_cache: AiCacheStore | None = None,
@@ -590,6 +608,9 @@ def _preflight_ai(
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     mask_fields_checked = False
+    lookup_result_columns = {
+        column for lookup, _mapping in (ai_lookup_maps or {}).values() for column in lookup.columns
+    }
     plan_payload_max_rows = sync.sync._plan_payload_max_rows
     plan_snapshot: list[dict[str, Any]] | None = [] if plan_payload_max_rows is not None else None
     for raw_batch in batch(records_iter, sync.sync.batch_size):
@@ -630,12 +651,18 @@ def _preflight_ai(
             reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
         )
         if not mask_fields_checked and record_batch:
-            missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+            missing_mask_fields = _missing_mask_fields(
+                record_batch,
+                sync.sync.mask,
+                available_via_lookup=lookup_result_columns,
+            )
             if missing_mask_fields:
                 raise ValueError(_ai_mask_field_error(missing_mask_fields))
             mask_fields_checked = True
         identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
+        if ai_lookup_maps:
+            record_batch = apply_ai_lookup_rows(record_batch, ai_lookup_maps)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
             ensure_ai_output_columns_available(record, ai_config)
             if plan_snapshot is not None:
@@ -654,10 +681,17 @@ def _preflight_ai(
                         "sync.ai.max_rows guard tripped before model spend: "
                         f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
                     )
-            prompt = render_sandboxed_template(effective_prompt, record)
+            prompt = append_ai_lookup_context(
+                render_sandboxed_template(effective_prompt, record), record
+            )
             request = ai_adapter.render_request(ai_config, prompt)
             identity = _ai_identity_digest(identity_record, identity_fields)
-            fingerprint = _ai_request_fingerprint(ai_config, request, prompt_source)
+            fingerprint = _ai_request_fingerprint(
+                ai_config,
+                request,
+                prompt_source,
+                lookup_values=ai_lookup_values(record),
+            )
             if (
                 ai_config.skip_unchanged
                 and ai_cache is not None
@@ -702,8 +736,12 @@ def _preflight_ai(
                 # Only the bounded, redacted rendered request is eligible for
                 # an explicit local preview.  A static prompt file renders to
                 # its raw template unchanged, so do not turn --verbose into a
-                # path-less file-content dump in that case.
-                if prompt_source is None or prompt != effective_prompt:
+                # path-less file-content dump in that case. Context-only lookup
+                # values are also excluded from this result surface.
+                has_context_lookup = any(
+                    lookup.use == "context" for lookup in getattr(ai_config, "lookups", ())
+                )
+                if (prompt_source is None or prompt != effective_prompt) and not has_context_lookup:
                     previews.append(redact_prompt_preview(prompt))
 
     if plan_snapshot is not None:
@@ -945,6 +983,8 @@ def _ai_request_fingerprint(
     request: AiRequest,
     prompt_source: dict[str, Any] | None = None,
     runtime_fingerprint: dict[str, str | int | None] | None = None,
+    *,
+    lookup_values: dict[str, Any] | None = None,
 ) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
     if prompt_source is None:
@@ -986,6 +1026,10 @@ def _ai_request_fingerprint(
         payload["prompt_source"] = prompt_source
     if getattr(config, "context", None):
         payload["context"] = context_descriptors(config)
+    configured_lookups = getattr(config, "lookups", None)
+    if configured_lookups:
+        payload["ai_lookups"] = lookup_descriptors(configured_lookups)
+        payload["ai_lookup_values"] = lookup_values
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -1152,6 +1196,34 @@ def _ensure_ai_deliver_if_supported(
         raise ValueError(
             "sync.ai.deliver_if is not supported with "
             f"{', '.join(reasons)}; no source extraction or provider call was made."
+        )
+
+
+def _ensure_ai_lookups_supported(
+    sync: SyncConfig,
+    profile: ProfileConfigLike,
+    *,
+    dry_run: bool,
+    ai_entry_point: str,
+) -> None:
+    """Keep A1 limited to realtime ``run``/dry-run and ``ai-preview`` paths."""
+    ai = sync.sync.ai
+    if ai is None or not ai.lookups:
+        return
+    reasons: list[str] = []
+    if ai.mode == "batch":
+        reasons.append("sync.ai.mode: batch")
+    if sync.sync._planning or ai_entry_point == "plan":
+        reasons.append("drt plan")
+    if not dry_run and ai_entry_point != "run":
+        reasons.append(f"entry point {ai_entry_point!r}")
+    if not is_sql_source_profile(profile):
+        reasons.append(f"source profile {profile.type!r}")
+    if reasons:
+        raise ValueError(
+            "sync.ai.lookups are supported only for read-only SQL sources through realtime "
+            "`drt run`, `drt run --dry-run`, or `drt ai-preview`; unsupported: "
+            f"{', '.join(reasons)}. No lookup or model call was made."
         )
 
 
@@ -1387,7 +1459,9 @@ def _execute_ai_batch(
             break
         ensure_ai_output_columns_available(record, config)
         try:
-            prompt = render_sandboxed_template(effective_prompt, record)
+            prompt = append_ai_lookup_context(
+                render_sandboxed_template(effective_prompt, record), record
+            )
             request = adapter.render_request(config, prompt)
         except Exception:
             outcome = AiOutcome("invalid_output", error_category="prompt_render_error")
@@ -1406,7 +1480,12 @@ def _execute_ai_batch(
         if identity is not None:
             if cache_seen is not None:
                 cache_seen.add(identity)
-            fingerprint = _ai_request_fingerprint(config, request, prompt_source)
+            fingerprint = _ai_request_fingerprint(
+                config,
+                request,
+                prompt_source,
+                lookup_values=ai_lookup_values(record),
+            )
             cached = (
                 _ai_cache_get(
                     ai_cache,
@@ -1616,6 +1695,7 @@ def _execute_ai_batch(
                         request_by_index[index],
                         prompt_source,
                         outcome.runtime_fingerprint,
+                        lookup_values=ai_lookup_values(record),
                     ),
                     output=dict(outcome.output),
                     cached_at=generated_at,
@@ -2172,6 +2252,12 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    _ensure_ai_lookups_supported(
+        sync,
+        profile,
+        dry_run=dry_run,
+        ai_entry_point=ai_entry_point,
+    )
     if generate_ai and ai_config is not None:
         ensure_ai_review_write_policy(sync.sync)
         ensure_ai_exact_replay_policy(sync.sync)
@@ -4177,6 +4263,19 @@ def _run_sync_body(
                 mapping = build_lookup_map(sync.destination, lk_config)
             lookup_maps[col_name] = (lk_config, mapping)
 
+    # A1 AI lookups are static source-side queries, executed once before the
+    # preflight/second source pass.  They never interpolate row values.
+    ai_lookup_maps: AiLookupMap = {}
+    if ai_config is not None and ai_config.lookups:
+        with _stage_ctx("source"):
+            ai_lookup_maps = load_ai_lookup_maps(
+                ai_config.lookups,
+                source,
+                profile,
+                mask=sync.sync.mask,
+                query_tags=query_tags,
+            )
+
     # Source-extraction span (child of drt.sync.run). Extraction is
     # streamed and interleaved with loads, so this span temporally
     # envelops the per-batch drt.sync.load spans rather than preceding
@@ -4270,6 +4369,7 @@ def _run_sync_body(
                         sync,
                         ai_adapter,
                         lookup_maps,
+                        ai_lookup_maps,
                         ai_preview=ai_preview and dry_run,
                         ai_cache=ai_cache,
                         identity_fields=ai_identity_fields,
@@ -4547,7 +4647,16 @@ def _run_sync_body(
                 )
 
             if not mask_fields_checked and record_batch:
-                missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+                lookup_result_columns = {
+                    column
+                    for lookup, _mapping in ai_lookup_maps.values()
+                    for column in lookup.columns
+                }
+                missing_mask_fields = _missing_mask_fields(
+                    record_batch,
+                    sync.sync.mask,
+                    available_via_lookup=lookup_result_columns,
+                )
                 if missing_mask_fields:
                     if ai_config is not None:
                         raise ValueError(_ai_mask_field_error(missing_mask_fields))
@@ -4559,6 +4668,8 @@ def _run_sync_body(
             # Pure transform; no observer side effects.
             identity_records = record_batch
             record_batch = apply_mask(record_batch, sync.sync.mask)
+            if ai_lookup_maps:
+                record_batch = apply_ai_lookup_rows(record_batch, ai_lookup_maps)
             batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
             batch_ai_provenance: list[AiProvenance | None] = [None] * len(record_batch)
@@ -4674,7 +4785,7 @@ def _run_sync_body(
                         ai_dead_letters.append(
                             _dead_letter_for_record(
                                 sync_name=sync.name,
-                                record=failed_record,
+                                record=_ai_safe_record(failed_record, ai_config),
                                 error_message=message,
                                 http_status=None,
                                 timestamp=datetime.now(timezone.utc).isoformat(),
@@ -4682,7 +4793,7 @@ def _run_sync_body(
                                 window_bounds=window_bounds,
                                 row_cursor=batch_window_cursors[failed_index],
                                 validated_upsert_key=window_upsert_key,
-                                pre_metadata_record=failed_record,
+                                pre_metadata_record=_ai_safe_record(failed_record, ai_config),
                             )
                         )
                     observer.on_records_failed(sync.name, ai_dead_letters)
@@ -4833,6 +4944,13 @@ def _run_sync_body(
                     if ai_batch_interrupted:
                         break
                     continue
+
+            # Context-only A1 values are model input, never destination data.
+            # Strip them after prompt/generation/cache handling and before any
+            # destination, result, audit, or DLQ boundary.
+            if ai_config is not None and ai_lookup_maps:
+                for record in record_batch:
+                    strip_ai_lookup_context(record, ai_config.lookups)
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already

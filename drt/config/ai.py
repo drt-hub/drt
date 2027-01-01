@@ -61,6 +61,94 @@ _NARRATIVE_PATH_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 _NARRATIVE_CREDENTIAL_PATH_RE = re.compile(
     r"(?:api[_-]?key|credential|password|secret|token)", re.IGNORECASE
 )
+_AI_LOOKUP_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_AI_LOOKUP_MUTATING_SQL_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|CALL|EXEC|"
+    r"EXECUTE|SET|COPY|EXPORT|LOAD)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_sql_comments(query: str) -> str:
+    """Drop leading ``--`` and ``/* */`` comments in linear time."""
+    rest = query.lstrip()
+    while rest.startswith(("--", "/*")):
+        end_marker = "\n" if rest.startswith("--") else "*/"
+        end = rest.find(end_marker, 2)
+        if end < 0:
+            return ""
+        rest = rest[end + len(end_marker) :].lstrip()
+    return rest
+
+
+def _validate_ai_lookup_query(value: str) -> str:
+    """Allow one static, read-only SELECT statement for A1."""
+    query = value.strip()
+    if not query:
+        raise ValueError("sync.ai.lookups query must not be blank.")
+    if any(marker in query for marker in ("{{", "}}", "{%", "%}", "${")):
+        raise ValueError(
+            "sync.ai.lookups query must be static SQL; row values and templating are not allowed."
+        )
+    # A trailing semicolon is harmless, but multiple statements are not an
+    # acceptable read-only boundary for a query passed to Source.extract().
+    without_trailing_semicolon = query[:-1].rstrip() if query.endswith(";") else query
+    if ";" in without_trailing_semicolon:
+        raise ValueError("sync.ai.lookups query must contain exactly one SQL statement.")
+    first_keyword = re.match(r"(SELECT|WITH)\b", _strip_leading_sql_comments(query), re.I)
+    if first_keyword is None:
+        raise ValueError("sync.ai.lookups query must be a read-only SELECT or WITH query.")
+    if _AI_LOOKUP_MUTATING_SQL_RE.search(query):
+        raise ValueError("sync.ai.lookups query must be read-only; mutating SQL is not allowed.")
+    return query
+
+
+class AiLookupConfig(BaseModel):
+    """One static, read-only warehouse query used by the row AI step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: StrictStr = Field(min_length=1, max_length=128)
+    query: StrictStr = Field(min_length=1, max_length=256_000)
+    match: dict[StrictStr, StrictStr] = Field(min_length=1, max_length=8)
+    columns: list[StrictStr] = Field(min_length=1, max_length=64)
+    use: Literal["context", "output"]
+    max_result_rows: StrictInt = Field(default=1000, gt=0, le=1_000_000)
+    on_missing: Literal["null", "error"] = "null"
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if not _AI_LOOKUP_NAME_RE.fullmatch(value):
+            raise ValueError(
+                "sync.ai.lookups name must be an identifier containing only letters, numbers, "
+                "and underscores, and must not start with a number."
+            )
+        return value
+
+    @field_validator("query")
+    @classmethod
+    def _validate_query(cls, value: str) -> str:
+        return _validate_ai_lookup_query(value)
+
+    @field_validator("match")
+    @classmethod
+    def _validate_match(cls, value: dict[str, str]) -> dict[str, str]:
+        for row_field, result_column in value.items():
+            if not row_field.strip() or not result_column.strip():
+                raise ValueError(
+                    "sync.ai.lookups match field and result column names must not be blank."
+                )
+        return value
+
+    @field_validator("columns")
+    @classmethod
+    def _validate_columns(cls, value: list[str]) -> list[str]:
+        if any(not column.strip() for column in value):
+            raise ValueError("sync.ai.lookups columns must not contain blank names.")
+        if len(value) != len(set(value)):
+            raise ValueError("sync.ai.lookups columns must not contain duplicates.")
+        return value
 
 
 def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
@@ -421,6 +509,7 @@ class AiConfig(BaseModel):
     prompt: str | None = Field(default=None, min_length=1)
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
+    lookups: list[AiLookupConfig] = Field(default_factory=list, max_length=32)
     output_schema: dict[str, Any]
     deliver_if: AiDeliverIfConfig | None = None
     output_columns: dict[str, StrictStr] = Field(default_factory=dict)
@@ -454,6 +543,14 @@ class AiConfig(BaseModel):
         names = [block.name for block in value]
         if len(names) != len(set(names)):
             raise ValueError("sync.ai.context block names must be unique.")
+        return value
+
+    @field_validator("lookups")
+    @classmethod
+    def _validate_lookup_names(cls, value: list[AiLookupConfig]) -> list[AiLookupConfig]:
+        names = [lookup.name for lookup in value]
+        if len(names) != len(set(names)):
+            raise ValueError("sync.ai.lookups names must be unique.")
         return value
 
     @model_validator(mode="before")
@@ -620,6 +717,27 @@ class AiConfig(BaseModel):
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
                 "narrative execution is realtime-only in the first slice."
             )
+        if self.lookups and self.mode == "batch":
+            raise ValueError(
+                "sync.ai.lookups are supported only with sync.ai.mode: realtime; "
+                "batch mode is not implemented for A1."
+            )
+        if self.lookups and self.narrative is not None:
+            raise ValueError(
+                "sync.ai.lookups cannot be combined with sync.ai.narrative; "
+                "A1 supports per-row AI only."
+            )
+        if self.lookups:
+            properties = self.output_schema.get("properties", {})
+            if isinstance(properties, dict) and "tools" in properties:
+                raise ValueError(
+                    "sync.ai.output_schema property 'tools' is reserved by AI lookups."
+                )
+            if any(lookup.use == "output" for lookup in self.lookups) and not self.include_ai:
+                raise ValueError(
+                    "sync.ai lookups with use: output require include_ai: true so values "
+                    "can be delivered under row.ai.tools."
+                )
         if self.mode == "batch":
             if self.provider != "anthropic":
                 raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
