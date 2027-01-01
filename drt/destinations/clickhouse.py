@@ -1544,6 +1544,12 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
+        update_only_key_types: dict[str, str] | None = None
+        if sync_options.match_policy == "update_only":
+            self._validate_update_only_records(records, config.upsert_key, config.table)
+            update_only_key_types = self._inspect_update_only_key_types(config, sync_options)
+            self._validate_update_only_key_values(records, update_only_key_types, config.table)
+
         preparation = self.prepare_table(records, config, sync_options, dry_run=False)
         records = preparation.records
         # Managed ``on_schema_change: ignore`` filtering is validated during
@@ -1566,7 +1572,10 @@ class ClickHouseDestination:
                     config,
                 )
             elif sync_options.match_policy == "update_only":
-                result = self._load_update_only(client, records, config, sync_options)
+                assert update_only_key_types is not None
+                result = self._load_update_only(
+                    client, records, config, sync_options, update_only_key_types
+                )
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
                     client.command(
@@ -1630,19 +1639,23 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         config: ClickHouseDestinationConfig,
         sync_options: SyncOptions,
+        key_types: dict[str, str],
     ) -> SyncResult:
         """Update only physical rows already present in ClickHouse.
 
         ClickHouse has no transactional keyed UPDATE/INSERT operation. A
         synchronous mutation is nevertheless safe for ``update_only`` because
         it can only rewrite rows selected by its key predicate; it never
-        inserts a missing key. The existence read is used for accurate
-        ``skipped_no_match`` accounting, while the mutation remains the final
-        authority if another writer changes the table between the two calls.
+        inserts a missing key. The existence read is used for
+        ``skipped_no_match`` accounting. Counts are based on that pre-write
+        check and assume no concurrent delete and reinsert of the same keys
+        between the check and the mutation.
         """
         if not config.upsert_key:
             raise ValueError("sync.match_policy: update_only requires destination.upsert_key.")
 
+        self._validate_update_only_records(records, config.upsert_key, config.table)
+        self._validate_update_only_key_values(records, key_types, config.table)
         result = SyncResult()
         existing = self._existing_match_keys(
             client, config.table, config.upsert_key, records, sync_options
@@ -1710,6 +1723,127 @@ class ClickHouseDestination:
                         return result
             base_index += len(run_records)
         return result
+
+    @staticmethod
+    def _validate_update_only_records(
+        records: list[dict[str, Any]], keys: list[str] | None, table: str
+    ) -> None:
+        """Validate all update-only records before touching ClickHouse."""
+        if not keys:
+            raise ValueError("sync.match_policy: update_only requires destination.upsert_key.")
+
+        missing_by_record: dict[int, list[str]] = {}
+        key_only_records: list[int] = []
+        key_set = set(keys)
+        for index, record in enumerate(records):
+            missing = [key for key in keys if key not in record]
+            if missing:
+                missing_by_record[index] = missing
+            if not any(column not in key_set for column in record):
+                key_only_records.append(index)
+
+        problems: list[str] = []
+        if missing_by_record:
+            problems.append(
+                "upsert_key column(s) missing by record: "
+                + ", ".join(f"{index}: {columns}" for index, columns in missing_by_record.items())
+            )
+        if key_only_records:
+            problems.append(
+                "update_only needs at least one non-key column to update; "
+                "record(s): " + str(key_only_records)
+            )
+        if problems:
+            raise ValueError(
+                f"sync.match_policy: update_only records for {table!r} are invalid; "
+                + "; ".join(problems)
+            )
+
+    @staticmethod
+    def _validate_update_only_key_values(
+        records: list[dict[str, Any]], key_types: dict[str, str], table: str
+    ) -> None:
+        """Require Python key values to match the inspected ClickHouse types."""
+        for key, data_type in key_types.items():
+            family = ClickHouseDestination._update_only_key_type_family(data_type)
+            assert family is not None
+            expected = "int" if family == "integer" else "str"
+            for index, record in enumerate(records):
+                value = record[key]
+                matches = (
+                    isinstance(value, int) and not isinstance(value, bool)
+                    if family == "integer"
+                    else isinstance(value, str)
+                )
+                if not matches:
+                    raise ValueError(
+                        "sync.match_policy: update_only key "
+                        f"{key!r} in record {index} for {table!r} must be a Python "
+                        f"{expected} for ClickHouse type {data_type!r}; got "
+                        f"{type(value).__name__}."
+                    )
+
+    def _inspect_update_only_key_types(
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+    ) -> dict[str, str]:
+        """Read and validate update-only key types before any write or DDL."""
+        assert config.upsert_key
+        client = self._connect_for_sync(config, sync_options)
+        try:
+            database, separator, table_name = config.table.rpartition(".")
+            database_clause = (
+                "database = {database_name:String}" if separator else "database = currentDatabase()"
+            )
+            parameters: dict[str, Any] = {
+                "table_name": table_name if separator else config.table,
+                "key_names": config.upsert_key,
+            }
+            if separator:
+                parameters["database_name"] = database
+            result = client.query(
+                tag_query(
+                    "SELECT name, type FROM system.columns "
+                    f"WHERE {database_clause} AND table = {{table_name:String}} "
+                    "AND name IN {key_names:Array(String)}",
+                    sync_options,
+                ),
+                parameters=parameters,
+            )
+        finally:
+            client.close()
+
+        found = {str(row[0]): str(row[1]) for row in result.result_rows}
+        missing = [key for key in config.upsert_key if key not in found]
+        if missing:
+            raise ValueError(
+                "sync.match_policy: update_only destination.upsert_key column(s) "
+                f"{missing} were not found in ClickHouse table {config.table!r}."
+            )
+
+        key_types = {key: found[key] for key in config.upsert_key}
+        for key, data_type in key_types.items():
+            if self._update_only_key_type_family(data_type) is None:
+                raise ValueError(
+                    "sync.match_policy: update_only only supports integer or String "
+                    "ClickHouse upsert_key columns (optionally wrapped in Nullable "
+                    f"or LowCardinality); column {key!r} is {data_type!r}."
+                )
+        return key_types
+
+    @staticmethod
+    def _update_only_key_type_family(data_type: str) -> str | None:
+        """Return the supported update-only key family, after known wrappers."""
+        normalized = re.sub(r"\s+", "", data_type)
+        while True:
+            match = re.fullmatch(r"(?:Nullable|LowCardinality)\((.*)\)", normalized)
+            if not match:
+                break
+            normalized = match.group(1)
+        if normalized == "String":
+            return "string"
+        if re.fullmatch(r"(?:U?Int)(?:8|16|32|64|128|256)", normalized):
+            return "integer"
+        return None
 
     def _existing_match_keys(
         self,

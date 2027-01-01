@@ -49,6 +49,12 @@ def _fake_client() -> MagicMock:
     return client
 
 
+def _query_result(rows: list[tuple[Any, ...]]) -> MagicMock:
+    result = MagicMock()
+    result.result_rows = rows
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Config validation
 # ---------------------------------------------------------------------------
@@ -138,7 +144,10 @@ class TestClickHouseDestinationLoad:
         expected_success: int,
     ) -> None:
         client = _fake_client()
-        client.query.return_value.result_rows = [("1",), ("2",)]
+        client.query.side_effect = [
+            _query_result([("id", "UInt64")]),
+            _query_result([("1",), ("2",)]),
+        ]
         client.command.side_effect = [RuntimeError("mutation failed"), None]
         mock_connect.return_value = client
 
@@ -160,7 +169,10 @@ class TestClickHouseDestinationLoad:
         self, mock_connect: MagicMock
     ) -> None:
         client = _fake_client()
-        client.query.return_value.result_rows = [("1", "us")]
+        client.query.side_effect = [
+            _query_result([("account_id", "UInt64"), ("region", "String")]),
+            _query_result([("1", "us")]),
+        ]
         mock_connect.return_value = client
 
         result = ClickHouseDestination().load(
@@ -204,7 +216,6 @@ class TestClickHouseDestinationLoad:
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_update_only_rejects_key_only_records(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
-        client.query.return_value.result_rows = [("1",)]
         mock_connect.return_value = client
 
         with pytest.raises(
@@ -217,7 +228,68 @@ class TestClickHouseDestinationLoad:
                 _options(match_policy="update_only"),
             )
 
-        client.query.assert_called_once()
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_validates_every_record_before_existence_probe(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match=r"upsert_key column\(s\) missing by record"):
+            ClickHouseDestination().load(
+                [{"id": 1, "score": 0.95}, {"score": 0.80}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("clickhouse_type", "value", "expected_python_type"),
+        [("UInt64", "1", "int"), ("String", 1, "str")],
+    )
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_key_values_with_wrong_python_type(
+        self,
+        mock_connect: MagicMock,
+        clickhouse_type: str,
+        value: Any,
+        expected_python_type: str,
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [_query_result([("id", clickhouse_type)])]
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match=f"must be a Python {expected_python_type}"):
+            ClickHouseDestination().load(
+                [{"id": value, "score": 0.95}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        assert client.query.call_count == 1
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_unsupported_key_type_before_existence_probe(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [_query_result([("id", "DateTime")])]
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match="only supports integer or String"):
+            ClickHouseDestination().load(
+                [{"id": "2026-01-01 00:00:00", "score": 0.95}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        assert client.query.call_count == 1
         client.command.assert_not_called()
 
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
@@ -225,7 +297,10 @@ class TestClickHouseDestinationLoad:
         self, mock_connect: MagicMock
     ) -> None:
         client = _fake_client()
-        client.query.return_value.result_rows = [("1",)]
+        client.query.side_effect = [
+            _query_result([("id", "Nullable(LowCardinality(UInt64))")]),
+            _query_result([("1",)]),
+        ]
         mock_connect.return_value = client
 
         result = ClickHouseDestination().load(

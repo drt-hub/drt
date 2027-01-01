@@ -203,6 +203,15 @@ configured. A missing key is counted as `skipped_no_match`, not an error. The
 `create_only` policy is intentionally unavailable for the eventual-merge and
 non-atomicity reasons above; it fails before extraction or destination I/O.
 
+For `update_only`, each `upsert_key` column must already exist in ClickHouse and
+must be an integer type or `String`, optionally wrapped in `Nullable(...)` and/or
+`LowCardinality(...)`. Source key values must be Python `int` or `str` values of
+the matching type. drt validates every record and reads `system.columns` before
+the existence probe or any write; every record must contain all key columns and
+at least one non-key column to update. `skipped_no_match` counts are based on
+that pre-write existence check and assume no concurrent delete/reinsert of the
+same keys between the check and the mutation.
+
 **Diff mirror (`mirror.strategy: diff`, [#1110](https://github.com/drt-hub/drt/issues/1110)/[#1177](https://github.com/drt-hub/drt/issues/1177)) — delete only source-snapshot removals:**
 
 ```yaml

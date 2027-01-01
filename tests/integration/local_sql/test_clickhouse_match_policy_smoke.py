@@ -18,7 +18,26 @@ clickhouse_connect = pytest.importorskip("clickhouse_connect")
 containers = pytest.importorskip("testcontainers.core.container")
 
 
-def test_clickhouse_update_only_mutates_existing_rows_without_inserting() -> None:
+@pytest.mark.parametrize(
+    ("table", "key_ddl", "key_column", "existing_key", "missing_key"),
+    [
+        ("drt_match_policy_integer", "id UInt64", "id", 1, 2),
+        (
+            "drt_match_policy_string",
+            "email String",
+            "email",
+            "existing@example.com",
+            "missing@example.com",
+        ),
+    ],
+)
+def test_clickhouse_update_only_mutates_existing_rows_without_inserting(
+    table: str,
+    key_ddl: str,
+    key_column: str,
+    existing_key: int | str,
+    missing_key: int | str,
+) -> None:
     require_docker()
     container = (
         containers.DockerContainer("clickhouse/clickhouse-server:24.8-alpine")
@@ -45,12 +64,12 @@ def test_clickhouse_update_only_mutates_existing_rows_without_inserting() -> Non
             pytest.skip("ClickHouse container did not become ready")
 
         assert client is not None
-        table = "drt_match_policy"
         client.command(f"DROP TABLE IF EXISTS `{table}`")
         client.command(
-            f"CREATE TABLE `{table}` (id UInt64, score Int32) ENGINE = MergeTree ORDER BY id"
+            f"CREATE TABLE `{table}` ({key_ddl}, score Int32) ENGINE = MergeTree "
+            f"ORDER BY `{key_column}`"
         )
-        client.command(f"INSERT INTO `{table}` VALUES (1, 10)")
+        client.command(f"INSERT INTO `{table}` VALUES ({existing_key!r}, 10)")
         config = ClickHouseDestinationConfig(
             type="clickhouse",
             host=host,
@@ -59,11 +78,14 @@ def test_clickhouse_update_only_mutates_existing_rows_without_inserting() -> Non
             user="default",
             password="chpass",
             table=table,
-            upsert_key=["id"],
+            upsert_key=[key_column],
         )
 
         result = ClickHouseDestination().load(
-            [{"id": 1, "score": 20}, {"id": 2, "score": 30}],
+            [
+                {key_column: existing_key, "score": 20},
+                {key_column: missing_key, "score": 30},
+            ],
             config,
             SyncOptions(match_policy="update_only"),
         )
@@ -71,6 +93,8 @@ def test_clickhouse_update_only_mutates_existing_rows_without_inserting() -> Non
         assert result.success == 1
         assert result.skipped == 1
         assert result.skipped_no_match == 1
-        assert client.query(f"SELECT id, score FROM `{table}` ORDER BY id").result_rows == [(1, 20)]
+        assert client.query(
+            f"SELECT `{key_column}`, score FROM `{table}` ORDER BY `{key_column}`"
+        ).result_rows == [(existing_key, 20)]
         client.command(f"DROP TABLE `{table}`")
         client.close()
