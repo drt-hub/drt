@@ -62,9 +62,7 @@ def load_ai_lookup_maps(
             for raw_row in rows:
                 rows_seen += 1
                 if rows_seen > lookup.max_result_rows:
-                    raise ValueError(
-                        f"max_result_rows={lookup.max_result_rows} exceeded"
-                    )
+                    raise ValueError(f"max_result_rows={lookup.max_result_rows} exceeded")
                 row = dict(raw_row)
                 missing_columns = sorted(
                     {
@@ -165,9 +163,7 @@ def strip_ai_lookup_context(
     ai = record.get("ai")
     if not isinstance(ai, Mapping) or not isinstance(ai.get("tools"), Mapping):
         return record
-    remaining = {
-        name: value for name, value in ai["tools"].items() if name not in context_names
-    }
+    remaining = {name: value for name, value in ai["tools"].items() if name not in context_names}
     cleaned_ai = dict(ai)
     if remaining:
         cleaned_ai["tools"] = remaining
