@@ -253,6 +253,105 @@ def test_plan_carries_only_safe_narrative_snapshot_metadata() -> None:
     assert build_plan(_diff(), **_BASE, ai_narrative=changed).digest != plan.digest
 
 
+def test_realtime_ai_review_values_are_rendered_but_only_counts_are_sealed() -> None:
+    long_ai = {"label": "x" * 600}
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[
+            {"id": 3, "email": "ignored@example.com"},
+            {"id": 3, "email": "ignored@example.com", "ai": "not-an-object"},
+            {"id": 9, "email": "deleted@example.com", "ai": {"label": "deleted"}},
+            {"id": 3, "email": "c@example.com", "ai": {"label": "safe"}},
+            {"id": 2, "email": "new@example.com", "ai": {"label": "changed"}},
+            {"id": 3, "email": "c@example.com", "ai": long_ai},
+            *[{"id": 2, "email": "new@example.com", "ai": {"label": "changed"}} for _ in range(47)],
+        ],
+    )
+
+    assert plan.to_dict()["ai"] == {
+        "realtime": {"status": "generated"},
+        "review": {"hidden": 0, "shortened": 1},
+    }
+    assert "safe" not in plan.to_json()
+    assert "safe" in render_text(plan)
+    assert "changed" in render_markdown(plan)
+    assert len(plan.ai_review) == 50
+    assert all(item["key"] != {"id": 9} for item in plan.ai_review)
+    bounded = next(item["ai"] for item in plan.ai_review if isinstance(item["ai"], str))
+    assert len(bounded) == 500
+    assert bounded.endswith("...")
+
+
+def test_realtime_ai_review_renders_mapped_output_columns() -> None:
+    rows = [{"id": 3, "ai_label": "safe"}]
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=rows,
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    assert plan.ai_review == [{"key": {"id": 3}, "output_columns": {"ai_label": "safe"}}]
+    assert "ai_label" in render_text(plan)
+    assert "safe" in render_markdown(plan)
+
+
+def test_realtime_ai_review_pipe_heavy_values_are_not_truncated_twice() -> None:
+    value = "|" * 488
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": value}}],
+    )
+
+    assert plan.ai_review_shortened == 0
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 0, "shortened": 0}
+    assert value in render_text(plan)
+    assert (r"\|" * len(value)) in render_markdown(plan)
+    assert "SHORTENED:" not in render_markdown(plan)
+
+
+def test_realtime_ai_review_pipe_heavy_mapped_values_are_not_truncated_twice() -> None:
+    value = "|" * 450
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": "safe"}, "ai_label": value}],
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    assert plan.ai_review_shortened == 0
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 0, "shortened": 0}
+    assert value in render_text(plan)
+    assert (r"\|" * len(value)) in render_markdown(plan)
+    assert "SHORTENED:" not in render_markdown(plan)
+
+
+def test_realtime_ai_review_bounds_mapped_output_columns_in_all_renders() -> None:
+    secret = "x" * 600
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": "safe"}, "ai_label": secret}],
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    mapped = plan.ai_review[0]["output_columns"]
+    assert isinstance(mapped, str)
+    assert len(mapped) == 500
+    assert mapped.endswith("...")
+    assert plan.ai_review_shortened == 1
+    for rendered in (render_text(plan), render_markdown(plan)):
+        assert secret not in rendered
+        assert "SHORTENED: 1 shown value(s)" in rendered
+
+
 def test_markdown_lists_actions() -> None:
     diff = _diff(added=[{"id": 7}], updated=[], deleted=[])
     text = render_markdown(build_plan(diff, **_BASE))
@@ -490,3 +589,19 @@ def test_a_failed_delete_preview_reports_only_the_error_class() -> None:
     assert plan.available is False
     assert "OperationalError" in (plan.unavailable_reason or "")
     assert "s3cret" not in plan.to_json() and "db.internal" not in plan.to_json()
+
+
+def test_ai_review_says_what_it_does_not_show() -> None:
+    rows = [{"id": i, "ai": {"note": "x" * 600 if i == 0 else "ok"}} for i in range(53)]
+    plan = build_plan(
+        _diff(added=rows, updated=[], deleted=[]),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=rows,
+    )
+
+    assert (len(plan.ai_review), plan.ai_review_total) == (50, 53)
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 3, "shortened": 1}
+    for rendered in (render_text(plan), render_markdown(plan)):
+        assert "NOT SHOWN: 3 of 53 AI outputs" in rendered
+        assert "SHORTENED: 1 shown value(s)" in rendered

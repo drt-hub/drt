@@ -17,7 +17,7 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - **Tagline:** "Reverse ETL as code — no UI, no lock-in, no per-row bill."
 - **Install:** `pip install drt-core` or `uv add drt-core`
 - **Package name:** `drt-core` (PyPI) — CLI command is `drt`
-- **Current version:** v1.5.0
+- **Current version:** v1.5.1
 
 ## What shipped in v1.5
 
@@ -25,6 +25,13 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
 - DuckDB supports a local destination with `insert`, keyed `merge`, and destination-strategy `mirror`, plus opt-in managed tables with `manage_table` / `on_schema_change`.
 - SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
+
+## What shipped in v1.5.1
+
+- AI output can be mapped to destination columns with `sync.ai.output_columns`, the nested `ai` object can be omitted with `include_ai: false`, and `sync.ai.deliver_if` can filter on an exact validated output value.
+- Realtime AI failures can opt into template-only degraded delivery with `on_failure: deliver_without_ai`; cache read/write failures are non-fatal and reported as bounded warnings.
+- `metadata_columns` can record per-row AI provider, model, template hash, and generation time; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
+- `drt_run_sync` preserves delivery counts in partial failures and reports AI filter/degraded-delivery counters. The AI first-run quickstart and warehouse approval recipe document the local and human-gated workflows.
 
 ## What drt is NOT
 
@@ -242,7 +249,7 @@ drt mcp run   # starts stdio MCP server
 
 The MCP server reads from the current working directory (the drt project root).
 
-For a minimal local AI setup, start with [the AI first-run quickstart](../guides/ai-step-quickstart.md). When model output needs a human approval gate before publication, use [the warehouse approval recipe](../guides/ai-warehouse-approval.md), which separates enrichment from approved delivery. `drt ai-preview` is deliberately CLI-only: it performs explicit provider generation on up to 20 rows and is not exposed as an MCP tool.
+For a minimal local AI setup, start with [the AI first-run quickstart](../guides/ai-step-quickstart.md). When model output needs a human approval gate before publication, use [the warehouse approval recipe](../guides/ai-warehouse-approval.md), which separates enrichment from approved delivery. `drt ai-preview` and `drt ai-compare` are deliberately CLI-only: they perform explicit provider generation and are not exposed as MCP tools.
 
 ## Orchestration
 
