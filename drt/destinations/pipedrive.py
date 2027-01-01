@@ -29,7 +29,6 @@ search or create.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -389,8 +388,9 @@ class PipedriveDestination:
 
         result = SyncResult()
         base_url = (config.base_url or _PIPEDRIVE_API).rstrip("/")
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        scope = (base_url, config.object, config.match_field, token_hash)
+        # Per account: IDs learned with one token must never be written with another.
+        # In memory only, never logged or persisted.
+        scope = (base_url, config.object, config.match_field, token)
         known_ids = self._known_ids.setdefault(scope, {})
         unresolved_keys = self._unresolved_keys.setdefault(scope, set())
         with httpx.Client(timeout=30.0) as client:

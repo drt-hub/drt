@@ -77,9 +77,11 @@ drt never guesses which of several matching entities to update. Skipped rows are
 
 The search-then-create sequence is not atomic. Concurrent runs can both search before either create is visible and then create duplicate entities; this applies to persons as well as organizations and deals. The per-sync memory described below only coordinates rows handled by the same destination instance.
 
+Use a token that can see every record it may match. Pipedrive search omits records outside the user's visibility, so drt would treat a hidden organization or deal as missing and create another one.
+
 If the `match_field` column holds structured data (for example a list of emails, or `{"value": ..., "primary": true}` objects), drt reduces it to one trimmed value, the primary entry or else the first, and uses that same value for the search, the memory described below and the create. An empty result is a row error.
 
-Match values are remembered for the whole sync (case-insensitively). A later row with the same key, even in a later batch, updates the entity that was found or created earlier instead of searching again or creating a duplicate; this also covers Pipedrive's search index not yet showing an entity created moments ago. If Pipedrive ever answers a create without returning the new entity's id, a later row with the same key becomes a row error rather than risking a duplicate. The memory is scoped by endpoint, match field, and a non-secret hash of the resolved token, holds one small entry per distinct match value in the run, and is cleared when the run ends.
+Match values are remembered for the whole sync (case-insensitively). A later row with the same key, even in a later batch, updates the entity that was found or created earlier instead of searching again or creating a duplicate; this also covers Pipedrive's search index not yet showing an entity created moments ago. If Pipedrive ever answers a create without returning the new entity's id, a later row with the same key becomes a row error rather than risking a duplicate. The memory is scoped by endpoint, match field, and the resolved token (held in memory only), holds one small entry per distinct match value in the run, and is cleared when the run ends.
 
 ## Mapping columns to Pipedrive fields
 
