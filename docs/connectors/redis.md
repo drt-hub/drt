@@ -79,3 +79,11 @@ partial run is not transactional across keys.
   for both JSON and hash values. Hash upserts do not remove stale fields that
   are absent from the newer row, so use a different key or an explicit cleanup
   operation when fields must disappear.
+
+## Limits
+
+- A key field that is missing or null is a row error. If you write a fallback in
+  the template yourself, such as `{{ user_id | default('unknown') }}`, that
+  fallback is used, and rows sharing it overwrite each other.
+- The key type check and the write are separate commands. Do not let another
+  writer change the type of the same keys while a sync runs.
