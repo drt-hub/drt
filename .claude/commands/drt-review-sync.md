@@ -49,6 +49,31 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 - **Managed tables.** With `manage_table` / `on_schema_change`, `drt_plan` and `drt_apply` results include the DDL that would run or did run; read it to the human before approval (a `CREATE TABLE` or `ADD COLUMN` is part of the change).
 - **Lineage.** Run history and the docs manifest record `plan_id` and `approved_by` for applied plans.
 
+## AI sync checks
+
+- `drt plan` and `drt apply` never call the AI provider. For a realtime prompt
+  or schema check that intentionally spends provider quota, use the CLI-only
+  `drt ai-preview <name> --rows 5` (default 5, maximum 20); it renders the
+  real post-mask rows, never writes a destination, and does not retry. It is
+  not an MCP operation.
+- Read `sync.ai.output_columns`, `include_ai`, and `deliver_if` together:
+  mapped properties must be declared in `output_schema`, `deliver_if` is an
+  exact match on one required top-level property, and filtered rows are
+  reported as `rows_skipped_ai_filter` without entering the destination, DLQ,
+  or idempotency ledger.
+- `on_failure: deliver_without_ai` is opt-in, realtime-only, and only valid
+  for Slack, Discord, Teams, SMTP email, and Twilio template destinations. It
+  cannot be combined with `output_columns` or `deliver_if`; review the
+  `ai_rows_delivered_without_ai` counter in the result.
+- `skip_unchanged` cache read/write failures do not fail the run. They produce
+  one bounded warning per operation and the run continues without cache
+  support. AI provenance columns (`ai_provider`, `ai_model`,
+  `ai_template_hash`, `ai_generated_at`) are optional `metadata_columns`; a
+  cache hit retains the original provenance, while a legacy entry without it
+  writes `null`.
+
+For a minimal local setup, point the human to `docs/guides/ai-step-quickstart.md`. For approval before downstream delivery, use `docs/guides/ai-warehouse-approval.md`; it intentionally uses separate enrichment and delivery syncs.
+
 ## Things to know
 
 - A plan is a **guard in front of a normal run**, not a transaction: apply recomputes the plan and refuses on any difference, then runs the sync, which writes every extracted row. The source can still change in the short window after verification.

@@ -309,8 +309,11 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
         "rows_skipped_ai_filter": result.skipped_ai_filter,
+        "ai_rows_delivered_without_ai": result.ai_rows_delivered_without_ai,
         "sync_run_id": result.sync_run_id,
     }
+    if result.warnings:
+        metadata["warnings"] = list(result.warnings)
     if result.hook_outcomes:
         metadata["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
     try:

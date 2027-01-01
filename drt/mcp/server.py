@@ -232,9 +232,16 @@ def create_server(
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with success count, failed count, errors, and
-            (when ``compute_diff=True``) a ``diff`` field with the
-            structured preview.
+            Content-safe result summary with ``success``, ``failed``, and
+            ``errors``. AI syncs may also include ``ai_rows``,
+            ``ai_input_tokens_estimate``, ``rows_skipped_ai_filter`` (rows
+            rejected by ``sync.ai.deliver_if``), and
+            ``ai_rows_delivered_without_ai`` (rows accepted by a supported
+            template destination after a row-level AI failure). A raised
+            sync can still return a ``status: partial`` summary with the
+            same delivery counters. When ``compute_diff=True``, the result
+            includes a structured ``diff`` preview. Cache read/write
+            failures are non-fatal and appear as bounded ``warnings``.
         """
         return _run_sync(
             ctx,
