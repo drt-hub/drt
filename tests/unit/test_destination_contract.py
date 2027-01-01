@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from typing import Any
 
 import pytest
 
@@ -23,6 +24,7 @@ from drt.destinations.notion import NotionDestination
 from drt.destinations.parquet import ParquetDestination
 from drt.destinations.pipedrive import PipedriveDestination
 from drt.destinations.postgres import PostgresDestination
+from drt.destinations.redshift import RedshiftDestination
 from drt.destinations.rest_api import RestApiDestination
 from drt.destinations.slack import SlackDestination
 from drt.destinations.snowflake import SnowflakeDestination
@@ -47,6 +49,7 @@ ALL_DESTINATIONS = [
     PipedriveDestination,
     PostgresDestination,
     RestApiDestination,
+    RedshiftDestination,
     SlackDestination,
     SQSDestination,
     TeamsDestination,
@@ -61,6 +64,7 @@ CONNECTION_TESTABLE_DESTINATIONS = [
     KlaviyoDestination,
     MySQLDestination,
     PostgresDestination,
+    RedshiftDestination,
     SnowflakeDestination,
 ]
 
@@ -87,14 +91,14 @@ def test_implements_destination_protocol(cls: type) -> None:
 
 
 @pytest.mark.parametrize("cls", ALL_DESTINATIONS, ids=lambda c: c.__name__)
-def test_load_method_signature(cls: type) -> None:
+def test_load_method_signature(cls: type[Any]) -> None:
     sig = inspect.signature(cls.load)
     params = list(sig.parameters.keys())
     assert params == ["self", "records", "config", "sync_options"]
 
 
 @pytest.mark.parametrize("cls", ALL_DESTINATIONS, ids=lambda c: c.__name__)
-def test_load_return_annotation(cls: type) -> None:
+def test_load_return_annotation(cls: type[Any]) -> None:
     sig = inspect.signature(cls.load)
     ann = sig.return_annotation
     assert ann is SyncResult or ann == "SyncResult"

@@ -67,6 +67,23 @@ def _outcome(
     )
 
 
+def _rollback_failure(outcome: HookStatementOutcome) -> HookStatementOutcome:
+    """Mark an outcome unknown when its rollback could not be completed."""
+    category = outcome.error_code or outcome.status
+    prefix = "hook_rollback_failed:"
+    category = category[: 64 - len(prefix)]
+    error_code = f"{prefix}{category}"
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", error_code):
+        error_code = "hook_rollback_failed"
+    return HookStatementOutcome(
+        phase=outcome.phase,
+        index=outcome.index,
+        status="unknown",
+        duration_seconds=outcome.duration_seconds,
+        error_code=error_code,
+    )
+
+
 def execute_hook_statements(
     statements: Sequence[HookExecutionStatement],
     context: Mapping[str, Any],
@@ -81,6 +98,8 @@ def execute_hook_statements(
     cancel: Callable[[Any], bool | None] | None = None,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown: Callable[[BaseException], bool] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
@@ -90,6 +109,8 @@ def execute_hook_statements(
     ``cancel`` is required as the local escape hatch: without it, a blocked
     driver call cannot be interrupted by this function. Connectors with a
     server-side timeout may disable the watchdog and provide ``is_timeout``.
+    ``is_unknown_timeout`` identifies read/transport failures that prevent a
+    watchdog cancellation from proving that the statement was terminated.
     """
     phase = str(context["phase"])
     if statements and client_watchdog and cancel is None:
@@ -105,6 +126,7 @@ def execute_hook_statements(
     conn: Any | None = None
     outcomes: list[HookStatementOutcome] = []
     committed = False
+    failure_outcome: HookStatementOutcome | None = None
     try:
         conn = connect()
         assert conn is not None
@@ -119,6 +141,8 @@ def execute_hook_statements(
             watchdog_lock = threading.Lock()
             statement_token = object()
             watchdog_active = True
+            callback_running = False
+            callback_finished = threading.Event()
 
             def stop_watchdog() -> None:
                 nonlocal watchdog_active
@@ -126,14 +150,19 @@ def execute_hook_statements(
                     return
                 with watchdog_lock:
                     watchdog_active = False
-                timer.cancel()
+                    timer.cancel()
+                    wait_for_callback = callback_running
+                if wait_for_callback:
+                    callback_finished.wait()
 
             if client_watchdog and cancel is not None:
 
                 def interrupt(callback_token: object = statement_token) -> None:
+                    nonlocal callback_running
                     with watchdog_lock:
                         if callback_token is not statement_token or not watchdog_active:
                             return
+                        callback_running = True
                         timed_out.set()
                     try:
                         cancelled = cancel(conn)
@@ -141,6 +170,10 @@ def execute_hook_statements(
                             cancellation_unconfirmed.set()
                     except Exception:
                         cancellation_failed.set()
+                    finally:
+                        with watchdog_lock:
+                            callback_running = False
+                        callback_finished.set()
 
                 timer = threading.Timer(statement.timeout_seconds, interrupt)
                 timer.daemon = True
@@ -160,19 +193,38 @@ def execute_hook_statements(
                         if cancellation_failed.is_set()
                         else "hook_timed_out"
                     )
-                    failure = _outcome(phase, index, "timeout", started, error_code)
+                    status = (
+                        "unknown"
+                        if error_code
+                        in {"timeout_cancellation_unconfirmed", "timeout_cancellation_failed"}
+                        else "timeout"
+                    )
+                    failure = _outcome(phase, index, status, started, error_code)
                     outcomes.append(failure)
                     raise SqlHookExecutionError(failure) from None
             except Exception as exc:
                 if isinstance(exc, SqlHookExecutionError):
+                    failure_outcome = exc.outcome
                     raise
                 status = (
-                    "timeout"
+                    "unknown"
+                    if is_unknown is not None
+                    and is_unknown(exc)
+                    or timed_out.is_set()
+                    and (
+                        cancellation_unconfirmed.is_set()
+                        or cancellation_failed.is_set()
+                        or is_unknown_timeout is not None
+                        and is_unknown_timeout(exc)
+                    )
+                    else "timeout"
                     if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
                     else "failed"
                 )
                 code = (
-                    "timeout_cancellation_unconfirmed"
+                    "hook_delivery_unknown"
+                    if status == "unknown" and is_unknown is not None and is_unknown(exc)
+                    else "timeout_cancellation_unconfirmed"
                     if status == "timeout" and cancellation_unconfirmed.is_set()
                     else "timeout_cancellation_failed"
                     if status == "timeout" and cancellation_failed.is_set()
@@ -184,6 +236,7 @@ def execute_hook_statements(
                 )
                 failure = _outcome(phase, index, status, started, code)
                 outcomes.append(failure)
+                failure_outcome = failure
                 raise SqlHookExecutionError(failure) from None
             except BaseException:
                 # KeyboardInterrupt/SystemExit are process-control signals, not
@@ -197,40 +250,52 @@ def execute_hook_statements(
             commit(conn)
             committed = True
         return outcomes
-    except SqlHookExecutionError:
+    except SqlHookExecutionError as exc:
+        failure_outcome = exc.outcome
         raise
     except Exception as exc:
         # Connection/setup/commit failures are assigned to statement 1.  The
         # resulting diagnostic remains content-free and preserves phase order.
-        if rollback is not None:
-            if conn is not None:
-                try:
-                    rollback(conn)
-                except Exception:
-                    pass
         index = len(outcomes) + 1
+        status = (
+            "unknown"
+            if is_unknown is not None and is_unknown(exc)
+            else "timeout"
+            if is_timeout is not None and is_timeout(exc)
+            else "failed"
+        )
         failure = _outcome(
             phase,
             index,
-            "failed",
+            status,
             time.perf_counter(),
-            map_error_code(exc) if map_error_code is not None else safe_error_code(exc),
+            "hook_delivery_unknown"
+            if status == "unknown" and is_unknown is not None and is_unknown(exc)
+            else "hook_timed_out"
+            if status == "timeout"
+            else map_error_code(exc)
+            if map_error_code is not None
+            else safe_error_code(exc),
         )
+        failure_outcome = failure
         raise SqlHookExecutionError(failure) from None
     except BaseException:
         raise
     finally:
+        rollback_error: Exception | None = None
         if not committed and rollback is not None:
             if conn is not None:
                 try:
                     rollback(conn)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    rollback_error = exc
         if close is not None and conn is not None:
             try:
                 close(conn)
             except Exception:
                 pass
+        if rollback_error is not None and failure_outcome is not None:
+            raise SqlHookExecutionError(_rollback_failure(failure_outcome)) from None
 
 
 def dbapi_hook_executor(
@@ -247,6 +312,8 @@ def dbapi_hook_executor(
     autocommit: bool = False,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown: Callable[[BaseException], bool] | None = None,
     execute_statement: Callable[[Any, Any, HookExecutionStatement, str, float], None] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
@@ -263,8 +330,23 @@ def dbapi_hook_executor(
                 conn.close()
             except Exception:
                 pass
+        status = (
+            "unknown"
+            if is_unknown is not None and is_unknown(exc)
+            else "timeout"
+            if is_timeout is not None and is_timeout(exc)
+            else "failed"
+        )
         outcome = _outcome(
-            str(context["phase"]), 1, "failed", time.perf_counter(), safe_error_code(exc)
+            str(context["phase"]),
+            1,
+            status,
+            time.perf_counter(),
+            "hook_delivery_unknown"
+            if status == "unknown"
+            else "hook_timed_out"
+            if status == "timeout"
+            else safe_error_code(exc),
         )
         raise SqlHookExecutionError(outcome) from None
     except BaseException:
@@ -302,11 +384,17 @@ def dbapi_hook_executor(
     def do_cancel(_conn: Any) -> bool | None:
         if cancel is not None:
             return cancel(_conn)
-        else:
-            cur = holder.get("cursor")
-            if cur is not None and callable(getattr(cur, "cancel", None)):
-                cur.cancel()
+        connection_cancel = getattr(_conn, "cancel", None)
+        if callable(connection_cancel):
+            # psycopg2 exposes cancellation on the connection, not its cursor.
+            # Connector-specific callbacks still take precedence because some
+            # drivers need a second session or a connection close instead.
+            connection_cancel()
             return None
+        cursor_cancel = getattr(holder.get("cursor"), "cancel", None)
+        if callable(cursor_cancel):
+            cursor_cancel()
+        return None
 
     return execute_hook_statements(
         statements,
@@ -320,9 +408,15 @@ def dbapi_hook_executor(
         rollback=None if autocommit else lambda conn: conn.rollback(),
         cancel=do_cancel
         if client_watchdog
-        and (cancel is not None or callable(getattr(holder["cursor"], "cancel", None)))
+        and (
+            cancel is not None
+            or callable(getattr(conn, "cancel", None))
+            or callable(getattr(holder["cursor"], "cancel", None))
+        )
         else None,
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,
+        is_unknown_timeout=is_unknown_timeout,
+        is_unknown=is_unknown,
         map_error_code=map_error_code,
     )

@@ -13,11 +13,13 @@ import yaml
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
+from drt.config.ai_prompt import load_context_blocks, load_prompt_file
 from drt.config.models import ColumnConfig, DuckDBDestinationConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
 
 if TYPE_CHECKING:
     from drt.integrations.dbt import ManifestCache
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -198,6 +200,39 @@ def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
     return expanded
 
 
+def _split_ai_content_sources(value: Any) -> tuple[Any, dict[str, Any]]:
+    """Keep repository-owned prompt paths out of generic string expansion."""
+    if not isinstance(value, dict):
+        return value, {}
+    ai = dict(value)
+    sources: dict[str, Any] = {}
+    for field_name in ("prompt_file", "context"):
+        if field_name in ai:
+            sources[field_name] = ai.pop(field_name)
+    narrative = ai.get("narrative")
+    if isinstance(narrative, dict) and "prompt_file" in narrative:
+        narrative = dict(narrative)
+        sources["narrative_prompt_file"] = narrative.pop("prompt_file")
+        ai["narrative"] = narrative
+    return ai, sources
+
+
+def _restore_ai_content_sources(value: Any, sources: dict[str, Any]) -> Any:
+    if not isinstance(value, dict):
+        return value
+    restored = dict(value)
+    for field_name in ("prompt_file", "context"):
+        if field_name in sources:
+            restored[field_name] = sources[field_name]
+    if "narrative_prompt_file" in sources:
+        narrative = restored.get("narrative")
+        if isinstance(narrative, dict):
+            narrative = dict(narrative)
+            narrative["prompt_file"] = sources["narrative_prompt_file"]
+            restored["narrative"] = narrative
+    return restored
+
+
 def _expand_sync_env_vars(data: Any) -> Any:
     """Expand sync YAML, applying content-free diagnostics inside hooks."""
     if not isinstance(data, dict):
@@ -206,19 +241,34 @@ def _expand_sync_env_vars(data: Any) -> Any:
     sync = data.get("sync")
     if isinstance(sync, dict) and "hooks" in sync:
         sync_without_hooks = {key: value for key, value in sync.items() if key != "hooks"}
+        ai, ai_sources = _split_ai_content_sources(sync_without_hooks.get("ai"))
+        if ai_sources:
+            sync_without_hooks["ai"] = ai
+        expanded_sync = expand_env_vars(sync_without_hooks)
+        if ai_sources:
+            expanded_sync["ai"] = _restore_ai_content_sources(expanded_sync.get("ai"), ai_sources)
         expanded["sync"] = {
-            **expand_env_vars(sync_without_hooks),
+            **expanded_sync,
             "hooks": _expand_hook_env_vars(sync["hooks"], prefix="sync.hooks"),
         }
     for key, value in data.items():
         if key != "sync":
             expanded[key] = expand_env_vars(value)
         elif not isinstance(sync, dict) or "hooks" not in sync:
-            expanded[key] = expand_env_vars(value)
+            if isinstance(value, dict) and isinstance(value.get("ai"), dict):
+                sync_value = dict(value)
+                ai, ai_sources = _split_ai_content_sources(sync_value["ai"])
+                expanded_ai = expand_env_vars(ai)
+                sync_value["ai"] = _restore_ai_content_sources(expanded_ai, ai_sources)
+                expanded[key] = sync_value
+            else:
+                expanded[key] = expand_env_vars(value)
     return expanded
 
 
-def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
+def _manifest_path(
+    project_dir: Path, manifest_path: Path | DescriptorSafeManifestPath | None
+) -> Path | DescriptorSafeManifestPath:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
     return manifest_path if manifest_path.is_absolute() else project_dir / manifest_path
@@ -291,7 +341,7 @@ def _dbt_disagreement(
 def _resolve_dbt_contract(
     sync: SyncConfig,
     project_dir: Path,
-    manifest_path: Path | None,
+    manifest_path: Path | DescriptorSafeManifestPath | None,
     manifest_cache: ManifestCache,
 ) -> tuple[SyncConfig, str | None]:
     """Resolve ``contract.source: dbt`` once into ordinary ``columns``."""
@@ -509,10 +559,38 @@ def expand_sync_vars(data: Any, variables: dict[str, Any]) -> Any:
             # configuration.  Invocation vars must never rewrite it.  ${ENV}
             # has already expanded in the preceding parser pass.
             hooks = sync_value.pop("hooks")
-            expanded[key] = {**expand_vars(sync_value, variables), "hooks": hooks}
+            ai, ai_sources = _split_ai_content_sources(sync_value.get("ai"))
+            if ai_sources:
+                sync_value["ai"] = ai
+            expanded_sync = expand_vars(sync_value, variables)
+            if ai_sources:
+                expanded_sync["ai"] = _restore_ai_content_sources(
+                    expanded_sync.get("ai"), ai_sources
+                )
+            expanded[key] = {**expanded_sync, "hooks": hooks}
+            continue
+        if key == "sync" and isinstance(value, dict) and isinstance(value.get("ai"), dict):
+            sync_value = dict(value)
+            ai, ai_sources = _split_ai_content_sources(sync_value["ai"])
+            sync_value["ai"] = _restore_ai_content_sources(expand_vars(ai, variables), ai_sources)
+            expanded[key] = sync_value
             continue
         expanded[key] = expand_vars(value, variables)
     return expanded
+
+
+def _load_ai_prompt_files(sync: SyncConfig, project_dir: Path) -> None:
+    """Load validated prompt-file metadata for row AI and run narratives."""
+    ai = sync.sync.ai
+    if ai is None:
+        return
+    if ai.prompt_file is not None:
+        ai._prompt_file_info = load_prompt_file(project_dir, ai.prompt_file)
+    narrative = ai.narrative
+    if narrative is not None and narrative.prompt_file is not None:
+        narrative._prompt_file_info = load_prompt_file(project_dir, narrative.prompt_file)
+    if ai.context:
+        ai._context_info = load_context_blocks(project_dir, ai.context)
 
 
 def project_vars(
@@ -535,7 +613,7 @@ def project_vars(
 def load_syncs(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> list[SyncConfig]:
     """Load and validate all sync YAML files from syncs/.
 
@@ -556,6 +634,7 @@ def load_syncs(
         hook_error: HookValidationError | None = None
         try:
             sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
+            _load_ai_prompt_files(sync, project_dir)
         except ValidationError as exc:
             if _sync_has_hooks(data):
                 hook_error = safe_hook_validation_error(exc)
@@ -578,7 +657,7 @@ def load_syncs(
 def load_syncs_safe(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> SyncLoadResult:
     """Load sync YAML files, collecting errors instead of raising.
 
@@ -600,6 +679,7 @@ def load_syncs_safe(
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
             sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
+            _load_ai_prompt_files(sync, project_dir)
             candidate = sync
             result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(

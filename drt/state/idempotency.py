@@ -46,10 +46,11 @@ def resolve_idempotency_key_template(sync: SyncConfig) -> str | None:
     """Effective Jinja template for this ledger's per-record dedup key, or
     ``None``.
 
-    Explicit ``sync.idempotency_key`` always wins. Otherwise falls back to
-    the destination's ``upsert_key`` when present (joined on ``":"`` for a
-    composite key) — never to ``run_id``, see ``SyncOptions.idempotency_key``'s
-    docstring for why that default would silently defeat cross-run dedup.
+    ``replace`` and ``mirror`` never use the ledger. Otherwise an explicit
+    ``sync.idempotency_key`` wins, then the ``upsert_key`` of a destination
+    that appends (joined on ``":"`` for a composite key) — never ``run_id``,
+    see ``SyncOptions.idempotency_key``'s docstring for why that default
+    would silently defeat cross-run dedup.
     ``None`` means this sync has no way to compute a key, so the ledger (even
     if configured) has no effect for it — not an error, matching #897's own
     "no-op, not a failure" contract for an unresolvable idempotency setting.
@@ -61,9 +62,23 @@ def resolve_idempotency_key_template(sync: SyncConfig) -> str | None:
     ``engine/sync.py`` is the Rust-core migration candidate this repo keeps
     deliberately pure (see ``CLAUDE.md``).
     """
+    if sync.sync.mode in {"replace", "mirror"}:
+        # These modes delete whatever the run did not send. Filtering out a row that
+        # an earlier run delivered would therefore delete it from the target, and the
+        # run would still report success. Both rewrite rows by key, so there is no
+        # duplicate for the ledger to prevent.
+        return None
     if sync.sync.idempotency_key:
         return sync.sync.idempotency_key
-    upsert_key = getattr(sync.destination, "upsert_key", None)
+    destination = sync.destination
+    if destination.type in {"postgres", "mysql"} or getattr(destination, "mode", None) == "merge":
+        # The destination overwrites by upsert_key, so sending a row again cannot
+        # duplicate it. A ledger on that same key would only record that the key was sent
+        # once, and every later change to the row would be skipped. Adding a content hash
+        # to the key is not enough: the ledger remembers every earlier version, so a row
+        # changed back to one of them would still be skipped.
+        return None
+    upsert_key = getattr(destination, "upsert_key", None)
     if upsert_key:
         return ":".join(f"{{{{ row['{col}'] }}}}" for col in upsert_key)
     return None

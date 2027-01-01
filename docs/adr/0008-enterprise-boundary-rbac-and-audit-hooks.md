@@ -90,6 +90,7 @@ class PermissionAction(str, Enum):
     EDIT = "edit"
     VIEW = "view"
 
+
 @runtime_checkable
 class PermissionChecker(Protocol):
     def check(

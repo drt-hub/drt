@@ -19,6 +19,7 @@ def test_observability_config_parses_otel_block() -> None:
                 "endpoint": "http://localhost:4317",
                 "service_name": "drt",
                 "headers": {"Authorization": "Bearer token"},
+                "protocol": "http/protobuf",
             }
         }
     )
@@ -26,6 +27,7 @@ def test_observability_config_parses_otel_block() -> None:
     assert config.otel.endpoint == "http://localhost:4317"
     assert config.otel.service_name == "drt"
     assert config.otel.headers == {"Authorization": "Bearer token"}
+    assert config.otel.protocol == "http/protobuf"
 
 
 def test_observability_config_defaults_when_otel_block_missing() -> None:
@@ -34,6 +36,7 @@ def test_observability_config_defaults_when_otel_block_missing() -> None:
     assert config.otel.endpoint is None
     assert config.otel.service_name == "drt"
     assert config.otel.headers == {}
+    assert config.otel.protocol is None
 
 
 def test_load_observability_config_parses_top_level_block(tmp_path) -> None:

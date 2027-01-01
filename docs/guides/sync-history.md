@@ -92,7 +92,7 @@ The `entries` array is always newest-first.
 
 ## MCP tool: `drt_get_history`
 
-When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_get_history` tool exposes the same data programmatically:
+When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_get_history` tool exposes a safe projection of the history:
 
 ```jsonc
 // MCP request
@@ -108,6 +108,11 @@ When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_ge
 ```
 
 This makes "did the daily user_sync run last night?" a question your AI assistant can answer without leaving the chat.
+
+The MCP response does not expose runtime cursor values or raw error text.
+Cursor fields are `null`, and error entries are reduced to the `runtime`
+category. The local history file and CLI output retain their documented
+operator-facing fields.
 
 ## Operational tips
 

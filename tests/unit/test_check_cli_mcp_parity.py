@@ -51,7 +51,7 @@ def test_cli_enumeration_excludes_help_and_positional_arguments() -> None:
 def test_mcp_enumeration_finds_tool_parameters() -> None:
     mcp = mod.collect_mcp_parameters()
     assert "run_sync" in mcp
-    assert {"sync_name", "dry_run", "compute_diff"} <= mcp["run_sync"]
+    assert {"sync_name", "dry_run", "compute_diff", "diff_fields"} <= mcp["run_sync"]
     # ``ctx`` is plumbing, not a user-facing parameter.
     assert "ctx" not in mcp["run_sync"]
 
@@ -160,6 +160,7 @@ def test_870_flags_reach_their_mcp_tool() -> None:
     gaps = dict(mod.find_gaps(mod.collect_cli_options(), mod.collect_mcp_parameters()))
     for item in (
         "run:--limit",
+        "run:--diff-fields",
         "run:--vars",
         "test:--dry-run",
         "test:--fail-fast",
@@ -181,6 +182,25 @@ def test_870_run_exclusions_are_structural_not_gaps() -> None:
         assert item not in gaps
     for option in ("--fail-fast", "--failed", "--threads"):
         assert option in mod.COMMAND_EXCLUSIONS["run"]
+
+
+def test_generate_ai_is_an_intentional_cli_only_plan_option() -> None:
+    gaps = dict(mod.find_gaps(mod.collect_cli_options(), mod.collect_mcp_parameters()))
+
+    assert "plan:--generate-ai" not in gaps
+    reason = mod.COMMAND_EXCLUSIONS["plan"]["--generate-ai"]
+    assert "spend money" in reason
+    assert "MCP" in reason
+
+
+def test_accept_partial_review_is_an_intentional_cli_only_apply_option() -> None:
+    gaps = dict(mod.find_gaps(mod.collect_cli_options(), mod.collect_mcp_parameters()))
+
+    assert "apply:--accept-partial-review" not in gaps
+    reason = mod.COMMAND_EXCLUSIONS["apply"]["--accept-partial-review"]
+    assert "operator decision" in reason
+    assert "intentionally CLI-only" in reason
+    assert "refuse partial-review plans" in reason
 
 
 def test_gaps_are_all_baselined_so_the_audit_is_green() -> None:

@@ -83,8 +83,12 @@ drt creates a shadow table `{table}__drt_swap`, populates it across batches, the
 Requirements: the destination user needs `CREATE TABLE`, `ALTER TABLE`, and `DROP TABLE` privileges.
 
 Caveats:
-- Tables with dependent views, materialized views, or triggers are **not recommended** for swap mode — the rename can break dependent objects.
-- If a sync is killed before completion, an orphan shadow may remain. Drop manually with `DROP TABLE {table}__drt_swap`. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
+- Swap fails, and leaves the live table unchanged, when a view, a materialized view or a foreign key in another table depends on it. `replace_strategy: truncate` does **not** solve the foreign-key case either: PostgreSQL's `TRUNCATE` is refused for a referenced table unless the constraint is removed or the truncate is issued with `CASCADE` (drt deliberately does not use `CASCADE`). Drop or temporarily disable the referencing foreign key, run the replacement, then recreate and validate the constraint; otherwise use an upsert-based sync. Tables with row-level security enabled, forced, or carrying any policy are also refused by swap; use `replace_strategy: truncate` for those tables.
+- Swap also refuses partitioned tables and partitions, inheritance parents and children, non-ordinary relations, unlogged or temporary tables, explicit publication membership, non-default replica identity, user triggers and rules, and security labels. `FOR ALL TABLES` and `FOR TABLES IN SCHEMA ...` publications are allowed because the new shadow is covered without explicit membership. Use `replace_strategy: truncate` for these targets.
+- The table's own foreign keys, owner, grants, `serial` sequences and identity positions are carried over; a foreign key that the new rows violate fails the swap and leaves the live table unchanged. Table storage parameters (such as `fillfactor` or autovacuum settings) are reset to their defaults, indexes and constraints get new generated names, the table moves to the default tablespace, and an identity column gets a new sequence: it continues from the old position, but its name and any direct grants on it are not kept. If the live table owner differs from the connection role, the connection must be superuser or be able to `SET ROLE` to that owner while the owner has `CREATE` on the target schema.
+- Run only one swap per table at a time. Each batch and the cutover lock the shadow table and check that it is still the one this run created; if another run replaced it, this run fails without touching the live table. An interrupted run can leave `{table}__drt_swap`; the next swap run drops it before creating its own shadow.
+- Earlier versions committed the rename before dropping the old table. With a dependent view, the new data went live, the view kept reading `{table}__drt_old`, and every later run failed. To recover, recreate the view so that it reads `{table}`, then `DROP TABLE {table}__drt_old`.
+- If a swap from an earlier version is stuck because a foreign key prevents the old table from being dropped, recreate or temporarily remove the referencing foreign key, then drop `{table}__drt_old` after confirming which table should remain live. Do not drop the old table while the foreign key still points at it.
 
 Same `replace_strategy: swap` is supported on MySQL (atomic `RENAME TABLE`) and ClickHouse (atomic `EXCHANGE TABLES`, requires CH 21.8+).
 
@@ -107,7 +111,7 @@ By default `mode: upsert` (and `full` / `incremental`) both *update* rows that a
 
 Skipped rows are counted in the run's **`skipped`** total (`drt run` prints `… N skipped`), not as errors. `match_policy` composes with `field_mappings`, `mask`, and `lookups`. It is **rejected for `mode: replace`** (the TRUNCATE makes only-update / only-create meaningless) and **`mode: mirror`** (its delete pass is a separate design) at validate time, and a destination that doesn't implement it **fails fast** rather than silently upserting. Prior art: Census / Hightouch "Update Only" / "Create Only" sync behaviours.
 
-> **Availability:** supported by **Postgres**, **MySQL**, **HubSpot**, **Intercom**, **Klaviyo**, **Pipedrive**, and **Salesforce Bulk**. Salesforce Bulk requires `destination.operation: upsert`; its `create_only` policy also requires a writable custom external ID. Other destinations follow as separate destination-specific work on the same engine seam ([#757](https://github.com/drt-hub/drt/issues/757)).
+> **Availability:** supported by **Postgres**, **MySQL**, **HubSpot**, **Intercom**, **Klaviyo's `endpoint: profile`**, **Pipedrive**, and **Salesforce Bulk**. Salesforce Bulk requires `destination.operation: upsert`; its `create_only` policy also requires a writable custom external ID. Other destinations follow as separate destination-specific work on the same engine seam ([#757](https://github.com/drt-hub/drt/issues/757)).
 
 **Mirror mode (differential delete, [#340](https://github.com/drt-hub/drt/issues/340) — v0.7.7+):**
 
@@ -370,7 +374,7 @@ before treating it as a no-op; confirmed live with 8 concurrent first callers.
 ## Notes
 
 - Requires `pip install drt-core[postgres]` (uses `psycopg2`)
-- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every write query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment by default (Postgres has no native session/job-tagging mechanism) — see `query_tagging` in `docs/llm/API_REFERENCE.md`.
+- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every query gets the leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment by default. Connections built from individual parameters also set PostgreSQL's bounded `application_name`; a connection string, or `PGAPPNAME` / `PGSERVICE` / `PGOPTIONS`, is left untouched. Values are sanitized and truncated to PostgreSQL's 63-byte limit; disabled tagging sends neither. See `query_tagging` in `docs/llm/API_REFERENCE.md`.
 - `upsert_key` columns must have a UNIQUE constraint on the target table
 - `drt test` validators (row_count, not_null, freshness, unique, accepted_values, query) work with PostgreSQL
 - `--dry-run` shows row count diff for `mode: replace`

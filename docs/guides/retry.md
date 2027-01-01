@@ -89,6 +89,19 @@ fallback can resend a confirmed success on a later retry, but it will not
 silently delete a row that was never sent. Zendesk users and organizations
 provide per-record unattempted attribution.
 
+`drt retry` refuses a sync with `sync.mode: replace`, including with `--dry-run`. The
+queue holds only the failed rows, and a replay would empty the table before writing
+them. Fix the cause, run `drt run --select <sync>` to reload every row, then discard the
+queue with `drt retry <sync> --clear`.
+
+DLQ rows marked delivery-unknown are not automatically replayed. Inspect the
+destination first; `drt retry` and MCP `drt_retry` are explicit operator actions
+that may duplicate an already accepted remote job. When that replay calls a
+destination whose load path uses the setting, `destination.retry_creates` is
+applied just as it is during the original sync, so it can authorize another
+ambiguous create attempt. The setting does not itself start the operator's DLQ
+replay.
+
 ## Backoff timing
 
 For `initial_backoff: 1.0`, `backoff_multiplier: 2.0`, `max_backoff: 60.0`:

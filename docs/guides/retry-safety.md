@@ -17,8 +17,51 @@ drt uses three write classifications:
   fails closed because a new write may not be visible in search yet.
 
 HTTP 429 and connection-establishment failures proven to happen before request
-bytes were sent remain retryable in every class. Read, write, and response
-transport failures are delivery-unknown for blind and reconciled creates.
+bytes were sent remain retryable in every class. For the HTTP destinations and
+operations classified in the matrix below, read, write, and response transport
+failures plus retryable 5xx responses are delivery-unknown for blind and
+reconciled creates. Other destinations retain their connector-specific retry
+behavior. Accepted asynchronous jobs add a separate delivery-unknown boundary:
+Zendesk user bulk, Salesforce Bulk, and `staged_upload` report it when polling
+cannot establish completion; SQL Server reports it for ambiguous transaction
+commit or connection failures, and DuckDB reports it when transaction
+begin/commit/rollback state cannot be proven.
+
+## Re-running a failed append
+
+State and the watermark advance only when the whole run completes. If an
+append-only sync (`insert`) commits some batches and a later batch then fails
+with an error that is not tied to single rows, the next run extracts the same
+range again and appends the committed rows a second time
+([#1439](https://github.com/drt-hub/drt/issues/1439)). drt keeps this behaviour
+on purpose: advancing the watermark to the last committed batch could lose rows,
+because extraction is not guaranteed to be ordered by the cursor. Use a keyed
+`upsert` / `merge` where a rerun must not duplicate rows.
+
+This is a deliberate safety trade-off, not a successful run: the batch exception
+still propagates and no watermark is advanced past rows whose write outcome is
+unknown. A small local fix that saves the maximum cursor from the committed
+prefix would remove the duplicate only for a source that guarantees strict
+cursor order. Without that guarantee, a later unread row can have a lower cursor
+than the saved maximum and would be skipped forever. That guarantee is not part
+of the `Source` protocol today, so adding such a checkpoint needs an explicit
+source-ordering capability and an ADR 0030 follow-up.
+
+The safe options are therefore:
+
+- keep the current fail-closed behavior and reconcile/remove duplicate rows after
+  the rerun;
+- use a keyed `upsert` / `merge`, or a destination-native idempotency key, so the
+  committed prefix can be replayed without creating duplicates; or
+- design a future source-ordering contract or durable per-row/batch delivery
+  manifest, with crash and commit-ambiguity rules, before checkpointing a
+  partial insert run.
+
+For a full (non-incremental) sync there is no cursor watermark to narrow the
+rerun: it intentionally reads the complete source again. No watermark-only fix
+can protect a full insert run; only destination idempotency, a stable delivery
+key/ledger, or an atomic destination-side operation can do so. Idempotent modes
+retain their existing replay behavior and are not affected by this limitation.
 
 ## Destinations covered so far
 
@@ -68,7 +111,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `clickhouse` | Warehouse insert | One retry with the same `insert_deduplication_token`; best effort, only effective when the table's deduplication window is enabled | Documented (ADR 0023 item 5) |
 | `databricks` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `discord` | Webhook message | Blind (see above) | Classified |
-| `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction and driver errors surface for operator inspection/replay | Documented only; local-file support only in this slice |
+| `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction. Driver errors surface for operator inspection/replay, while fail-closed transaction begin/commit/rollback failures are delivery-unknown | Documented only; local-file support only in this slice |
 | `elasticsearch` | Document index | A bulk request is keyed only when every item has an explicit `_id`; otherwise the whole request is blind (see above) | Classified |
 | `email_smtp` | Email send | Nothing: drt does not retry SMTP sends | Documented only (ADR 0023 item 4) |
 | `file` | Local file write | Nothing | Not applicable: no remote side effect |
@@ -89,13 +132,14 @@ duplicate the object or message; the planned ADR step is noted.
 | `parquet` | Local file write | Nothing | Not applicable: no remote side effect |
 | `pipedrive` | Person create / update | Reconciled (see above) | Classified |
 | `postgres` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `redshift` | Warehouse write (not implemented) | Nothing: `load` fails closed before resolving credentials or opening a connection | Not applicable: destination writes are not implemented in ADR 0029 PR slice 1 |
 | `rest_api` | Generic HTTP write | Blind, or keyed with a configured native key (see above) | Classified |
 | `s3` | Object upload | Nothing: no drt retry; the SDK's own retries are not verified here | Documented only (ADR 0023 item 4) |
 | `salesforce_bulk` | Bulk job create / upload | Only the job-status **poll** (a read) is retried; job creation and upload are not. If the accepted ingest job cannot be observed to completion, every submitted row is delivery unknown, goes to the DLQ, and the source watermark advances past it. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |
 | `sendgrid` | Email send | Blind (see above) | Classified |
 | `slack` | Webhook message | Blind (see above) | Classified |
 | `snowflake` | Warehouse write | Nothing: as for `bigquery` | Documented only |
-| `sqlserver` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `sqlserver` | Warehouse write | No automatic drt retry; ambiguous transaction commit or connection failures are delivery-unknown and require destination verification before replay | Documented only |
 | `sqs` | Queue message | Only transiently failed batch entries are resent; FIFO/standard identity is not yet verified here | Not yet classified (ADR 0023 item 3) |
 | `staged_upload` | Stage + trigger + poll | Only the optional status **poll** (a read) is retried; staging and trigger are not. A poll timeout makes every staged row delivery unknown, sends those rows to the DLQ, and advances the source watermark past them. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |
 | `teams` | Webhook message | Blind (see above) | Classified |
@@ -114,8 +158,10 @@ destination:
 Set `retry_creates: true` only when availability is worth the duplicate-message
 or duplicate-side-effect risk. It restores the legacy second attempt after an
 ambiguous write and logs a warning when that escape hatch is actually used. It
-does not change 429, proven pre-send connection, safe read, addressed update, or
-keyed-write retries.
+is passed through on both normal sync loads and `drt retry` destination loads
+where that destination's load path uses it; it does not itself start a DLQ
+replay. It does not change 429, proven pre-send connection, safe read, addressed
+update, or keyed-write retries.
 
 ## Recovering a delivery-unknown row
 
@@ -126,6 +172,10 @@ not automatically call `drt retry` merely because drt did not receive success. F
 Salesforce Bulk and staged-upload poll timeouts, the per-row delivery-unknown DLQ
 entries are retained while a normal incremental run advances past them; replay is
 an explicit operator action and may duplicate the accepted remote job.
+
+The explicit clear escape hatch is destructive: `drt retry <sync> --clear` and
+MCP `drt_retry(..., clear=True)` discard the entire queue without replaying it,
+including delivery-unknown rows. Cleared records are unrecoverable.
 
 The optional warehouse idempotency ledger is useful across later runs and DLQ
 replays, but it cannot settle this immediate ambiguity: drt marks the ledger only

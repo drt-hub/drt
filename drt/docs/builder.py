@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from drt import __version__
 from drt._redaction import redact_error_text as _redact_error_text
@@ -38,6 +38,9 @@ from drt.engine.resolver import parse_ref
 from drt.state.factory import build_state_bundle
 from drt.state.history import HistoryEntry, HistoryStore
 from drt.state.manager import SyncState
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 _UNRENDERED_VAR_RE = re.compile(r"\bvar\s*\(", re.IGNORECASE)
@@ -317,6 +320,7 @@ def _sync_runs(entries: list[HistoryEntry], redact: bool) -> tuple[SyncRun, ...]
                 # A person's name: same opt-in as the other redacted labels (#696).
                 approved_by=None if redact else e.approved_by,
                 exact=e.exact,
+                hook_outcomes=tuple(dict(outcome) for outcome in e.hook_outcomes),
             )
         )
     return tuple(runs)
@@ -402,7 +406,8 @@ def _managed_table_declaration(
 
 
 def collect_dbt_exposure_inputs(
-    project_dir: Path = Path("."), manifest_path: Path | None = None
+    project_dir: Path = Path("."),
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> DbtExposureInputs:
     """Collect deterministic, ref-only inputs for dbt exposure generation.
 
@@ -441,7 +446,7 @@ def build_manifest(
     include_state: bool = False,
     full_labels: bool = False,
     history_depth: int = 10,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> Manifest:
     """Build a `Manifest` from sync YAMLs + project config under *project_dir*.
 
@@ -570,6 +575,14 @@ def build_manifest(
                 manage_table=manage_table,
                 on_schema_change=on_schema_change,
                 sources=relations,
+                pre_extract_configured=bool(
+                    sync_cfg.sync.hooks is not None and sync_cfg.sync.hooks.pre_extract
+                )
+                or None,
+                post_load_configured=bool(
+                    sync_cfg.sync.hooks is not None and sync_cfg.sync.hooks.post_load
+                )
+                or None,
             )
         )
 
@@ -707,7 +720,7 @@ def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
     safe = copy.deepcopy(parsed)
     safe_hooks = safe["sync"]["hooks"]
     hook_sql_nodes: set[int] = set()
-    for phase in ("pre_extract", "post_load"):
+    for phase in ("pre_extract", "post_load", "on_run_start", "on_run_end"):
         statements = safe_hooks.get(phase)
         if not isinstance(statements, list):
             continue

@@ -14,13 +14,23 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 from drt.state._integrity import report_unreadable
 from drt.state.ai import AiCacheEntry, _decode_entries, _entry_expired
+from drt.state.ai_batch import (
+    AiBatchCorruptError,
+    AiBatchRecord,
+    _BatchStoreMixin,
+    _record_from_json,
+    _record_to_json,
+    _ResultT,
+    _Update,
+)
 from drt.state.dlq import DeadLetter, decode_dead_letter_lines, prepare_strict_dlq_append
 from drt.state.errors import StateContentionError
 from drt.state.history import HistoryEntry, _history_order_key
@@ -75,10 +85,17 @@ class _ObjectStoreBase:
     _BASE_BACKOFF_SECONDS = 0.01
     _MAX_BACKOFF_SECONDS = 0.25
 
-    def __init__(self, client: ObjectClient, *, prefix: str | None = None) -> None:
+    def __init__(
+        self,
+        client: ObjectClient,
+        *,
+        prefix: str | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._client = client
         self._prefix = prefix.strip("/") if prefix else ""
         self._lock = threading.Lock()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def _key(self, relative: str) -> str:
         return f"{self._prefix}/{relative}" if self._prefix else relative
@@ -192,29 +209,32 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
             return {}
 
     @staticmethod
+    def _decode_for_get(body: bytes | None) -> dict[str, AiCacheEntry]:
+        if body is None:
+            return {}
+        return _decode_entries(json.loads(body.decode()))
+
+    @staticmethod
     def _encode(entries: dict[str, AiCacheEntry]) -> bytes:
         return json.dumps({key: vars(value) for key, value in entries.items()}).encode()
 
     def get(
         self, sync_name: str, identity: str, *, ttl_seconds: float | None
     ) -> AiCacheEntry | None:
-        try:
-            with self._lock:
-                body, _ = self._client.read_for_update(self._ai_key(sync_name))
-                entry = self._decode(body).get(identity)
-            if entry is None or _entry_expired(entry, ttl_seconds):
-                return None
-            return entry
-        except Exception:  # noqa: BLE001 - a cache read error is a miss
+        with self._lock:
+            body, _ = self._client.read_for_update(self._ai_key(sync_name))
+            entry = self._decode_for_get(body).get(identity)
+        if entry is None or _entry_expired(entry, ttl_seconds):
             return None
+        return entry
 
-    def _rewrite(self, sync_name: str, update: Any) -> bool:
+    def _rewrite(self, sync_name: str, update: Any, *, strict_decode: bool = False) -> bool:
         key = self._ai_key(sync_name)
         with self._lock:
             for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
                 try:
                     body, token = self._client.read_for_update(key)
-                    entries = self._decode(body)
+                    entries = self._decode_for_get(body) if strict_decode else self._decode(body)
                     changed = bool(update(entries))
                     if changed:
                         self._client.write_if(key, self._encode(entries), token)
@@ -248,7 +268,7 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
                 del entries[identity]
             return bool(stale)
 
-        self._rewrite(sync_name, update)
+        self._rewrite(sync_name, update, strict_decode=True)
 
     def reset(self, sync_name: str) -> bool:
         def update(entries: dict[str, AiCacheEntry]) -> bool:
@@ -257,6 +277,60 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
             return existed
 
         return self._rewrite(sync_name, update)
+
+
+class ObjectStoreAiBatchStore(_BatchStoreMixin, _ObjectStoreBase):
+    """Durable batch records using the same GCS/S3 conditional primitive."""
+
+    def _batch_key(self, sync_name: str) -> str:
+        return self._key(f"state/ai-batch/{quote(sync_name, safe='-_.~')}.json")
+
+    @staticmethod
+    def _decode(body: bytes | None) -> AiBatchRecord | None:
+        if body is None:
+            return None
+        try:
+            return _record_from_json(json.loads(body.decode()))
+        except AiBatchCorruptError:
+            raise
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
+            raise AiBatchCorruptError("remote AI batch sidecar is corrupt") from exc
+
+    @staticmethod
+    def _encode(record: AiBatchRecord) -> bytes:
+        return json.dumps(_record_to_json(record), allow_nan=False).encode()
+
+    def _get_loaded(self, sync_name: str) -> AiBatchRecord | None:
+        with self._lock:
+            body, _ = self._client.read_for_update(self._batch_key(sync_name))
+            return self._decode(body)
+
+    def _atomic_update(self, sync_name: str, update: _Update[_ResultT]) -> _ResultT:
+        key = self._batch_key(sync_name)
+        with self._lock:
+            for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
+                try:
+                    body, token = self._client.read_for_update(key)
+                    current = self._decode(body)
+                    if current is not None and current.sync_name != sync_name:
+                        raise AiBatchCorruptError("batch sidecar sync name does not match its path")
+                    record, result = update(current)
+                    self._client.write_if(key, self._encode(record), token)
+                    return result
+                except ObjectPreconditionError as exc:
+                    if attempt == self.MAX_WRITE_ATTEMPTS:
+                        raise StateContentionError(
+                            f"AI batch sidecar update for '{sync_name}' exhausted "
+                            f"{self.MAX_WRITE_ATTEMPTS} conditional-write attempts"
+                        ) from exc
+                    self._backoff(attempt)
+        raise StateContentionError(f"AI batch sidecar update for '{sync_name}' failed")
 
 
 @dataclass

@@ -40,7 +40,7 @@ from __future__ import annotations
 import inspect
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
 
 from drt.engine.backfill import BackfillBound
@@ -84,7 +84,8 @@ class SyncObserver(Protocol):
         the full record it sent, so no record content is lost here. Fired
         once per batch that had pinpointed per-record failures (never on a
         clean batch). Observers that maintain a Dead Letter Queue buffer here
-        and flush in ``on_sync_ended``; every other observer no-ops.
+        and flush at completion and in ``on_sync_ended``; every other observer
+        no-ops.
         """
         ...
 
@@ -195,9 +196,20 @@ class WindowBoundaryFlusher(Protocol):
 
 @runtime_checkable
 class HookObserver(Protocol):
-    """Optional safe hook outcome events."""
+    """Optional compact hook outcome event."""
 
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+
+
+@runtime_checkable
+class HookDetailObserver(Protocol):
+    """Optional detailed hook outcome event, separate from :class:`HookObserver`.
+
+    The mapping adds duration and the bounded error code; it contains no SQL,
+    parameters, results, or driver text.
+    """
+
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +237,7 @@ class NullObserver:
     ) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
 
 
 class LoggingObserver:
@@ -297,6 +310,9 @@ class LoggingObserver:
             status,
         )
 
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None:
+        pass
+
 
 class StatePersistingObserver:
     """Persists state on ``on_sync_completed``.
@@ -325,6 +341,7 @@ class StatePersistingObserver:
     def on_interrupted(self, sync_name: str, batches_processed: int) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
     def window_started(
         self, sync_name: str, index: int, low: BackfillBound, high: BackfillBound
     ) -> None: ...
@@ -641,6 +658,15 @@ class CompositeObserver:
         new_cursor_value: str | None,
         cursor_field: str | None,
     ) -> None:
+        # A buffered DLQ entry must be durable before the state observer is
+        # allowed to persist completion and advance an incremental watermark.
+        # Full/replace runs have no incremental watermark at risk and retain
+        # best-effort cleanup. Backfill already performs this acknowledged
+        # flush immediately before each window checkpoint; its cleanup
+        # semantics intentionally remain separate. The frozen SyncObserver
+        # Protocol remains unchanged.
+        if result.backfill is None and cursor_field is not None:
+            self.flush_window(sync_name)
         self._broadcast(
             "on_sync_completed",
             sync_name,
@@ -662,6 +688,17 @@ class CompositeObserver:
                 except Exception as exc:  # noqa: BLE001 — optional event is fire-and-forget
                     self._logger.warning(
                         "Observer %s.on_hook_outcome raised: %s", type(obs).__name__, exc
+                    )
+
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None:
+        for obs in self._observers:
+            method = getattr(obs, "on_hook_outcome_detail", None)
+            if callable(method):
+                try:
+                    method(sync_name, dict(outcome))
+                except Exception as exc:  # noqa: BLE001 — optional event is fire-and-forget
+                    self._logger.warning(
+                        "Observer %s.on_hook_outcome_detail raised: %s", type(obs).__name__, exc
                     )
 
     def _broadcast_window(self, method_name: str, *args: object) -> None:
@@ -791,12 +828,12 @@ class DlqObserver:
     """Persists per-record load failures to the Dead Letter Queue (#278).
 
     Wired into the run path only for syncs that set ``sync.dlq.enabled``.
-    Ordinary sync cleanup remains fire-and-forget: a final DLQ write failure is
-    logged and swallowed. ADR 0021 backfills are stricter: ``flush_window()``
-    propagates an append failure before the window checkpoint. Failed batches
-    are buffered until one of those boundaries, avoiding a remote
-    read-modify-write for every failed batch while preserving record order and
-    identical local JSONL content.
+    Failed batches are buffered until completion (or an ADR 0021 window
+    checkpoint), avoiding a remote read-modify-write for every failed batch
+    while preserving record order and identical local JSONL content. For an
+    ordinary incremental completion, the flush is acknowledged so a failure
+    prevents state/watermark persistence; full/replace cleanup remains
+    fire-and-forget.
     """
 
     def __init__(self, store: DlqBackend, *, max_records: int = 10_000) -> None:
@@ -807,8 +844,11 @@ class DlqObserver:
         self._buffered_ids: dict[str, set[str]] = {}
         self._capacity_blocked: set[str] = set()
         self._backfill_syncs: set[str] = set()
+        self._completion_flush_failed: set[str] = set()
 
-    def on_sync_started(self, sync_name: str, started_at: str) -> None: ...
+    def on_sync_started(self, sync_name: str, started_at: str) -> None:
+        self._completion_flush_failed.discard(sync_name)
+
     def on_watermark_resolved(
         self, sync_name: str, source: str, cursor_value: str | None
     ) -> None: ...
@@ -826,9 +866,9 @@ class DlqObserver:
     def on_sync_ended(self, sync_name: str) -> None:
         # Fires from run_sync's outer `finally` on every exit path (success,
         # exception, interruption) — unlike on_sync_completed, which only
-        # fires on the normal-return path. The buffer must flush here, not
-        # there, so a mid-sync crash cannot silently drop already-buffered
-        # dead letters.
+        # fires on the normal-return path. A mid-sync crash still flushes
+        # here; after an acknowledged completion failure, the buffer is left
+        # untouched for a retry in this process.
         if sync_name in self._backfill_syncs:
             try:
                 if sync_name not in self._capacity_blocked:
@@ -839,7 +879,10 @@ class DlqObserver:
                 self._buffer.pop(sync_name, None)
                 self._buffered_ids.pop(sync_name, None)
                 self._capacity_blocked.discard(sync_name)
+                self._completion_flush_failed.discard(sync_name)
                 self._backfill_syncs.discard(sync_name)
+            return
+        if sync_name in self._completion_flush_failed:
             return
         self._flush(sync_name, strict=False)
 
@@ -848,15 +891,25 @@ class DlqObserver:
         self._backfill_syncs.add(sync_name)
 
     def flush_window(self, sync_name: str) -> None:
-        """Durably append this window's failures; unlike final cleanup, raise."""
-        self._flush(sync_name, strict=True)
+        """Durably append buffered failures; unlike final cleanup, raise."""
+        try:
+            self._flush(sync_name, strict=True)
+        except Exception:
+            self._completion_flush_failed.add(sync_name)
+            raise
 
     def _flush(self, sync_name: str, *, strict: bool) -> None:
         dead_letters = self._buffer.get(sync_name, [])
         if not dead_letters:
             return
+        # A third-party backend may offer only the frozen public append(). An
+        # ordinary completion accepts that (errors still raise); a backfill
+        # window keeps requiring the non-evicting capability.
+        append_only = sync_name not in self._backfill_syncs and not callable(
+            getattr(self._store, "_append_strict", None)
+        )
         try:
-            if strict:
+            if strict and not append_only:
                 append_strict_non_evicting(
                     self._store,
                     sync_name,

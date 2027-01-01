@@ -5,15 +5,18 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from drt.ai.contract import AiOutcome, FakeAiClient
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import OutcomeAwareFinalizer, SyncResult
 from drt.destinations.salesforce_bulk import SalesforceBulkDestination
-from drt.engine.observer import StatePersistingObserver
+from drt.destinations.sqlserver import SQLServerBatchError
+from drt.engine.observer import StatePersistingObserver, SyncObserver
 from drt.engine.sync import batch, run_sync
 
 # ---------------------------------------------------------------------------
@@ -283,6 +286,74 @@ def test_outcome_aware_abort_failure_is_best_effort(tmp_path: Path) -> None:
     assert destination.events == ["abort_sync", "reset_write_state"]
 
 
+def test_outcome_aware_destination_aborts_after_cooperative_stop(tmp_path: Path) -> None:
+    from threading import Event
+
+    stop_event = Event()
+
+    class StopAfterLoad(OutcomeAwareFakeDestination):
+        def load(
+            self,
+            records: list[dict],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            result = super().load(records, config, sync_options)
+            stop_event.set()
+            return result
+
+    destination = StopAfterLoad()
+    result = run_sync(
+        _make_sync(batch_size=1),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        stop_event=stop_event,
+    )
+
+    assert result.interrupted is True
+    assert result.success == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+
+
+class _CommittedPrefixSource:
+    def __init__(self, rows: list[dict], state_manager: Any) -> None:
+        self._rows = rows
+        self._state_manager = state_manager
+
+    def extract(
+        self, query: str, config: ProfileConfig, *, query_tags: dict[str, str] | None = None
+    ) -> Iterator[dict]:
+        del query, config, query_tags
+        state = self._state_manager.get_last_sync("insert_sync")
+        floor = int(state.last_cursor_value) if state and state.last_cursor_value else 0
+        yield from (row for row in self._rows if row["id"] > floor)
+
+    def test_connection(self, config: ProfileConfig) -> bool:
+        return True
+
+
+class _CommittedPrefixDestination:
+    def __init__(self) -> None:
+        self.calls: list[list[dict]] = []
+        self.committed: list[dict] = []
+        self._raise_batch_error = True
+
+    def load(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        if self._raise_batch_error and len(self.calls) == 2:
+            raise SQLServerBatchError("deadlock")
+        self.committed.extend(records)
+        return SyncResult(success=len(records))
+
+
 def _make_profile() -> BigQueryProfile:
     return BigQueryProfile(type="bigquery", project="p", dataset="d")
 
@@ -419,6 +490,115 @@ def test_exact_plan_payload_capture_includes_metadata_columns(tmp_path: Path) ->
     assert captured["_synced_at"]
 
 
+def _ai_plan_sync() -> SyncConfig:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "ai_plan",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "anthropic",
+                    "model": "test-model",
+                    "prompt": "label {{ row.id }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        }
+    )
+    sync.sync._capture_plan_payload = True
+    return sync
+
+
+def test_generated_ai_destination_probe_uses_the_complete_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine import sync as sync_module
+
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 10
+    seen: list[dict] = []
+
+    def probe(records: list[dict], _sync: SyncConfig) -> None:
+        seen.extend(records)
+        raise ValueError("duplicate upsert key")
+
+    monkeypatch.setattr(sync_module, "_probe_plan_destination", probe)
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="duplicate upsert key"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}, {"id": 2}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert [row["id"] for row in seen] == [1, 2]
+    assert client.generated == 0
+
+
+def test_generated_ai_payload_row_cap_runs_before_model_calls(tmp_path: Path) -> None:
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 1
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="--max-payload-rows is 1"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}, {"id": 2}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+
+
+def test_generated_ai_snapshot_byte_cap_runs_before_model_calls(tmp_path: Path) -> None:
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 10
+    sync.sync._plan_payload_max_bytes = 3
+    sync.sync._plan_payload_serializer = lambda rows: b"xxxx"
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="without row.ai output"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+
+
 def test_run_sync_on_error_fail_stops(tmp_path: Path) -> None:
     rows = [{"id": i} for i in range(9)]
     source = FakeSource(rows)
@@ -442,6 +622,74 @@ def test_run_sync_on_error_skip_continues(tmp_path: Path) -> None:
     assert len(dest.calls) == 2  # both batches processed
     assert result.success == 5
     assert result.failed == 1
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="A safe prefix checkpoint needs an explicit source-ordering guarantee (#1439)",
+)
+def test_insert_batch_error_persists_only_committed_prefix_before_rerun(
+    tmp_path: Path,
+) -> None:
+    """A non-row batch error must not replay an already committed prefix (#1439)."""
+    from drt.state.manager import StateManager
+
+    state_manager = StateManager(tmp_path)
+    source = _CommittedPrefixSource([{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}], state_manager)
+    destination = _CommittedPrefixDestination()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "insert_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "sqlserver",
+                "host": "localhost",
+                "database": "app",
+                "user": "drt",
+                "password": "secret",
+                "table": "dbo.users",
+                "mode": "insert",
+            },
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "batch_size": 2,
+                "on_error": "skip",
+            },
+        }
+    )
+    observer = StatePersistingObserver(state_manager, None)
+
+    with pytest.raises(SQLServerBatchError, match="deadlock"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state_manager,
+            observer=observer,
+        )
+
+    first_state = state_manager.get_last_sync("insert_sync")
+    assert first_state is not None
+    assert first_state.last_cursor_value == "2"
+    assert first_state.status == "partial"
+    assert [row["id"] for row in destination.committed] == [1, 2]
+
+    destination._raise_batch_error = False
+    result = run_sync(
+        sync,
+        source,
+        destination,
+        _make_profile(),
+        tmp_path,
+        state_manager=state_manager,
+        observer=observer,
+    )
+
+    assert result.success == 2
+    assert [row["id"] for row in destination.committed] == [1, 2, 3, 4]
 
 
 def test_run_sync_saves_state(tmp_path: Path) -> None:
@@ -2520,6 +2768,57 @@ class TestGracefulShutdown:
         assert result.success == 5
         assert result.interrupted is True
 
+    def test_interrupted_unordered_source_loses_no_rows(self, tmp_path: Path) -> None:
+        """The unread rows hold lower cursors than the batch already delivered."""
+        from drt.state.manager import StateManager
+
+        class _CursorSource:
+            def __init__(self) -> None:
+                self.floor = 0
+
+            def extract(
+                self, query: str, config: ProfileConfig, **_kwargs: object
+            ) -> Iterator[dict]:
+                for cursor in (3, 1, 2):
+                    if cursor > self.floor:
+                        yield {"id": cursor, "updated_at": cursor}
+
+            def test_connection(self, config: ProfileConfig) -> bool:
+                return True
+
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        state = StateManager(tmp_path)
+        source = _CursorSource()
+        stop_event = threading.Event()
+        delivered: list[int] = []
+
+        for dest in (_StopAfterBatchDestination(1, stop_event), FakeDestination()):
+            saved = state.get_last_sync(sync.name)
+            source.floor = int((saved and saved.last_cursor_value) or 0)
+            run_sync(
+                sync,
+                source,
+                dest,
+                _make_profile(),
+                tmp_path,
+                state_manager=state,
+                observer=StatePersistingObserver(state, None),
+                stop_event=stop_event,
+            )
+            delivered += [row["id"] for call in dest.calls for row in call]
+            stop_event.clear()
+
+        assert set(delivered) == {1, 2, 3}
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "3"
+
     def test_stop_event_none_default_no_behavior_change(self, tmp_path: Path) -> None:
         """Backward compat: stop_event default (None) must not change behavior."""
         rows = [{"id": i} for i in range(7)]
@@ -2558,6 +2857,108 @@ class TestGracefulShutdown:
         saved = state_mgr.get_last_sync(sync.name)
         assert saved is not None
         assert saved.records_synced == 5  # partial
+
+    def test_staged_shutdown_between_batches_replays_all_rows_from_durable_cursor(
+        self, tmp_path: Path
+    ) -> None:
+        from drt.state.manager import StateManager, SyncState
+
+        stop_event = threading.Event()
+
+        class ReplayableStagedDestination:
+            def __init__(self) -> None:
+                self.records: list[dict] = []
+                self.delivered: list[dict] = []
+                self.finalize_calls = 0
+                self._stop_requested = False
+
+            def stage(
+                self,
+                records: list[dict],
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.extend(records)
+                if not self._stop_requested:
+                    self._stop_requested = True
+                    stop_event.set()
+
+            def finalize(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> SyncResult:
+                del config, sync_options
+                self.finalize_calls += 1
+                self.delivered.extend(self.records)
+                count = len(self.records)
+                self.records.clear()
+                return SyncResult(success=count)
+
+            def reset_write_state(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.clear()
+
+        state = StateManager(tmp_path)
+        state.save_sync(
+            SyncState(
+                sync_name="test_sync",
+                last_run_at="2026-01-01T00:00:00Z",
+                records_synced=0,
+                status="success",
+                last_cursor_value="0",
+            )
+        )
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        destination = ReplayableStagedDestination()
+        rows = [{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]
+
+        first = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert first.interrupted is True
+        assert first.success == 0  # stage() did not durably deliver anything
+        assert destination.finalize_calls == 0
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "0"
+
+        stop_event.clear()
+        second = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert second.interrupted is False
+        assert second.success == 2
+        assert [row["id"] for row in destination.delivered] == [1, 2]
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "2"
 
 
 # ---------------------------------------------------------------------------
@@ -2602,6 +3003,36 @@ def test_field_mappings_none_is_passthrough(tmp_path: Path) -> None:
 
     received = [r for call in dest.calls for r in call]
     assert received == [{"id": 1, "name": "Alice"}]
+
+
+def test_missing_mask_field_warns_once_without_changing_non_ai_sync(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {"batch_size": 1, "mask": {"emali": "redact"}},
+        }
+    )
+    observer = MagicMock(spec=SyncObserver)
+    destination = FakeDestination()
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1, "email": "alice@example.com"}, {"id": 2, "emali": "x"}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        observer=observer,
+    )
+
+    assert result.success == 2
+    warning_calls = [call for call in observer.on_warning.call_args_list if "emali" in call.args[1]]
+    assert len(warning_calls) == 1
+    assert "alice@example.com" not in warning_calls[0].args[1]
+    assert destination.calls[0][0]["email"] == "alice@example.com"
 
 
 def test_field_mappings_cursor_field_uses_source_name(tmp_path: Path) -> None:
@@ -2985,3 +3416,68 @@ class TestRunIdCorrelation:
         context = args[2] if len(args) > 2 else kwargs.get("context")
         assert context["run_id"] == "cli-77"
         assert context["sync_run_id"]  # generated, and not the placeholder ""
+
+
+class _ReplaceCapableDestination(FakeDestination):
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace"})
+
+
+class _DestructiveLegacyDestination(FakeDestination):
+    def __init__(self, fail_indices: set[int] | None = None) -> None:
+        super().__init__(fail_indices)
+        self.finalize_called = False
+
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace", "mirror"})
+
+    def finalize_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.finalize_called = True
+        return SyncResult()
+
+
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_legacy_destructive_finalizer_is_not_called_after_row_failure(
+    mode: str, tmp_path: Path
+) -> None:
+    sync = _make_sync(batch_size=1, on_error="skip")
+    sync.sync.mode = mode
+    destination = _DestructiveLegacyDestination(fail_indices={0})
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 1
+    assert destination.finalize_called is False
+
+
+def test_extract_limit_refuses_replace_before_touching_the_destination(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}]), _ReplaceCapableDestination()
+
+    with pytest.raises(ValueError, match="not allowed with sync.mode: replace"):
+        run_sync(sync, source, dest, _make_profile(), tmp_path, extract_limit=1)
+
+    assert dest.calls == []
+
+
+def test_extract_limit_still_previews_a_replace_dry_run(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}, {"id": 2}]), _ReplaceCapableDestination()
+
+    result = run_sync(sync, source, dest, _make_profile(), tmp_path, dry_run=True, extract_limit=1)
+
+    assert result.failed == 0
+    assert dest.calls == []

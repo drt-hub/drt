@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,8 @@ import yaml
 from typer.testing import CliRunner
 
 from drt.cli.main import app
+from drt.config.models import ProjectConfig, SyncConfig
+from drt.engine.sync import ensure_sync_hooks_allowed
 
 runner = CliRunner()
 
@@ -106,3 +109,83 @@ def test_invalid_project_hook_template_never_prints_expanded_sql_or_secret(
     assert result.exit_code != 0
     assert "s3cr3t-value" not in result.output
     assert "CALL end" not in result.output
+
+
+def test_enabled_project_hooks_reject_unsupported_source_at_runtime() -> None:
+    project = ProjectConfig.model_validate({"name": "t", "on_run_start": [{"sql": "SELECT 1"}]})
+    sync = SyncConfig.model_validate(
+        {
+            "name": "plain",
+            "model": "SELECT 1 AS id",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+        }
+    )
+
+    with pytest.raises(ValueError, match="source connector 'iceberg'"):
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=True,
+            entry_point="drt run",
+            project=project,
+            source_type="iceberg",
+            allow_project_run_hooks=True,
+        )
+
+
+@pytest.mark.parametrize("raising", ["_RunContext", "_run_one"])
+def test_on_run_end_reports_failed_when_the_run_raises_after_on_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raising: str
+) -> None:
+    _project(
+        tmp_path,
+        monkeypatch,
+        {
+            "on_run_start": [{"sql": "CALL begin()"}],
+            "on_run_end": [{"sql": "CALL finish()"}],
+        },
+        {"plain.yml": _sync("plain")},
+    )
+    phases: list[tuple[str, str]] = []
+
+    def record(*_args: object, **kwargs: object) -> list[object]:
+        phases.append((str(kwargs["phase"]), str(kwargs["status"])))
+        return []
+
+    with (
+        patch("drt.cli.commands.run.run_project_hook", side_effect=record),
+        patch(f"drt.cli.commands.run.{raising}", side_effect=RuntimeError("broke")),
+    ):
+        result = _invoke()
+
+    assert result.exit_code != 0
+    assert phases == [("on_run_start", "running"), ("on_run_end", "failed")]
+
+
+def test_sigterm_during_on_run_start_unwinds_the_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(
+        tmp_path,
+        monkeypatch,
+        {"on_run_start": [{"sql": "CALL begin()"}]},
+        {"plain.yml": _sync("plain")},
+    )
+    unwound: list[str] = []
+    before = signal.getsignal(signal.SIGTERM)
+
+    def terminate(*_args: object, **_kwargs: object) -> list[object]:
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except KeyboardInterrupt:
+            # A second SIGTERM must not cut the cancellation short.
+            signal.raise_signal(signal.SIGTERM)
+            unwound.append("cancelled")
+            raise
+        return []
+
+    with patch("drt.cli.commands.run.run_project_hook", side_effect=terminate):
+        result = _invoke()
+
+    assert unwound == ["cancelled"]
+    assert result.exit_code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == before

@@ -210,6 +210,14 @@ def render_sandboxed_template(
         raise ValueError(f"Template error: {e}") from e
 
 
+def render_sandboxed_template_with_context(template_str: str, **context: Any) -> str:
+    """Render a sandboxed template with named, narrative-safe values."""
+    try:
+        return _compile_sandboxed(template_str).render(**context)
+    except UndefinedError as e:
+        raise ValueError(f"Template error: {e}") from e
+
+
 def render_value(template_str: str, row: dict[str, Any]) -> Any:
     """Render a template to a Python value rather than to text (#763).
 

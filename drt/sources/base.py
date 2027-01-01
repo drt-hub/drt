@@ -29,9 +29,21 @@ class HookStatementOutcome:
 
     phase: str
     index: int
-    status: Literal["success", "failed", "timeout", "skipped"]
+    status: Literal["success", "failed", "timeout", "unknown", "skipped"]
     duration_seconds: float
     error_code: str | None = None
+
+    def to_safe_dict(self) -> dict[str, object]:
+        """Return the only representation allowed across artifact boundaries."""
+        result: dict[str, object] = {
+            "phase": self.phase,
+            "index": self.index,
+            "status": self.status,
+            "duration_seconds": self.duration_seconds,
+        }
+        if self.error_code is not None:
+            result["error_code"] = self.error_code
+        return result
 
 
 class SqlHookExecutionError(RuntimeError):
@@ -54,18 +66,16 @@ class SqlHookExecutionError(RuntimeError):
             error_code=error_code,
         )
         if self.outcome.error_code == "timeout_cancellation_failed":
-            detail = "timeout not enforceable; the statement may still be running"
+            detail = "unknown; timeout not enforceable; the statement may still be running"
         elif self.outcome.error_code == "timeout_unenforceable":
             detail = "timeout not enforceable; the statement may still be running"
         elif self.outcome.error_code == "timeout_cancellation_unconfirmed":
             detail = (
-                "timeout; cancellation was requested but not confirmed; "
+                "unknown; cancellation was requested but not confirmed; "
                 "the statement may still be running"
             )
         elif self.outcome.error_code == "hook_timed_out":
-            detail = (
-                "hook_timed_out; statement termination was not confirmed; it may still be running"
-            )
+            detail = "hook_timed_out; the statement may have committed; do not blindly retry"
         elif self.outcome.error_code == "hook_refresh_concurrently_not_allowed":
             detail = (
                 "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "

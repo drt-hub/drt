@@ -33,8 +33,10 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    parse_ai_output,
 )
 from drt.config.ai import AiConfig
+from drt.config.ai_prompt import context_preamble
 from drt.destinations.retry import parse_retry_after
 
 _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -319,6 +321,11 @@ def _usage(response_body: dict[str, Any]) -> tuple[AiUsage, dict[str, Any]]:
         AiUsage(
             input_tokens=nonnegative_int("promptTokenCount"),
             output_tokens=nonnegative_int("candidatesTokenCount"),
+            cache_read_input_tokens=(
+                nonnegative_int("cachedContentTokenCount")
+                if "cachedContentTokenCount" in metadata
+                else None
+            ),
         ),
         {"thoughtsTokenCount": nonnegative_int("thoughtsTokenCount")}
         if "thoughtsTokenCount" in metadata
@@ -350,12 +357,18 @@ class GeminiAdapter(AiClient):
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         _validate_schema(config.output_schema)
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'gemini'.")
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'gemini'.")
         return AiRequest(
             model=config.model,
             prompt=prompt,
             output_schema=self.output_schema(config),
             max_output_tokens=config.max_output_tokens,
+            system_prompt=context_preamble(config),
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
@@ -526,13 +539,33 @@ class GeminiAdapter(AiClient):
         if not isinstance(response_body, dict):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
 
+        response_model = response_body.get("modelVersion")
+        response_id = response_body.get("responseId")
+        response_model = response_model if isinstance(response_model, str) else None
+        response_id = response_id if isinstance(response_id, str) else None
+
+        def finish(outcome: AiOutcome) -> AiOutcome:
+            return AiOutcome(
+                kind=outcome.kind,
+                output=outcome.output,
+                usage=outcome.usage,
+                stop_reason=outcome.stop_reason,
+                error_category=outcome.error_category,
+                retry_after_seconds=outcome.retry_after_seconds,
+                attempts=outcome.attempts,
+                response_model=response_model,
+                response_id=response_id,
+            )
+
         prompt_feedback = response_body.get("promptFeedback")
         block_reason = (
             prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
         )
         if isinstance(block_reason, str) and block_reason not in {"", "BLOCK_REASON_UNSPECIFIED"}:
-            return AiOutcome(
-                "refusal", usage=usage, stop_reason=block_reason, error_category="refusal"
+            return finish(
+                AiOutcome(
+                    "refusal", usage=usage, stop_reason=block_reason, error_category="refusal"
+                )
             )
 
         candidates = response_body.get("candidates")
@@ -545,36 +578,45 @@ class GeminiAdapter(AiClient):
         candidate = candidates[0]
         finish_reason = candidate.get("finishReason")
         if finish_reason in _REFUSAL_REASONS:
-            return AiOutcome(
-                "refusal", usage=usage, stop_reason=finish_reason, error_category="refusal"
+            return finish(
+                AiOutcome(
+                    "refusal", usage=usage, stop_reason=finish_reason, error_category="refusal"
+                )
             )
         if finish_reason in _INVALID_REASONS or finish_reason != "STOP":
-            return AiOutcome(
-                "invalid_output",
-                usage=usage,
-                stop_reason=finish_reason if isinstance(finish_reason, str) else None,
-                error_category="invalid_output",
+            return finish(
+                AiOutcome(
+                    "invalid_output",
+                    usage=usage,
+                    stop_reason=finish_reason if isinstance(finish_reason, str) else None,
+                    error_category="invalid_output",
+                )
             )
         text = _text_from_candidate(candidate)
         if text is None:
             return AiOutcome("invalid_output", usage=usage, error_category="missing_content")
         try:
-            output = json.loads(text)
+            output = parse_ai_output(text)
         except (TypeError, ValueError, json.JSONDecodeError):
             return AiOutcome("invalid_output", usage=usage, error_category="malformed_json")
         if not isinstance(output, dict) or not Draft202012Validator(request.output_schema).is_valid(
             output
         ):
             return AiOutcome("invalid_output", usage=usage, error_category="schema_failure")
-        return AiOutcome("success", output=output, usage=usage, stop_reason="STOP")
+        return finish(AiOutcome("success", output=output, usage=usage, stop_reason="STOP"))
 
     def ensure_available(self, config: AiConfig) -> None:
         _validate_schema(config.output_schema)
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'gemini'.")
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'gemini'.")
         request = AiRequest(
             model=config.model,
             prompt="",
             output_schema=config.output_schema,
             max_output_tokens=config.max_output_tokens,
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
         self._key(request)

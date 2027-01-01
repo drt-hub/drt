@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, cast
 
+from drt.config.ai_prompt import context_descriptors
 from drt.engine.diff import DiffResult
 from drt.engine.guards import GuardTrip, evaluate_guards
 from drt.engine.key_safety import destination_key_overlaps
@@ -87,6 +88,20 @@ class Plan:
     ddl: list[str] = field(default_factory=list)
     # Metadata only. The real rows stay in an adjacent age-encrypted sidecar.
     payload: dict[str, Any] | None = None
+    # Hook binding is safe metadata only: the keyed digest and phase names
+    # invalidate an artifact without publishing authored or rendered SQL.
+    hook_digest: str | None = None
+    hook_phases: tuple[str, ...] = ()
+    # Safe metadata only; narrative input rows never enter a plan artifact.
+    ai: dict[str, Any] | None = None
+    # Bounded, sensitive review values. These are rendered for text/Markdown
+    # review only and deliberately never enter the JSON artifact. The aggregate
+    # counts are safe metadata and are sealed in the ``ai.review`` block.
+    ai_review: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # Changed rows with AI output, and how many shown values were shortened, so
+    # a review can never look complete when it is not.
+    ai_review_total: int = 0
+    ai_review_shortened: int = 0
     plan_key: bytes = field(default=b"", repr=False)
 
     @property
@@ -108,6 +123,7 @@ class Plan:
             self.config_hash,
             self.environment_hash,
             [e.to_dict() for e in self.entries],
+            self.ai,
         )
 
     @property
@@ -159,8 +175,15 @@ class Plan:
         }
         if self.payload is not None:
             body["payload"] = self.payload
+        if self.ai is not None:
+            body["ai"] = self.ai
         if self.ddl:
             body["ddl"] = self.ddl
+        if self.hook_digest is not None:
+            body["hooks"] = {
+                "digest": self.hook_digest,
+                "phases": list(self.hook_phases),
+            }
         return body
 
     def to_json(self) -> str:
@@ -172,13 +195,16 @@ def digest_of(
     config_fingerprint: str,
     environment_fingerprint: str,
     entries: list[dict[str, Any]],
+    ai: dict[str, Any] | None = None,
 ) -> str:
-    body = {
+    body: dict[str, Any] = {
         "sync": sync_name,
         "config_hash": config_fingerprint,
         "environment_hash": environment_fingerprint,
         "entries": entries,
     }
+    if ai is not None:
+        body["ai"] = ai
     return "sha256:" + _sha256(_canonical(body))
 
 
@@ -245,6 +271,12 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
         for optional_surface in ("hooks", "ai"):
             if options.get(optional_surface) is None:
                 options.pop(optional_surface, None)
+        ai = sync_config.sync.ai
+        prompt_file_info = getattr(ai, "_prompt_file_info", None) if ai is not None else None
+        if prompt_file_info is not None and isinstance(options.get("ai"), dict):
+            options["ai"]["prompt_source"] = prompt_file_info.descriptor
+        if ai is not None and getattr(ai, "context", None) and isinstance(options.get("ai"), dict):
+            options["ai"]["context"] = context_descriptors(ai)
     return dumped
 
 
@@ -277,6 +309,22 @@ def _entry_sort_key(entry: PlanEntry) -> tuple[int, str, str, str, str]:
     )
 
 
+AI_REVIEW_ROWS = 50
+AI_REVIEW_VALUE_LIMIT = 500
+
+
+def _bounded_ai_review_value(value: Any) -> tuple[Any, bool]:
+    rendered = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    shortened = len(rendered) > AI_REVIEW_VALUE_LIMIT
+    if shortened:
+        rendered = f"{rendered[: AI_REVIEW_VALUE_LIMIT - 3]}..."
+    try:
+        bounded = json.loads(rendered)
+    except json.JSONDecodeError:
+        bounded = rendered
+    return bounded, shortened
+
+
 def build_plan(
     diff: DiffResult,
     *,
@@ -296,6 +344,12 @@ def build_plan(
     cursor_value: str | None = None,
     created_at: str | None = None,
     ddl: list[str] | None = None,
+    hook_digest: str | None = None,
+    hook_phases: tuple[str, ...] = (),
+    ai_narrative: dict[str, Any] | None = None,
+    ai_realtime: dict[str, Any] | None = None,
+    ai_review_rows: list[dict[str, Any]] | None = None,
+    ai_output_columns: dict[str, str] | None = None,
 ) -> Plan:
     """Build a :class:`Plan` from a *complete* (un-truncated) diff.
 
@@ -303,6 +357,13 @@ def build_plan(
     with a reason and no entries, never a partial one: a reviewer must not
     mistake "we could not look" for "nothing changes".
     """
+    ai_metadata: dict[str, Any] = {
+        **({"narrative": dict(ai_narrative)} if ai_narrative is not None else {}),
+        **({"realtime": dict(ai_realtime)} if ai_realtime is not None else {}),
+    }
+    if ai_realtime is not None:
+        ai_metadata["review"] = {"hidden": 0, "shortened": 0}
+
     plan = Plan(
         sync_name=sync_name,
         sync_mode=sync_mode,
@@ -316,11 +377,14 @@ def build_plan(
         redact_keys=redact_keys,
         key_id=key_id_of(plan_key),
         plan_key=plan_key,
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
         total_source_rows=diff.total_source_rows,
         total_destination_rows=diff.total_destination_rows,
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
         ddl=list(ddl or []),
+        ai=ai_metadata or None,
     )
 
     if not diff.supported:
@@ -383,6 +447,55 @@ def build_plan(
         )
 
     plan.entries = sorted(entries, key=_entry_sort_key)
+    if ai_review_rows:
+        changed_keys = {_canonical(entry.key) for entry in plan.entries if entry.action != "delete"}
+        for record in ai_review_rows:
+            review_field: str
+            review_value: Any
+            mapped_review: dict[str, Any] | None = None
+            if isinstance(record.get("ai"), dict):
+                review_field = "ai"
+                review_value = record["ai"]
+                if ai_output_columns:
+                    mapped_review = {
+                        destination_column: record[destination_column]
+                        for destination_column in ai_output_columns.values()
+                        if destination_column in record
+                    }
+            elif ai_output_columns:
+                mapped_review = {
+                    destination_column: record[destination_column]
+                    for destination_column in ai_output_columns.values()
+                    if destination_column in record
+                }
+                if not mapped_review:
+                    continue
+                review_field = "output_columns"
+                review_value = mapped_review
+            else:
+                continue
+            record_key = key(record)
+            if _canonical(record_key) not in changed_keys:
+                continue
+            plan.ai_review_total += 1
+            if len(plan.ai_review) >= AI_REVIEW_ROWS:
+                continue
+            bounded, shortened = _bounded_ai_review_value(review_value)
+            if shortened:
+                plan.ai_review_shortened += 1
+            item: dict[str, Any] = {"key": record_key, review_field: bounded}
+            if review_field == "ai" and mapped_review:
+                bounded_mapped, mapped_shortened = _bounded_ai_review_value(mapped_review)
+                if mapped_shortened:
+                    plan.ai_review_shortened += 1
+                item["output_columns"] = bounded_mapped
+            plan.ai_review.append(item)
+    if ai_realtime is not None:
+        assert plan.ai is not None
+        plan.ai["review"] = {
+            "hidden": max(plan.ai_review_total - len(plan.ai_review), 0),
+            "shortened": plan.ai_review_shortened,
+        }
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
         counts = plan.summary
@@ -434,6 +547,7 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
             fingerprints["config_hash"],
             fingerprints["environment_hash"],
             doc["entries"],
+            doc.get("ai"),
         )
         if digest != doc["digest"]:
             raise PlanDocumentError("plan digest does not match its entries (file was modified)")
@@ -445,6 +559,16 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         ddl = doc.get("ddl", [])
         if not isinstance(ddl, list) or any(not isinstance(item, str) for item in ddl):
             raise PlanDocumentError("plan ddl must be an array of SQL strings")
+        hooks = doc.get("hooks")
+        if hooks is not None:
+            if not isinstance(hooks, dict):
+                raise PlanDocumentError("plan hooks must be an object")
+            if (
+                not isinstance(hooks.get("digest"), str)
+                or not isinstance(hooks.get("phases"), list)
+                or any(not isinstance(phase, str) for phase in hooks["phases"])
+            ):
+                raise PlanDocumentError("plan hooks must contain a digest and phase names")
     except (KeyError, TypeError) as e:
         raise PlanDocumentError(f"plan file is missing or malformed field: {e}") from e
     return doc
@@ -518,16 +642,23 @@ def unsupported_reason(sync: Any) -> str | None:
     the answer is "unavailable, with a reason" rather than a best effort.
     """
     options = sync.sync
+    if getattr(getattr(sync, "destination", None), "type", None) == "redshift":
+        return (
+            "Redshift destination does not support writes through plan/dry-run in ADR 0029 "
+            "PR slice 2; append INSERT is write-only and planning must not inspect or mutate "
+            "the target."
+        )
     if getattr(options, "backfill", None) is not None:
         return (
             "sync.backfill is not supported by drt plan/apply yet "
             "(ADR 0021 slices 5-6 will seal and verify complete window ranges)"
         )
     policy = getattr(options, "match_policy", "upsert")
-    if policy != "upsert":
+    destination_type = getattr(getattr(sync, "destination", None), "type", None)
+    if policy != "upsert" and destination_type != "duckdb":
         return (
             f"sync.match_policy: {policy} is not supported by drt plan yet "
-            "(the plan would list creates/updates the destination skips)"
+            "(the destination's plan integration has not been enabled for this connector)"
         )
     if getattr(options, "incremental_strategy", "cursor") == "diff":
         return (
@@ -594,6 +725,14 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
                 "cursor_hash": {"type": ["string", "null"]},
             },
         },
+        "hooks": {
+            "type": "object",
+            "required": ["digest", "phases"],
+            "properties": {
+                "digest": {"type": "string"},
+                "phases": {"type": "array", "items": {"type": "string"}},
+            },
+        },
         "status": {
             "type": "object",
             "required": ["available", "reason"],
@@ -635,6 +774,54 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         },
         "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "seal": {"type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$"},
+        "ai": {
+            "type": "object",
+            "additionalProperties": False,
+            "anyOf": [{"required": ["narrative"]}, {"required": ["realtime"]}],
+            "properties": {
+                "narrative": {
+                    "type": "object",
+                    "required": [
+                        "status",
+                        "input",
+                        "row_count",
+                        "digest",
+                        "order_by",
+                        "snapshot_key",
+                        "materialized",
+                        "provider_calls",
+                        "generation",
+                    ],
+                    "additionalProperties": False,
+                    "properties": {
+                        "status": {"type": "string"},
+                        "input": {"type": "string"},
+                        "row_count": {"type": "integer", "minimum": 0},
+                        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                        "order_by": {"type": "array", "items": {"type": "string"}},
+                        "snapshot_key": {"type": ["string", "null"]},
+                        "materialized": {"type": "boolean"},
+                        "provider_calls": {"type": "integer", "minimum": 0},
+                        "generation": {"type": "string"},
+                    },
+                },
+                "realtime": {
+                    "type": "object",
+                    "required": ["status"],
+                    "additionalProperties": False,
+                    "properties": {"status": {"const": "generated"}},
+                },
+                "review": {
+                    "type": "object",
+                    "required": ["hidden", "shortened"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "hidden": {"type": "integer", "minimum": 0},
+                        "shortened": {"type": "integer", "minimum": 0},
+                    },
+                },
+            },
+        },
         "payload": {
             "type": "object",
             "required": ["sha256", "rows", "bytes"],
@@ -670,7 +857,7 @@ _MARKDOWN_REASON_LIMIT = 500
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
-def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
+def _code(text: str, limit: int | None = _MARKDOWN_CELL_LIMIT) -> str:
     """Render untrusted text as one inline code span that cannot escape itself.
 
     Keys and column names are user data. Inside a code span HTML, links and
@@ -680,12 +867,33 @@ def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
     and a ``|`` is escaped so it cannot split a table cell.
     """
     shown = _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
-    if len(shown) > limit:
+    if limit is not None and len(shown) > limit:
         shown = f"{shown[:limit]}... (+{len(shown) - limit} chars)"
     longest = max((len(run) for run in re.findall(r"`+", shown)), default=0)
     fence = "`" * (longest + 1)
     pad = " " if shown.startswith("`") or shown.endswith("`") else ""
     return f"{fence}{pad}{shown.replace('|', chr(92) + '|')}{pad}{fence}"
+
+
+def _ai_review_notes(plan: Plan) -> list[str]:
+    """Say what the AI review above does not show."""
+    notes: list[str] = []
+    hidden = plan.ai_review_total - len(plan.ai_review)
+    if hidden > 0:
+        notes.append(
+            f"NOT SHOWN: {hidden} of {plan.ai_review_total} AI outputs. "
+            "Applying this plan delivers them too."
+        )
+    if plan.ai_review_shortened:
+        notes.append(f"SHORTENED: {plan.ai_review_shortened} shown value(s) exceed 500 characters.")
+    return notes
+
+
+def _ai_review_value(item: dict[str, Any]) -> Any:
+    """Return the sensitive value from either AI review representation."""
+    if "output_columns" in item and "ai" in item:
+        return {"ai": item["ai"], "output_columns": item["output_columns"]}
+    return item.get("ai", item.get("output_columns"))
 
 
 def render_markdown(plan: Plan) -> str:
@@ -719,6 +927,22 @@ def render_markdown(plan: Plan) -> str:
     if plan.ddl:
         lines += ["", "DDL that would run:"]
         lines += [f"- {_code(statement, _MARKDOWN_REASON_LIMIT)}" for statement in plan.ddl]
+    if plan.ai_review:
+        lines += ["", "AI output review (sensitive):", "", "| Key | output |", "|---|---|"]
+        for item in plan.ai_review:
+            # AI review values are bounded by _bounded_ai_review_value before
+            # they enter the plan. Do not bound again after Markdown escaping:
+            # escaped pipes add characters and would create a visible
+            # truncation without increasing the sealed shortened count.
+            rendered_value = _code(
+                json.dumps(_ai_review_value(item), sort_keys=True, default=str),
+                limit=None,
+            )
+            lines.append(
+                f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "
+                f"{rendered_value} |"
+            )
+        lines += [f"**{note}**" for note in _ai_review_notes(plan)]
     for trip in plan.guard_trips:
         lines += ["", f"**Guard tripped:** {_code(trip.message, _MARKDOWN_REASON_LIMIT)}"]
     lines += ["", f"{_code(plan.plan_id)} - digest {_code(plan.digest[:23])}", ""]
@@ -743,6 +967,18 @@ def render_text(plan: Plan) -> str:
         lines.append(f"  Destination rows read: {plan.total_destination_rows}")
     for trip in plan.guard_trips:
         lines.append(f"  GUARD TRIPPED: {trip.message}")
+    if plan.ai_review:
+        lines.append("  AI output review (sensitive):")
+        for item in plan.ai_review:
+            lines.append(
+                "    "
+                + json.dumps(
+                    {"key": item["key"], "output": _ai_review_value(item)},
+                    sort_keys=True,
+                    default=str,
+                )
+            )
+        lines += [f"    {note}" for note in _ai_review_notes(plan)]
     lines.append(f"  plan_id: {plan.plan_id}")
     lines.append(f"  digest:  {plan.digest}")
     return "\n".join(lines) + "\n"

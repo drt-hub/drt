@@ -64,7 +64,7 @@ DestinationConfig = Annotated[
     | SlackDestinationConfig
     | DiscordDestinationConfig
     # ... existing destinations ...
-    | WebhookDestinationConfig,   # <-- add yours here
+    | WebhookDestinationConfig,  # <-- add yours here
     Field(discriminator="type"),
 ]
 ```
@@ -106,7 +106,6 @@ _DEFAULT_RETRY = RetryConfig(
 
 
 class WebhookDestination:
-
     def load(
         self,
         records: list[dict[str, Any]],
@@ -117,9 +116,7 @@ class WebhookDestination:
 
         url = resolve_env(config.url, config.url_env)
         if not url:
-            raise ValueError(
-                "Webhook destination: provide url or set url_env."
-            )
+            raise ValueError("Webhook destination: provide url or set url_env.")
 
         result = SyncResult()
         rate_limiter = RateLimiter(sync_options.rate_limit.requests_per_second)
@@ -130,9 +127,7 @@ class WebhookDestination:
                 rate_limiter.acquire()
                 try:
                     if config.body_template:
-                        body = json.loads(
-                            render_template(config.body_template, record)
-                        )
+                        body = json.loads(render_template(config.body_template, record))
                     else:
                         body = record
 
@@ -140,9 +135,7 @@ class WebhookDestination:
                     _headers = config.headers
 
                     def do_request() -> httpx.Response:
-                        resp = client.request(
-                            _method, _url, json=_body, headers=_headers
-                        )
+                        resp = client.request(_method, _url, json=_body, headers=_headers)
                         resp.raise_for_status()
                         return resp
 
@@ -308,47 +301,35 @@ def _options(**kwargs) -> SyncOptions:
 
 class TestWebhookDestination:
     def test_success(self, httpserver: HTTPServer) -> None:
-        httpserver.expect_request(
-            "/ingest", method="POST"
-        ).respond_with_json({"ok": True}, status=200)
-        config = WebhookDestinationConfig(
-            type="webhook", url=httpserver.url_for("/ingest")
+        httpserver.expect_request("/ingest", method="POST").respond_with_json(
+            {"ok": True}, status=200
         )
-        result = WebhookDestination().load(
-            [{"id": 1, "name": "Alice"}], config, _options()
-        )
+        config = WebhookDestinationConfig(type="webhook", url=httpserver.url_for("/ingest"))
+        result = WebhookDestination().load([{"id": 1, "name": "Alice"}], config, _options())
         assert result.success == 1
         assert result.failed == 0
 
     def test_on_error_skip(self, httpserver: HTTPServer) -> None:
-        httpserver.expect_ordered_request(
-            "/ingest", method="POST"
-        ).respond_with_json({"error": "bad"}, status=500)
-        httpserver.expect_ordered_request(
-            "/ingest", method="POST"
-        ).respond_with_json({"ok": True}, status=200)
-        config = WebhookDestinationConfig(
-            type="webhook", url=httpserver.url_for("/ingest")
+        httpserver.expect_ordered_request("/ingest", method="POST").respond_with_json(
+            {"error": "bad"}, status=500
         )
+        httpserver.expect_ordered_request("/ingest", method="POST").respond_with_json(
+            {"ok": True}, status=200
+        )
+        config = WebhookDestinationConfig(type="webhook", url=httpserver.url_for("/ingest"))
         opts = _options(on_error="skip", retry={"max_attempts": 1})
-        result = WebhookDestination().load(
-            [{"id": 1}, {"id": 2}], config, opts
-        )
+        result = WebhookDestination().load([{"id": 1}, {"id": 2}], config, opts)
         assert result.failed == 1
         assert result.success == 1
         assert result.row_errors[0].http_status == 500
 
     def test_on_error_fail_stops_early(self, httpserver: HTTPServer) -> None:
-        httpserver.expect_request(
-            "/ingest", method="POST"
-        ).respond_with_json({"error": "bad"}, status=500)
-        config = WebhookDestinationConfig(
-            type="webhook", url=httpserver.url_for("/ingest")
+        httpserver.expect_request("/ingest", method="POST").respond_with_json(
+            {"error": "bad"}, status=500
         )
+        config = WebhookDestinationConfig(type="webhook", url=httpserver.url_for("/ingest"))
         opts = _options(on_error="fail", retry={"max_attempts": 1})
-        result = WebhookDestination().load(
-            [{"id": 1}, {"id": 2}], config, opts
-        )
+        result = WebhookDestination().load([{"id": 1}, {"id": 2}], config, opts)
         assert result.failed == 1
         assert result.success == 0
         assert result.total == 1
@@ -360,15 +341,11 @@ class TestWebhookDestination:
 
 class TestWebhookConfig:
     def test_url_env_is_valid(self) -> None:
-        config = WebhookDestinationConfig(
-            type="webhook", url_env="MY_WEBHOOK_URL"
-        )
+        config = WebhookDestinationConfig(type="webhook", url_env="MY_WEBHOOK_URL")
         assert config.url_env == "MY_WEBHOOK_URL"
 
     def test_describe(self) -> None:
-        config = WebhookDestinationConfig(
-            type="webhook", url="https://example.com/hook"
-        )
+        config = WebhookDestinationConfig(type="webhook", url="https://example.com/hook")
         assert "webhook" in config.describe()
 ```
 
@@ -384,6 +361,7 @@ For database connectors, mock the connection instead of using httpserver:
 
 ```python
 from unittest.mock import MagicMock, patch
+
 
 @patch("drt.destinations.mydb.MyDbDestination._connect")
 def test_success(self, mock_connect):

@@ -7,6 +7,7 @@ in test_snowflake.py for the source-side connector).
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,17 @@ from drt.destinations.snowflake import (
     _rows_per_merge_chunk,
 )
 from drt.destinations.sql_base import BaseSqlDestination
+from drt.sources import hooks as source_hooks
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
+
+
+@pytest.fixture(autouse=True)
+def _fixed_swap_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.snowflake.uuid.uuid4",
+        lambda: uuid.UUID("a1b2c3d4-0000-0000-0000-000000000000"),
+    )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -73,6 +85,10 @@ def _mocked_snowflake_modules(conn: MagicMock | None = None) -> dict[str, MagicM
         mock_connector.connect.return_value = conn
     mock_module.connector = mock_connector
     return {"snowflake": mock_module, "snowflake.connector": mock_connector}
+
+
+class _SnowflakeTimeoutError(Exception):
+    errno = 604
 
 
 def test_snowflake_subclasses_sql_base() -> None:
@@ -169,6 +185,151 @@ class TestSnowflakeDestinationConfig:
 
     def test_describe_uses_schema(self) -> None:
         assert _config().describe() == "snowflake (ANALYTICS.PUBLIC.USER_SCORES)"
+
+
+class TestSnowflakeDestinationHooks:
+    def test_executes_tagged_dml_with_server_side_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        outcomes = SnowflakeDestination().execute_hook(
+            [HookExecutionStatement("UPDATE audit SET value = 1", 5.0)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users", "run_id": "run-1", "sync_run_id": "sync-1"},
+        )
+
+        assert outcomes[0].status == "success"
+        assert conn.autocommit.call_args.args == (False,)
+        assert [call.args[0] for call in conn._cur.execute.call_args_list] == [
+            "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 5",
+            "/* drt sync=users run_id=run-1 sync_run_id=sync-1 "
+            "hook_phase=post_load */\nUPDATE audit SET value = 1",
+        ]
+        assert conn.commit.called
+        assert not conn.rollback.called
+        conn.close.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1",
+            "CALL refresh_view()",
+            "CREATE TABLE audit (id INTEGER)",
+            "UPDATE a SET x=1; DELETE FROM a",
+        ],
+    )
+    def test_rejects_non_dml_or_multi_statement_before_sending_sql(
+        self, monkeypatch: pytest.MonkeyPatch, sql: str
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement(sql, 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        assert "secret" not in str(raised.value)
+        assert all("SELECT 1" not in call.args[0] for call in conn._cur.execute.call_args_list)
+        conn.rollback.assert_called_once_with()
+
+    def test_rejects_multiple_statements_in_final_tagged_sql(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+        monkeypatch.setattr(
+            source_hooks,
+            "hook_sql",
+            lambda _sql, _phase, _query_tags: (
+                "/* drt trusted tag */\nUPDATE audit SET value = 1; DELETE FROM audit"
+            ),
+        )
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("UPDATE audit SET value = 1", 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                {"sync": "users"},
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        assert str(raised.value) == (
+            "post_load hook statement 1 failed (hook_statement_not_allowed)."
+        )
+        assert all(
+            "DELETE FROM audit" not in call.args[0] for call in conn._cur.execute.call_args_list
+        )
+        conn.rollback.assert_called_once_with()
+
+    def test_maps_a_snowflake_driver_failure_to_a_content_free_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        conn._cur.execute.side_effect = [None, RuntimeError("secret SQL text")]
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("DELETE FROM audit", 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "RuntimeError"
+        assert str(raised.value) == "post_load hook statement 1 failed (RuntimeError)."
+        assert "secret SQL text" not in str(raised.value)
+        conn.rollback.assert_called_once_with()
+
+    def test_maps_snowflake_server_timeout_without_driver_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        timeout = _SnowflakeTimeoutError("server error contains secret SQL")
+        conn._cur.execute.side_effect = [None, timeout]
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("DELETE FROM audit", 1.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        assert "secret SQL" not in str(raised.value)
+        conn.rollback.assert_called_once_with()
+
+    def test_native_query_tag_contains_hook_phase_and_run_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        connect = MagicMock(return_value=conn)
+        monkeypatch.setattr(SnowflakeDestination, "_connect", connect)
+
+        SnowflakeDestination().execute_hook(
+            [HookExecutionStatement("INSERT INTO audit VALUES (1)", 5.0)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users", "run_id": "run-1"},
+        )
+
+        assert connect.call_args.kwargs["query_tags"] == {
+            "sync": "users",
+            "run_id": "run-1",
+            "hook_phase": "post_load",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -696,11 +857,13 @@ class TestSnowflakeReplaceMode:
         assert result.success == 1
         sqls = _sqls(conn._cur)
         assert any(
-            "CREATE OR REPLACE TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap "
+            "CREATE TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000 "
             "LIKE ANALYTICS.PUBLIC.USER_SCORES" in s
             for s in sqls
         )
-        assert any("INSERT INTO ANALYTICS.PUBLIC.USER_SCORES__drt_swap" in s for s in sqls)
+        assert any(
+            "INSERT INTO ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000" in s for s in sqls
+        )
 
     def test_replace_swap_finalize_swaps_and_drops(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_creds(monkeypatch)
@@ -716,10 +879,13 @@ class TestSnowflakeReplaceMode:
         sqls = _sqls(conn._cur)
         assert any(
             "ALTER TABLE ANALYTICS.PUBLIC.USER_SCORES SWAP WITH "
-            "ANALYTICS.PUBLIC.USER_SCORES__drt_swap" in s
+            "ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000" in s
             for s in sqls
         )
-        assert any(s.startswith("DROP TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap") for s in sqls)
+        assert any(
+            s.startswith("DROP TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000")
+            for s in sqls
+        )
         conn._cur.__enter__.assert_called_once_with()
         conn._cur.__exit__.assert_called_once()
         assert dest._swap_shadow_created is False
@@ -752,7 +918,7 @@ class TestSnowflakeReplaceMode:
         cur.fetchall.return_value = [("USER_SCORES",)]
 
         def side_effect(sql: str, *args: Any) -> None:
-            if "INSERT INTO ANALYTICS.PUBLIC.USER_SCORES__drt_swap" in sql:
+            if "INSERT INTO ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000" in sql:
                 raise Exception("type mismatch")
             return None
 
@@ -763,7 +929,9 @@ class TestSnowflakeReplaceMode:
             with pytest.raises(Exception, match="type mismatch"):
                 dest.load([{"id": 1}], _config(), self._swap_opts(on_error="fail"))
         assert any(
-            s.startswith("DROP TABLE IF EXISTS ANALYTICS.PUBLIC.USER_SCORES__drt_swap")
+            s.startswith(
+                "DROP TABLE IF EXISTS ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000"
+            )
             for s in _sqls(cur)
         )
         assert dest._swap_shadow_created is False
@@ -811,7 +979,9 @@ class TestSnowflakeReplaceMode:
             dest._swap_direct_write = True
 
             def fail_drop(sql: str, *args: Any) -> None:
-                if sql.startswith("DROP TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap"):
+                if sql.startswith(
+                    "DROP TABLE ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000"
+                ):
                     raise Exception("drop boom")
 
             conn._cur.execute.side_effect = fail_drop
@@ -821,16 +991,95 @@ class TestSnowflakeReplaceMode:
         assert dest._swap_table is None
         assert dest._swap_direct_write is False
 
+    def test_reset_write_state_drops_pre_cutover_shadow(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.return_value = [("USER_SCORES",)]
+        dest = SnowflakeDestination()
+        with patch.dict("sys.modules", _mocked_snowflake_modules(conn)):
+            dest.load([{"id": 1}], _config(), self._swap_opts())
+            conn._cur.execute.reset_mock()
+            dest.reset_write_state(_config(), self._swap_opts())
+        assert any(
+            s.startswith("DROP TABLE IF EXISTS ANALYTICS.PUBLIC.USER_SCORES__drt_swap_")
+            for s in _sqls(conn._cur)
+        )
+        assert dest._swap_shadow_created is False
+
+    def test_failed_swap_delivery_is_not_dropped_by_reset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.return_value = [("USER_SCORES",)]
+        dest = SnowflakeDestination()
+        with patch.dict("sys.modules", _mocked_snowflake_modules(conn)):
+            dest.load([{"id": 1}], _config(), self._swap_opts())
+            conn._cur.execute.side_effect = Exception("delivery unknown")
+            with pytest.raises(Exception, match="delivery unknown"):
+                dest.finalize_sync(_config(), self._swap_opts())
+            conn._cur.execute.reset_mock()
+            dest.reset_write_state(_config(), self._swap_opts())
+        assert not any(s.startswith("DROP TABLE") for s in _sqls(conn._cur))
+
+    def test_swap_refuses_three_leftover_shadows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.side_effect = [
+            [("USER_SCORES",)],
+            [
+                ("USER_SCORES__drt_swap",),
+                ("USER_SCORES__drt_swap_a111111111111111",),
+                ("USER_SCORES__drt_swap_b222222222222222",),
+            ],
+        ]
+        dest = SnowflakeDestination()
+        with patch.dict("sys.modules", _mocked_snowflake_modules(conn)):
+            with pytest.raises(RuntimeError, match="3 swap shadow tables"):
+                dest.load([{"id": 1}], _config(), self._swap_opts())
+        assert not any("CREATE TABLE" in s for s in _sqls(conn._cur))
+
+
+def test_snowflake_swap_runs_get_distinct_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.snowflake.uuid.uuid4",
+        MagicMock(
+            side_effect=[
+                uuid.UUID("11111111-0000-0000-0000-000000000000"),
+                uuid.UUID("22222222-0000-0000-0000-000000000000"),
+                uuid.UUID("33333333-0000-0000-0000-000000000000"),
+            ]
+        ),
+    )
+    first = SnowflakeDestination()._new_swap_shadow_name("DB.SCHEMA.TABLE")
+    second = SnowflakeDestination()._new_swap_shadow_name("DB.SCHEMA.TABLE")
+    assert first != second
+    assert first.endswith("__drt_swap_1111111100000000")
+    assert second.endswith("__drt_swap_2222222200000000")
+    assert len(first.rsplit(".", 1)[-1]) <= 255
+    long_name = SnowflakeDestination._new_swap_shadow_name(f"DB.SCHEMA.{'x' * 255}")
+    assert len(long_name.rsplit(".", 1)[-1]) == 255
+    assert long_name.endswith("__drt_swap_3333333300000000")
+
 
 class TestSnowflakeOrphanCleanup:
     def test_list_orphan_swap_tables_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_creds(monkeypatch)
         conn = _fake_conn()
-        conn._cur.fetchall.return_value = [("USER_SCORES__drt_swap",)]
+        conn._cur.fetchall.return_value = [
+            ("USER_SCORES__drt_swap",),
+            ("USER_SCORES__drt_swap_a1b2c3d400000000",),
+            ("OTHER__drt_swap_a1b2c3d400000000",),
+        ]
         modules = _mocked_snowflake_modules(conn)
         with patch.dict("sys.modules", modules):
             orphans = SnowflakeDestination().list_orphan_swap_tables(_config(), "USER_SCORES")
-        assert orphans == ["ANALYTICS.PUBLIC.USER_SCORES__drt_swap"]
+        assert orphans == [
+            "ANALYTICS.PUBLIC.USER_SCORES__drt_swap",
+            "ANALYTICS.PUBLIC.USER_SCORES__drt_swap_a1b2c3d400000000",
+        ]
 
     def test_list_orphan_swap_tables_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_creds(monkeypatch)
@@ -1066,3 +1315,8 @@ class TestSnowflakeKeyPairConnect:
         kwargs = fake.connector.connect.call_args.kwargs
         assert kwargs["password"] == "pw"
         assert "private_key" not in kwargs
+
+
+@pytest.mark.parametrize("name", ["T__DRT_SWAP", "T__DRT_SWAP_00000000000000AB", "t__drt_swap"])
+def test_swap_shadow_names_match_in_any_case(name: str) -> None:
+    assert SnowflakeDestination._matches_swap_shadow(name)

@@ -17,19 +17,22 @@ sync:
     model: claude-sonnet-5-5
     prompt: >-
       Classify this customer for a sales team. Return a concise segment and
-      reason: {{ row | tojson_safe }}
+      explanation: {{ row | tojson_safe }}
     output_schema:
       type: object
       properties:
         segment:
           type: string
-        reason:
+          enum: [low, medium, high]
+          description: Categorical customer segment.
+        explanation:
           type: string
-      required: [segment, reason]
+          description: One short explanation for the selected segment.
+      required: [segment, explanation]
+      additionalProperties: false
     max_rows: 3
     max_input_tokens: 1000
     max_output_tokens: 128
     concurrency: 2
     auth:
       api_key_env: ANTHROPIC_API_KEY
-

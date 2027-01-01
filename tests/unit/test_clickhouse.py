@@ -128,6 +128,14 @@ class TestClickHouseSource:
                 password="testpassword",
             )
 
+    def test_query_tags_do_not_set_log_comment(self) -> None:
+        source = ClickHouseSource()
+        mock_module = MagicMock()
+        with patch.dict("sys.modules", {"clickhouse_connect": mock_module}):
+            source._connect(_config(), query_tags={"sync": "s"})
+
+        assert "settings" not in mock_module.get_client.call_args.kwargs
+
 
 # ---------------------------------------------------------------------------
 # Transient-failure retry (#766)

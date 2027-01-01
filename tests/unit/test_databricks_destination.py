@@ -8,6 +8,7 @@ Databricks workspace or databricks-sql-connector install required
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,15 @@ import pytest
 from drt.config.models import DatabricksDestinationConfig, SyncOptions
 from drt.destinations.databricks import DatabricksDestination
 from drt.destinations.sql_base import BaseSqlDestination
+
+
+@pytest.fixture(autouse=True)
+def _fixed_swap_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.databricks.uuid.uuid4",
+        lambda: uuid.UUID("a1b2c3d4-0000-0000-0000-000000000000"),
+    )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1254,7 +1264,8 @@ class TestDatabricksConnection:
 # ---------------------------------------------------------------------------
 
 _FQ = "main.default.user_scores"
-_SHADOW = "main.default.user_scores__drt_swap"
+_SHADOW = "main.default.user_scores__drt_swap_a1b2c3d400000000"
+_LEGACY_SHADOW = "main.default.user_scores__drt_swap"
 
 
 def _sqls(cur: MagicMock) -> list[str]:
@@ -1303,7 +1314,7 @@ class TestDatabricksReplaceMode:
         assert result.success == 1
         sqls = _sqls(conn._cur)
         assert (
-            f"CREATE OR REPLACE TABLE {_SHADOW} "
+            f"CREATE TABLE {_SHADOW} "
             "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported') "
             f"AS SELECT * FROM {_FQ} WHERE 1=0" in sqls
         )
@@ -1396,16 +1407,91 @@ class TestDatabricksReplaceMode:
         assert dest._swap_table is None
         assert dest._swap_direct_write is False
 
+    def test_reset_write_state_drops_pre_cutover_shadow(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.return_value = [("user_scores",)]
+        dest = DatabricksDestination()
+        with patch.dict("sys.modules", _mocked_databricks_modules(conn)):
+            dest.load([{"id": 1}], _config(), self._swap_opts())
+            conn._cur.execute.reset_mock()
+            dest.reset_write_state(_config(), self._swap_opts())
+        assert any(
+            s.startswith("DROP TABLE IF EXISTS main.default.user_scores__drt_swap_")
+            for s in _sqls(conn._cur)
+        )
+
+    def test_failed_overwrite_delivery_is_not_dropped_by_reset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.return_value = [("user_scores",)]
+        dest = DatabricksDestination()
+        with patch.dict("sys.modules", _mocked_databricks_modules(conn)):
+            dest.load([{"id": 1}], _config(), self._swap_opts())
+            conn._cur.execute.side_effect = Exception("delivery unknown")
+            with pytest.raises(Exception, match="delivery unknown"):
+                dest.finalize_sync(_config(), self._swap_opts())
+            conn._cur.execute.reset_mock()
+            dest.reset_write_state(_config(), self._swap_opts())
+        assert not any(s.startswith("DROP TABLE") for s in _sqls(conn._cur))
+
+    def test_swap_refuses_three_leftover_shadows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _set_creds(monkeypatch)
+        conn = _fake_conn()
+        conn._cur.fetchall.side_effect = [
+            [("user_scores",)],
+            [
+                ("user_scores__drt_swap",),
+                ("user_scores__drt_swap_a111111111111111",),
+                ("user_scores__drt_swap_b222222222222222",),
+            ],
+        ]
+        dest = DatabricksDestination()
+        with patch.dict("sys.modules", _mocked_databricks_modules(conn)):
+            with pytest.raises(RuntimeError, match="3 swap shadow tables"):
+                dest.load([{"id": 1}], _config(), self._swap_opts())
+        assert not any("CREATE TABLE" in s for s in _sqls(conn._cur))
+
+
+def test_databricks_swap_runs_get_distinct_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.databricks.uuid.uuid4",
+        MagicMock(
+            side_effect=[
+                uuid.UUID("11111111-0000-0000-0000-000000000000"),
+                uuid.UUID("22222222-0000-0000-0000-000000000000"),
+                uuid.UUID("33333333-0000-0000-0000-000000000000"),
+            ]
+        ),
+    )
+    first = DatabricksDestination()._new_swap_shadow_name("main.default.TABLE")
+    second = DatabricksDestination()._new_swap_shadow_name("main.default.TABLE")
+    assert first != second
+    assert first.endswith("__drt_swap_1111111100000000")
+    assert second.endswith("__drt_swap_2222222200000000")
+    assert len(first.rsplit(".", 1)[-1]) <= 255
+    long_name = DatabricksDestination._new_swap_shadow_name(f"main.default.{'x' * 255}")
+    assert len(long_name.rsplit(".", 1)[-1]) == 255
+    assert long_name.endswith("__drt_swap_3333333300000000")
+
 
 class TestDatabricksOrphanCleanup:
     def test_list_orphan_swap_tables_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_creds(monkeypatch)
         conn = _fake_conn()
-        conn._cur.fetchall.return_value = [("user_scores__drt_swap",)]
+        conn._cur.fetchall.return_value = [
+            ("user_scores__drt_swap",),
+            ("user_scores__drt_swap_a1b2c3d400000000",),
+            ("other__drt_swap_a1b2c3d400000000",),
+        ]
         modules = _mocked_databricks_modules(conn)
         with patch.dict("sys.modules", modules):
             orphans = DatabricksDestination().list_orphan_swap_tables(_config(), "user_scores")
-        assert orphans == [_SHADOW]
+        assert orphans == [_LEGACY_SHADOW, _SHADOW]
 
     def test_list_orphan_swap_tables_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _set_creds(monkeypatch)
@@ -2203,3 +2289,23 @@ def test_unscoped_tracked_never_probes_scope_columns_databricks() -> None:
         for c in conn._cur.execute.call_args_list
         if c.args
     )
+
+
+def test_swap_shadow_listing_uses_the_databricks_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``%`` is a literal in Databricks SHOW TABLES, so it would match nothing."""
+    _set_creds(monkeypatch)
+    conn = _fake_conn()
+    conn._cur.fetchall.return_value = []
+
+    with patch.dict("sys.modules", _mocked_databricks_modules(conn)):
+        DatabricksDestination().list_orphan_swap_tables(_config(), "scores")
+
+    sql = conn._cur.execute.call_args.args[0]
+    assert sql.endswith("LIKE 'scores__drt_swap*'")
+
+
+@pytest.mark.parametrize("name", ["T__DRT_SWAP", "T__DRT_SWAP_00000000000000AB", "t__drt_swap"])
+def test_swap_shadow_names_match_in_any_case(name: str) -> None:
+    assert DatabricksDestination._matches_swap_shadow(name)

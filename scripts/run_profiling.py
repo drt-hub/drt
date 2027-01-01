@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         args.profiles_dir,
         repo_root=_REPO_ROOT,
     )
+
     def _label(name: str, bucket: ProfileBucket) -> str:
         # Derived from the bucket's own classification rather than a
         # hardcoded string, so the printed label can never drift from the

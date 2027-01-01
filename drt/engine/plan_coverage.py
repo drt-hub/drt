@@ -17,8 +17,9 @@ Status values:
     The destination can be read back, so every sync mode it implements can be
     planned with a true create/update/delete change set.
 ``partial``
-    Only some write shapes can be planned (an append-only ``mode: insert``, whose
-    write is known exactly without reading the target).
+    Only some write shapes can be planned (for example append-only
+    ``mode: insert``, whose write is known exactly without reading the target,
+    or a destination whose keyed read-back is limited to merge).
 ``api-reads``
     Planned through bounded, opt-in keyed API reads (ADR 0018). Destinations move
     here only after that capability is implemented and live-verified.
@@ -78,27 +79,46 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "sqlserver": PlanCoverage(
         "partial",
-        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
-        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
+        "are previewed without execution. Truncate replace, plain-table swap, and runtime mirror "
+        "are supported, but mirror is not a target-read planning capability and swap staging is "
+        "not represented by target read-back. Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
     "duckdb": PlanCoverage(
-        "available",
+        "partial",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "`incremental`, `upsert`, `replace`, and destination-strategy `mirror`); managed "
+        "CREATE/ALTER DDL is previewed "
+        "without execution. Replace previews show the full rebuild's physical delete set; "
+        "a plan without destination.upsert_key is unavailable rather than guessed.",
     ),
     "clickhouse": PlanCoverage(
         "available",
         "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
         "ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed "
-        "mirror and replace configurations are rejected.",
+        "mirror and replace configurations are rejected. Keyed dry-run reads are not supported; "
+        "the diff falls back to a full-table scan.",
     ),
     "bigquery": PlanCoverage(
         "partial",
-        "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
-        "target read that BigQuery does not implement yet.",
+        "Destination `destination.mode: merge` (upsert) can be planned through one read-only, "
+        "parameterized keyed target query containing at most 1,000 distinct source keys and "
+        "10,000 total key parameters. Larger key sets are unavailable before a target query "
+        "is issued. `sync.mode: mirror` and `replace` remain unavailable. NULL keys, duplicate "
+        "source upsert-key tuples, duplicate target keys, non-default STRING key collations, "
+        "unknown collation metadata, and key types that do not compare exactly fail closed. "
+        "The read uses a fixed `maximum_bytes_billed` limit of 1 GiB (1,073,741,824 bytes); "
+        "a BigQuery rejection for exceeding it is unavailable with that limit named. These "
+        "preview reads are query jobs and can incur BigQuery bytes-scanned charges; fake-client "
+        "tests only, not verified against live BigQuery.",
+    ),
+    "redshift": PlanCoverage(
+        "unavailable",
+        "Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run "
+        "read-back remain refused because the destination has no target-read capability.",
     ),
     "airtable": PlanCoverage("needs-api-diff", _API),
     "elasticsearch": PlanCoverage("needs-api-diff", _API),

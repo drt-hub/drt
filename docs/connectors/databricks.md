@@ -82,6 +82,37 @@ The token-bearing principal needs:
 - `MODIFY` on the target table
 - `CREATE` on the schema (for the merge-path staging table — see below)
 
+## Destination `post_load` hooks (ADR 0022)
+
+Databricks supports one credential-gated `post_load` hook item per sync. The
+item must be one DML statement: `INSERT`, `UPDATE`, `DELETE`, or `MERGE`.
+`SELECT`, `CALL`, DDL, transaction-control statements, and multi-statement SQL
+are rejected during configuration validation. For example:
+
+```yaml
+sync:
+  hooks:
+    post_load:
+      - sql: "UPDATE main.analytics.audit SET synced = true WHERE run_id = '{{ run_id }}'"
+        timeout: 30s
+```
+
+drt opens a fresh SQL Connector session, sets the server-side
+`STATEMENT_TIMEOUT` immediately before the DML, and relies on Databricks'
+default autocommit behavior: one DML statement is one transaction. It does not
+wrap the hook in a multi-statement transaction or retry it. Delta Lake and
+managed Apache Iceberg document ACID guarantees for single-statement DML;
+foreign and other non-transactional table formats are outside that guarantee.
+A timeout or connection loss is reported as timeout/unknown because the
+statement may have committed, never as success.
+
+The existing query-tag payload, including `run_id`, is passed as native session
+`query_tags` on connector versions that support it, and the SQL comment carries
+the same attribution as a fallback. This hook has not been verified on a live
+workspace in the current release. Run
+`tests/integration/dwh/test_databricks_destination_hooks_smoke.py` only with
+the `DRT_SMOKE_DATABRICKS_*` credentials and the DWH smoke workflow.
+
 > **OAuth M2M / service principal flows** are not yet supported.
 > Track [#634](https://github.com/drt-hub/drt/issues) if you need
 > them — for now use a PAT on a service-principal-scoped account.
@@ -205,7 +236,7 @@ sync:
   mode: replace            # replace_strategy defaults to truncate
 ```
 
-**`replace_strategy: swap`** — zero-downtime. Delta has no `ALTER TABLE … SWAP WITH`, so drt stages every batch into a shadow `<table>__drt_swap` (`CREATE OR REPLACE TABLE … AS SELECT * … WHERE 1=0` clones the schema), then at end-of-sync runs an atomic `INSERT OVERWRITE <table> SELECT * FROM <shadow>` and drops the shadow. `INSERT OVERWRITE` commits a new Delta table version atomically (snapshot isolation), so readers always see the full old or full new data — never a half-written table — and the **target table object is preserved** (grants, properties, clustering / liquid clustering all survive; the table itself is never recreated).
+**`replace_strategy: swap`** — zero-downtime. Delta has no `ALTER TABLE … SWAP WITH`, so drt stages every batch into a per-run shadow `<table>__drt_swap_<16 hex characters>` (`CREATE TABLE … AS SELECT * … WHERE 1=0` clones the schema), then at end-of-sync runs an atomic `INSERT OVERWRITE <table> SELECT * FROM <shadow>` and drops the shadow. `INSERT OVERWRITE` commits a new Delta table version atomically (snapshot isolation), so readers always see the full old or full new data — never a half-written table — and the **target table object is preserved** (grants, properties, clustering / liquid clustering all survive; the table itself is never recreated). A new shadow is never created with `OR REPLACE`, so overlapping runs cannot erase or mix one another's staged rows. Overlapping runs of one table are not ordered: the run that cuts over last wins, even if it read older data. If the target table does not exist yet, runs write to it directly, so do not overlap the first run.
 
 ```yaml
 sync:
@@ -214,7 +245,7 @@ sync:
 ```
 
 - **First run** (target table doesn't exist yet) falls through to a direct write into the target and skips the swap.
-- **Interrupted swaps** leave a `<table>__drt_swap` shadow; `drt clean --orphans` lists and drops them (only `__drt_swap`-suffixed tables are eligible).
+- **Interrupted or failed pre-cutover swaps** clean up their own shadow on a best-effort basis; a DROP failure is warned about. A shadow can remain after process loss, and an overwrite whose delivery is unknown is deliberately left recoverable. `drt clean --orphans` lists both the legacy fixed `<table>__drt_swap` name and exact per-run `<table>__drt_swap_<16 lowercase hex>` names for this table. Review the list and do not use `--execute` while a swap sync is running; only these exact patterns in the configured schema are eligible. Once three leftovers exist for a table, a new swap stops before creating another shadow.
 
 Swap requires `mode: replace` (enforced by config validation). The same `replace_strategy: swap` is supported on Postgres, MySQL, ClickHouse, and Snowflake.
 

@@ -17,8 +17,8 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from collections.abc import Iterator
-from typing import Any, Literal
+from collections.abc import Callable, Iterator
+from typing import Any, Literal, TypeVar
 
 from drt.config.credentials import DatabricksProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
@@ -32,6 +32,29 @@ from drt.sources.base import (
 from drt.sources.hooks import execute_hook_statements
 
 _SNAPSHOT_TOKEN_PROPERTY = "drt.snapshot_run_token"
+_READONLY_RETRY_CONFIG = RetryConfig(
+    max_attempts=3,
+    initial_backoff=0.1,
+    backoff_multiplier=2.0,
+    max_backoff=1.0,
+)
+_DEADLOCK_MESSAGE = "deadlock found when trying to get lock"
+_T = TypeVar("_T")
+
+
+def _with_readonly_retry(operation: Callable[[], _T]) -> _T:
+    """Retry one explicitly read-only Databricks metadata probe.
+
+    The call sites are deliberately narrow: this helper is not used around a
+    connection or a block that can contain DDL/DML. Keeping the retry boundary
+    at the individual metadata read prevents a transient probe failure from
+    replaying a write that followed it.
+    """
+    return with_retry(
+        operation,
+        _READONLY_RETRY_CONFIG,
+        retry_on=DatabricksSource._is_transient_readonly,
+    )
 
 
 def _raise_diff_concurrency_race(sync_name: str) -> None:
@@ -98,7 +121,8 @@ class DatabricksSource:
         # identifies the fixed-name scratch table built by this invocation.
         self._snapshot_diff_tokens: dict[tuple[str, str, str], str] = {}
 
-    def _is_transient(self, exc: Exception) -> bool:
+    @staticmethod
+    def _is_transient(exc: Exception) -> bool:
         """Is ``exc`` worth retrying? (#766)
 
         Transient, from ``databricks.sql.exc``:
@@ -154,6 +178,20 @@ class DatabricksSource:
         # start this retry exists for (#654) — is unaffected.
         http_code = (getattr(exc, "context", None) or {}).get("http-code")
         return http_code not in (401, 403)
+
+    @staticmethod
+    def _is_transient_readonly(exc: Exception) -> bool:
+        """Classify failures that are safe to replay for metadata reads.
+
+        Reuse the source-side #766 classifier, plus the service's literal
+        deadlock message. The latter is seen on otherwise generic driver
+        exceptions, but is safe to retry only at a read-only probe boundary.
+        Authentication failures remain excluded by ``_is_transient``.
+        """
+        http_code = (getattr(exc, "context", None) or {}).get("http-code")
+        if http_code in (401, 403):
+            return False
+        return DatabricksSource._is_transient(exc) or (_DEADLOCK_MESSAGE in str(exc).casefold())
 
     def extract(
         self,
@@ -361,15 +399,23 @@ class DatabricksSource:
         conn = self._connect(config)
         try:
             cur = conn.cursor()
-            cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
-            if cur.fetchall():
+
+            def schema_exists() -> bool:
+                cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
+                return bool(cur.fetchall())
+
+            if _with_readonly_retry(schema_exists):
                 return
             try:
                 cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{config.managed_schema}")
             except Exception:
                 cur = conn.cursor()
-                cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
-                if not cur.fetchall():
+
+                def schema_exists_after_create() -> bool:
+                    cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
+                    return bool(cur.fetchall())
+
+                if not _with_readonly_retry(schema_exists_after_create):
                     raise
         finally:
             conn.close()
@@ -380,6 +426,7 @@ class DatabricksSource:
         conn = self._connect(config)
         try:
             cur = conn.cursor()
+
             # Schema existence is probed first: SHOW TABLES IN a schema that
             # does not exist yet raises (SCHEMA_NOT_FOUND) rather than
             # returning no rows, unlike a Postgres/Snowflake information_schema
@@ -389,9 +436,13 @@ class DatabricksSource:
             # state) would raise instead of getting a clean "doesn't exist"
             # (caught in review — #1108's warehouse-state backend calls this
             # on every read before ever calling ensure_managed_schema()).
-            cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
-            if not cur.fetchall():
+            def schema_exists() -> bool:
+                cur.execute(f"SHOW SCHEMAS IN {catalog} LIKE '{config.managed_schema}'")
+                return bool(cur.fetchall())
+
+            if not _with_readonly_retry(schema_exists):
                 return False
+
             # SHOW TABLES ... LIKE, matching destinations/databricks.py's
             # _target_exists exactly — not information_schema. Unlike the
             # Postgres/Snowflake legs, this does not exclude views (no
@@ -399,8 +450,11 @@ class DatabricksSource:
             # existing tracked-mirror table uses the identical probe without
             # one, so this stays consistent rather than introducing a new
             # existence-check shape for #960 alone.
-            cur.execute(f"SHOW TABLES IN {catalog}.{config.managed_schema} LIKE '{table_name}'")
-            return bool(cur.fetchall())
+            def table_exists() -> bool:
+                cur.execute(f"SHOW TABLES IN {catalog}.{config.managed_schema} LIKE '{table_name}'")
+                return bool(cur.fetchall())
+
+            return _with_readonly_retry(table_exists)
         finally:
             conn.close()
 
@@ -435,36 +489,49 @@ class DatabricksSource:
     @staticmethod
     def _managed_table_exists(cur: Any, config: DatabricksProfile, table_name: str) -> bool:
         assert config.catalog is not None
-        cur.execute(
-            f"SELECT 1 FROM {_quote_identifier(config.catalog)}.information_schema.tables "
-            "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) LIMIT 1",
-            [config.managed_schema, table_name],
-        )
-        return cur.fetchone() is not None
+        catalog = config.catalog
+
+        def probe() -> bool:
+            cur.execute(
+                f"SELECT 1 FROM {_quote_identifier(catalog)}.information_schema.tables "
+                "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) LIMIT 1",
+                [config.managed_schema, table_name],
+            )
+            return cur.fetchone() is not None
+
+        return _with_readonly_retry(probe)
 
     @staticmethod
     def _managed_table_columns(cur: Any, config: DatabricksProfile, table_name: str) -> list[str]:
         assert config.catalog is not None
         columns_table = f"{_quote_identifier(config.catalog)}.information_schema.columns"
-        cur.execute(
-            f"SELECT column_name FROM {columns_table} "
-            "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) "
-            "ORDER BY ordinal_position",
-            [config.managed_schema, table_name],
-        )
-        return [str(row[0]) for row in cur.fetchall()]
+
+        def probe() -> list[str]:
+            cur.execute(
+                f"SELECT column_name FROM {columns_table} "
+                "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) "
+                "ORDER BY ordinal_position",
+                [config.managed_schema, table_name],
+            )
+            return [str(row[0]) for row in cur.fetchall()]
+
+        return _with_readonly_retry(probe)
 
     def _managed_table_token(
         self, cur: Any, config: DatabricksProfile, table_name: str
     ) -> tuple[bool, str | None]:
         if not self._managed_table_exists(cur, config, table_name):
             return False, None
-        cur.execute(
-            f"SHOW TBLPROPERTIES {_managed_table_identifier(config, table_name)} "
-            f"('{_SNAPSHOT_TOKEN_PROPERTY}')"
-        )
-        row = cur.fetchone()
-        return True, None if row is None else str(row[-1])
+
+        def probe() -> str | None:
+            cur.execute(
+                f"SHOW TBLPROPERTIES {_managed_table_identifier(config, table_name)} "
+                f"('{_SNAPSHOT_TOKEN_PROPERTY}')"
+            )
+            row = cur.fetchone()
+            return None if row is None else str(row[-1])
+
+        return True, _with_readonly_retry(probe)
 
     def _assert_snapshot_token(
         self,
@@ -745,8 +812,12 @@ class DatabricksSource:
             current_exists = self._managed_table_exists(cur, config, current_table)
             previous_version: int | None = None
             if current_exists:
-                cur.execute(f"DESCRIBE HISTORY {current_ident} LIMIT 1")
-                row = cur.fetchone()
+
+                def latest_version() -> Any:
+                    cur.execute(f"DESCRIBE HISTORY {current_ident} LIMIT 1")
+                    return cur.fetchone()
+
+                row = _with_readonly_retry(latest_version)
                 if row is None:
                     raise RuntimeError(
                         "sync.incremental_strategy: diff — could not read the "

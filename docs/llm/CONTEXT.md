@@ -2,6 +2,9 @@
 
 This document is optimized for LLM consumption. It gives you the full context needed to help users configure, debug, and extend drt.
 
+For the generated SQL/warehouse destination capability matrix, including test evidence tiers,
+see [`docs/guides/destination-capability-matrix.md`](../guides/destination-capability-matrix.md).
+
 ## What is drt?
 
 **drt** (data reverse tool) is a CLI tool that syncs data from a data warehouse to external services, declaratively via YAML.
@@ -14,14 +17,21 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - **Tagline:** "Reverse ETL as code — no UI, no lock-in, no per-row bill."
 - **Install:** `pip install drt-core` or `uv add drt-core`
 - **Package name:** `drt-core` (PyPI) — CLI command is `drt`
-- **Current version:** v1.5
+- **Current version:** v1.5.1
 
 ## What shipped in v1.5
 
 - `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
 - `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
-- DuckDB supports a local, pre-created destination table with keyed `merge`.
-- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint.
+- DuckDB supports a local destination with `insert`, keyed `merge`, and destination-strategy `mirror`, plus opt-in managed tables with `manage_table` / `on_schema_change`.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
+
+## What shipped in v1.5.1
+
+- AI output can be mapped to destination columns with `sync.ai.output_columns`, the nested `ai` object can be omitted with `include_ai: false`, and `sync.ai.deliver_if` can filter on an exact validated output value.
+- Realtime AI failures can opt into template-only degraded delivery with `on_failure: deliver_without_ai`; cache read/write failures are non-fatal and reported as bounded warnings.
+- `metadata_columns` can record per-row AI provider, model, template hash, and generation time; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
+- `drt_run_sync` preserves delivery counts in partial failures and reports AI filter/degraded-delivery counters. The AI first-run quickstart and warehouse approval recipe document the local and human-gated workflows.
 
 ## What drt is NOT
 
@@ -78,7 +88,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports pre-created tables with `insert` or keyed `merge` |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, `match_policy`, `fill_empty`, destination-strategy `mirror`, and optional managed tables |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |
@@ -116,7 +126,7 @@ default:
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
 | SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
-| DuckDB (local) | `duckdb` | Local pre-created table with `insert` or keyed `merge`. Requires `drt-core[duckdb]` |
+| DuckDB (local) | `duckdb` | Local table with `insert`, keyed `merge`, or destination-strategy `mirror`; keyed merge supports `match_policy` and `fill_empty` (and mirror applies `fill_empty` to its upsert pass); managed tables are optional. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |
@@ -191,8 +201,12 @@ drt destinations                  # list available destination connectors
 drt plugins list                  # list installed entry-point plugins and load failures (#297/#997)
 drt status                        # show recent sync results
 drt status --output json          # JSON output for status
-drt mcp run                       # start MCP server (requires drt-core[mcp])
+drt mcp run                       # start MCP server (requires drt-core[mcp]); hooks/AI are off by default
+drt mcp run --allow-hooks         # server-owner opt-in for configured SQL hooks; not an MCP tool argument
+drt mcp run --allow-ai-execution  # server-owner opt-in for configured realtime AI calls; not an MCP tool argument
 drt serve --port 8080             # HTTP webhook endpoint — POST /sync/<name> answers 202 + run id (poll GET /runs/<id>, or ?wait=true for the result); same-sync triggers coalesce, different syncs run concurrently, nothing accepted is dropped (#854). Auth: --auth none|bearer|hmac|oidc, applied to every route except GET /health (GET /runs/<id> included; under hmac a POST signs its raw body while a GET signs the request path under a derived key, so a signature is bound to one run id and cannot be replayed as a POST, #936)
+drt serve --allow-hooks          # server-owner opt-in for configured SQL hooks; off by default
+drt serve --allow-ai-execution   # server-owner opt-in for configured realtime AI calls; off by default
 drt serve --auth oidc --oidc-audience <aud> --oidc-email <email>  # OIDC JWT verification for Pub/Sub push (#903) — needs drt-core[serve-oidc]; verifies signature against Google's rotating public keys, requires email_verified:true for --oidc-email, fails closed (401) if the extra isn't installed. Google-specific: no --oidc-issuer override, since verify_oauth2_token only ever fetches Google's own certs
 drt docs generate                 # static docs site to target/docs/ (html; also --format mermaid|json|dbt-exposures). dbt-exposures prints deterministic ref()-only dbt exposure YAML to stdout (#781). Destination labels are docs-safe by default (#696): object identity (table/channel/sheet/bucket) stays, endpoints/hosts/phones/emails do not
 drt docs generate --full-labels   # verbatim describe() labels + unredacted error text + runs[].approved_by — trusted/internal hosting only (#696/#698/#1222)
@@ -215,25 +229,27 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors |
-| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True` |
-| `drt_get_status(sync_name=None)` | Returns last run result(s); omit sync_name for all |
-| `drt_state_show(sync_name=None)` | Returns stored watermark and last-run state |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. AI results may include `rows_skipped_ai_filter` for `sync.ai.deliver_if` and `ai_rows_delivered_without_ai` for the opt-in degraded delivery policy; a partial failure keeps these delivery counters when available. Cache read/write failures are non-fatal and appear as bounded warnings. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
+| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True`; runtime values and raw errors are removed from the response |
+| `drt_get_status(sync_name=None)` | Returns last run result(s); cursor values and raw errors are redacted |
+| `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
 | `drt_state_reset(...)` | Explicitly resets watermark, run, and/or tracked-mirror state |
 | `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
-| `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved |
-| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries |
-| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict |
+| `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved. A hook-bearing no-op succeeds without running hooks and says so in `message`; hook templates never receive this call's `vars`. |
+| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries with cursor values removed and errors reduced to runtime categories |
+| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |
 | `drt_get_schema(schema_type="sync")` | Returns JSON Schema for "sync" or "project" config |
 | `drt_list_connectors()` | Lists all available sources and destinations |
 | `drt_dlq(sync_name=None)` | Inspects failed records persisted for replay |
 | `drt_retry(sync_name, ...)` | Replays or clears a sync's DLQ |
-| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest |
+| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest. Runtime cursor values and error text stay redacted, even with `full_labels`; unsafe paths return a structured content-free error. |
 | `drt_list_profiles()` | Lists credential profile names and source types without secrets |
 | `drt_test_profile(name)` | Tests a source profile connection |
 | `drt_doctor()` | Returns structured environment diagnostics |
 
 The MCP server reads from the current working directory (the drt project root).
+
+For a minimal local AI setup, start with [the AI first-run quickstart](../guides/ai-step-quickstart.md). When model output needs a human approval gate before publication, use [the warehouse approval recipe](../guides/ai-warehouse-approval.md), which separates enrichment from approved delivery. `drt ai-preview` and `drt ai-compare` are deliberately CLI-only: they perform explicit provider generation and are not exposed as MCP tools.
 
 ## Orchestration
 
@@ -340,11 +356,16 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
-  SQL Server rejects replace until it can atomically combine the destructive
-  delete with all batches.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, SQL
+  Server, and DuckDB. SQL Server's truncate strategy commits batches
+  independently;
+  its swap strategy keeps the original table until finalize-time cutover and is
+  limited to plain tables whose metadata would not be lost. DuckDB's truncate strategy stages all batches in a temporary
+  session table and commits one target DELETE + INSERT only after complete
+  extraction; the target relation is never dropped or renamed.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations.
+  on supported warehouse destinations, including SQL Server for plain targets.
+  DuckDB does not support it.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`

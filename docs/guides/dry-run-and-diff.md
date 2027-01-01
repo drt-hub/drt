@@ -12,6 +12,7 @@ This guide covers `--diff` (added in v0.7.1, [#413](https://github.com/drt-hub/d
 ```bash
 drt run --dry-run --diff
 drt run --dry-run --diff --select customer_health --diff-limit 50
+drt run --dry-run --diff --diff-fields id,score,updated_at
 drt run --dry-run --diff --output json   # for CI scripting
 ```
 
@@ -78,6 +79,13 @@ The `destination` strategy is the only one where previewing is not free. It dele
 
 `mirror.scope` ([#687](https://github.com/drt-hub/drt/issues/687)) narrows the preview exactly as it narrows the real `DELETE`: drt computes the scope values your source records would produce and filters the key read to those values server-side, so a scoped mirror never previews deletions under a parent this run did not touch.
 
+Mirror uses the destination's SQL `NOT IN` predicate. A destination row with
+`NULL` in any `upsert_key` column therefore survives the real mirror delete
+(this is possible with a nullable `UNIQUE` key), and the preview does not list
+that row as a deletion candidate. This keeps the preview no broader than what
+PostgreSQL, MySQL, DuckDB, Snowflake, or Databricks will execute. Source rows
+used for mirror upserts must still provide non-NULL key values.
+
 Whichever strategy you use, this is a **read-only** preview — no state is written, no state table is created, and no `DELETE` is executed during `--dry-run`. Snowflake, ClickHouse, and Databricks use their own connection, identifier, and parameter conventions for these reads; the syntax of their real DELETE/mutation path does not limit a plain key `SELECT`.
 
 If a mirror-state or destination-key read fails (for example, the state table is not readable or the destination denies `SELECT`), the add/update diff still renders, but drt explicitly marks the delete set as unknown rather than presenting it as zero:
@@ -132,7 +140,8 @@ When `--diff` is combined with `--output json`, the diff is embedded in each syn
           {
             "old": {"id": 10, "score": 0.62},
             "new": {"id": 10, "score": 0.74},
-            "changed_fields": ["score"]
+            "changed_fields": ["score"],
+            "unselected_changed_count": 0
           }
         ],
         "deleted": [],
@@ -160,10 +169,34 @@ When `--diff` is combined with `--output json`, the diff is embedded in each syn
 
 This makes `--diff` useful in CI scripts that gate deployments on previewed change counts.
 
+## `--diff-fields`
+
+Use `--diff-fields` with a comma-separated positive list to limit the columns
+shown in added, updated, deleted, inserted, and sample rows:
+
+```bash
+drt run --dry-run --diff --diff-fields id,score,updated_at
+```
+
+The configured `upsert_key` columns are always shown, even when omitted from
+the list. Field names are validated against the extracted columns; an unknown
+name fails with the available column names and never includes row values in the
+error. The list affects rendering only: drt still compares every column, so a
+row changed only in an unlisted column remains under **Updated**. JSON uses the
+same projected rows and `changed_fields` as text output. Each updated or
+replaced row also has `unselected_changed_count`: the number of changed columns
+hidden by `--diff-fields`. Text output reports the same count, for example
+`(2 unselected fields changed)`. Only the count is exposed for unlisted columns;
+their names and values are never included unless they were listed. With no
+`--diff-fields` projection, the count is `0`. The option is invocation-only and
+is not persisted.
+
+MCP callers pass the same comma-separated value as `diff_fields` to
+`drt_run_sync` together with `dry_run=true` and `compute_diff=true`.
+
 ## Limitations and follow-ups
 
 The current implementation is intentionally simple for v0.7.1. Tracked follow-ups:
 
-- The destination read is keyed on the source primary keys (`WHERE <key> IN (…)`, batched) when an `upsert_key` is set and `mode` is not `replace` ([#470](https://github.com/drt-hub/drt/issues/470)). `mode: replace` still needs the whole table — `deleted` there is precisely the rows a keyed read cannot see — and ClickHouse falls back to the full scan for paramstyle reasons.
-- A future `--diff-fields` flag will let you limit the displayed columns ([#471](https://github.com/drt-hub/drt/issues/471)).
+- The destination read is keyed on the source primary keys (`WHERE <key> IN (…)`) when an `upsert_key` is set and `mode` is not `replace` ([#470](https://github.com/drt-hub/drt/issues/470)). BigQuery emits at most one target-read query per preview, limited to 1,000 distinct keys and 10,000 total key parameters; larger previews are unavailable before the target query. Duplicate source `upsert_key` tuples are also unavailable because BigQuery would reject the `MERGE`. BigQuery STRING keys must have default collation, and missing collation metadata fails closed. The read has a fixed 1 GiB (1,073,741,824 bytes) `maximum_bytes_billed` limit; a rejection for exceeding it makes the preview unavailable. `mode: replace` still needs the whole table — `deleted` there is precisely the rows a keyed read cannot see — and ClickHouse falls back to the full scan for paramstyle reasons.
 - API-based diff for upsert-keyed SaaS destinations (HubSpot, Notion) is parked behind `--diff-saas` ([#472](https://github.com/drt-hub/drt/issues/472)).

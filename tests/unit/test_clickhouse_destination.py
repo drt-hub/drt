@@ -5,17 +5,26 @@ Uses a mock clickhouse-connect client — no real database required.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from drt.config.models import ClickHouseDestinationConfig, SyncOptions
+from drt.config.models import ClickHouseDestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.clickhouse import ClickHouseDestination
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fixed_shadow_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.clickhouse.uuid.uuid4",
+        lambda: uuid.UUID("a1b2c3d4-0000-0000-0000-000000000000"),
+    )
 
 
 def _options(**kwargs: Any) -> SyncOptions:
@@ -38,6 +47,12 @@ def _config(**overrides: Any) -> ClickHouseDestinationConfig:
 def _fake_client() -> MagicMock:
     client = MagicMock()
     return client
+
+
+def _query_result(rows: list[tuple[Any, ...]]) -> MagicMock:
+    result = MagicMock()
+    result.result_rows = rows
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +106,24 @@ class TestClickHouseDestinationConfig:
         config = _config()
         assert config.secure is False
 
+    def test_update_only_requires_a_key_at_config_validation(self) -> None:
+        with pytest.raises(ValueError, match="ClickHouse.*update_only.*upsert_key"):
+            SyncConfig(
+                name="clickhouse_sync",
+                model="select 1",
+                destination=_config(),
+                sync=SyncOptions(match_policy="update_only"),
+            )
+
+    def test_create_only_is_rejected_at_config_validation(self) -> None:
+        with pytest.raises(ValueError, match="ClickHouse.*create_only.*eventual merges"):
+            SyncConfig(
+                name="clickhouse_sync",
+                model="select 1",
+                destination=_config(upsert_key=["id"]),
+                sync=SyncOptions(match_policy="create_only"),
+            )
+
 
 # ---------------------------------------------------------------------------
 # Load behavior
@@ -98,6 +131,197 @@ class TestClickHouseDestinationConfig:
 
 
 class TestClickHouseDestinationLoad:
+    @pytest.mark.parametrize(
+        ("on_error", "expected_command_calls", "expected_success"),
+        [("skip", 2, 1), ("fail", 1, 0)],
+    )
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_records_mutation_failures(
+        self,
+        mock_connect: MagicMock,
+        on_error: str,
+        expected_command_calls: int,
+        expected_success: int,
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [
+            _query_result([("id", "UInt64")]),
+            _query_result([("1",), ("2",)]),
+        ]
+        client.command.side_effect = [RuntimeError("mutation failed"), None]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.80}],
+            _config(upsert_key=["id"]),
+            _options(match_policy="update_only", on_error=on_error),
+        )
+
+        assert result.success == expected_success
+        assert result.failed == 1
+        assert result.row_errors[0].batch_index == 0
+        assert result.row_errors[0].record_preview == '{"id": 1, "score": 0.95}'
+        assert result.row_errors[0].error_message == "mutation failed"
+        assert client.command.call_count == expected_command_calls
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_uses_composite_keys_and_skips_missing_rows(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [
+            _query_result([("account_id", "UInt64"), ("region", "String")]),
+            _query_result([("1", "us")]),
+        ]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [
+                {"account_id": 1, "region": "us", "score": 0.95},
+                {"account_id": 2, "region": "us", "score": 0.80},
+            ],
+            _config(upsert_key=["account_id", "region"]),
+            _options(match_policy="update_only"),
+        )
+
+        assert result.success == 1
+        assert result.skipped == 1
+        assert result.skipped_no_match == 1
+        query = client.query.call_args
+        assert "Array(Tuple(String, String))" in query.args[0]
+        assert set(query.kwargs["parameters"]["keys"]) == {("1", "us"), ("2", "us")}
+        command = client.command.call_args
+        assert "WHERE `account_id` = %(key_0)s AND `region` = %(key_1)s" in command.args[0]
+        assert command.kwargs["parameters"] == {
+            "value_0": 0.95,
+            "key_0": 1,
+            "key_1": "us",
+        }
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_missing_upsert_key_at_load(self, mock_connect: MagicMock) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match="update_only requires destination.upsert_key"):
+            ClickHouseDestination().load(
+                [{"id": 1, "score": 0.95}],
+                _config(),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_key_only_records(self, mock_connect: MagicMock) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(
+            ValueError,
+            match="update_only needs at least one non-key column to update",
+        ):
+            ClickHouseDestination().load(
+                [{"id": 1}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_validates_every_record_before_existence_probe(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match=r"upsert_key column\(s\) missing by record"):
+            ClickHouseDestination().load(
+                [{"id": 1, "score": 0.95}, {"score": 0.80}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("clickhouse_type", "value", "expected_python_type"),
+        [("UInt64", "1", "int"), ("String", 1, "str")],
+    )
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_key_values_with_wrong_python_type(
+        self,
+        mock_connect: MagicMock,
+        clickhouse_type: str,
+        value: Any,
+        expected_python_type: str,
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [_query_result([("id", clickhouse_type)])]
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match=f"must be a Python {expected_python_type}"):
+            ClickHouseDestination().load(
+                [{"id": value, "score": 0.95}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        assert client.query.call_count == 1
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_unsupported_key_type_before_existence_probe(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [_query_result([("id", "DateTime")])]
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match="only supports integer or String"):
+            ClickHouseDestination().load(
+                [{"id": "2026-01-01 00:00:00", "score": 0.95}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        assert client.query.call_count == 1
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_declares_capability_and_mutates_existing_keys(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.side_effect = [
+            _query_result([("id", "Nullable(LowCardinality(UInt64))")]),
+            _query_result([("1",)]),
+        ]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.80}],
+            _config(upsert_key=["id"]),
+            _options(match_policy="update_only"),
+        )
+
+        assert ClickHouseDestination().supported_match_policies() == frozenset(
+            {"upsert", "update_only"}
+        )
+        assert result.success == 1
+        assert result.skipped == 1
+        assert result.skipped_no_match == 1
+        client.insert.assert_not_called()
+        client.command.assert_called_once()
+        statement = client.command.call_args.args[0]
+        assert "ALTER TABLE `analytics_scores` UPDATE `score` = %(value_0)s" in statement
+        assert "WHERE `id` = %(key_0)s" in statement
+        assert client.command.call_args.kwargs["settings"] == {"mutations_sync": 1}
+
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_success_insert(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
@@ -411,11 +635,12 @@ class TestClickHouseReplaceSwap:
         dest.load(records, _config(), _options(mode="replace", replace_strategy="swap"))
 
         commands = [c[0][0] for c in client.command.call_args_list]
-        assert any("DROP TABLE IF EXISTS" in s and "__drt_swap" in s for s in commands)
+        # A table that already has this name is not ours to drop.
+        assert not any("DROP TABLE" in s for s in commands)
         assert any("CREATE TABLE" in s and "__drt_swap" in s and " AS " in s for s in commands)
         # Insert goes to shadow, not the original table, backtick-quoted (#512)
         assert client.insert.call_count == 1
-        assert client.insert.call_args[0][0] == "`analytics_scores__drt_swap`"
+        assert client.insert.call_args[0][0] == "`analytics_scores__drt_swap_a1b2c3d400000000`"
         assert client.insert.call_args[0][1] == [[1, 0.95], [2, 0.80]]
         assert client.insert.call_args[1]["column_names"] == ["id", "score"]
         assert set(client.insert.call_args[1]["settings"]) == {"insert_deduplication_token"}
@@ -508,7 +733,7 @@ class TestClickHouseReplaceSwap:
         drop_after_create = [
             s for s in commands if "DROP TABLE IF EXISTS" in s and "__drt_swap" in s
         ]
-        assert len(drop_after_create) >= 2  # one before CREATE, one on failure
+        assert len(drop_after_create) == 1
         # State reset → finalize_sync must be a no-op
         finalize_result = dest.finalize_sync(
             _config(), _options(mode="replace", replace_strategy="swap")
@@ -528,16 +753,9 @@ class TestClickHouseReplaceSwap:
         client = _fake_client()
         client.insert.side_effect = Exception("insert failed")
 
-        # Make the cleanup DROP itself raise — the initial DROP IF EXISTS at
-        # shadow setup must succeed; only the cleanup one fails.
-        drop_call_count = {"n": 0}
-
         def command_side_effect(sql: str) -> None:
             if "DROP TABLE IF EXISTS" in sql:
-                drop_call_count["n"] += 1
-                if drop_call_count["n"] >= 2:
-                    raise Exception("cluster busy")
-            return None
+                raise Exception("cluster busy")
 
         client.command.side_effect = command_side_effect
         mock_connect.return_value = client
@@ -569,6 +787,14 @@ class TestClickHouseConnection:
         mock_connect.assert_called_once()
         # ClickHouse uses client.command("SELECT 1")
         client.command.assert_called_once_with("SELECT 1")
+
+    def test_query_tags_do_not_set_log_comment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_module = MagicMock()
+        monkeypatch.setitem(__import__("sys").modules, "clickhouse_connect", fake_module)
+
+        ClickHouseDestination._connect(_config(), query_tags={"sync": "s"})
+
+        assert "settings" not in fake_module.get_client.call_args.kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -613,12 +839,14 @@ class TestClickHouseIdentifierQuoting:
         commands = [c[0][0] for c in client.command.call_args_list]
         # CREATE clones the qualified live table into a qualified shadow
         assert any(
-            "CREATE TABLE `analytics`.`scores__drt_swap` AS `analytics`.`scores`" == s
+            "CREATE TABLE `analytics`.`scores__drt_swap_a1b2c3d400000000` AS `analytics`.`scores`"
+            == s
             for s in commands
         )
         # EXCHANGE references both fully-quoted qualified identifiers
         assert any(
-            "EXCHANGE TABLES `analytics`.`scores` AND `analytics`.`scores__drt_swap`" == s
+            "EXCHANGE TABLES `analytics`.`scores` AND "
+            "`analytics`.`scores__drt_swap_a1b2c3d400000000`" == s
             for s in commands
         )
         # No path leaks an unquoted qualified identifier
@@ -655,4 +883,131 @@ class TestClickHouseIdentifierQuoting:
             _options(mode="replace", replace_strategy="swap"),
         )
 
-        assert client.insert.call_args[0][0] == "`analytics`.`scores__drt_swap`"
+        assert client.insert.call_args[0][0] == "`analytics`.`scores__drt_swap_a1b2c3d400000000`"
+
+
+def test_swap_runs_do_not_share_a_shadow(monkeypatch: pytest.MonkeyPatch) -> None:
+    suffixes = iter(["11111111-0000-0000", "22222222-0000-0000"])
+    monkeypatch.setattr(
+        "drt.destinations.clickhouse.uuid.uuid4",
+        lambda: uuid.UUID(next(suffixes) + "-0000-000000000000"),
+    )
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    shadows = []
+    for destination in (ClickHouseDestination(), ClickHouseDestination()):
+        with patch.object(ClickHouseDestination, "_connect", return_value=MagicMock()):
+            destination.load([{"id": 1}], config, options)
+        shadows.append(destination._swap_shadow)
+
+    assert shadows == [
+        "scores__drt_swap_1111111100000000",
+        "scores__drt_swap_2222222200000000",
+    ]
+
+
+@pytest.mark.parametrize("drop_fails", [False, True])
+def test_swap_reset_drops_the_shadow_of_an_unfinished_run(drop_fails: bool) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.reset_mock()
+        if drop_fails:
+            client.command.side_effect = RuntimeError("unreachable")
+        destination.reset_write_state(config, options)
+        destination.reset_write_state(config, options)
+
+    client.command.assert_called_once_with(
+        "DROP TABLE IF EXISTS `scores__drt_swap_a1b2c3d400000000`"
+    )
+    assert destination._swap_shadow_created is False
+
+
+def test_swap_failed_exchange_drops_the_shadow() -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.side_effect = [RuntimeError("exchange failed"), None]
+        with pytest.raises(RuntimeError, match="exchange failed"):
+            destination.finalize_sync(config, options)
+
+    assert client.command.call_args.args[0].startswith("DROP TABLE IF EXISTS")
+
+
+def test_swap_guard_error_drops_the_shadow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A guard that cannot be evaluated (count timeout etc.) leaves no shadow."""
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    monkeypatch.setattr("drt.destinations.clickhouse.delete_guards_enabled", lambda _options: True)
+    monkeypatch.setattr(
+        destination, "_judge_swap", MagicMock(side_effect=RuntimeError("count failed"))
+    )
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.reset_mock()
+        with pytest.raises(RuntimeError, match="count failed"):
+            destination.finalize_sync(config, options)
+
+    client.command.assert_called_once_with(
+        "DROP TABLE IF EXISTS `scores__drt_swap_a1b2c3d400000000`"
+    )
+
+
+@pytest.mark.parametrize("table", ["scores", "analytics.scores"])
+def test_swap_stops_when_leftover_shadows_pile_up(table: str) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(type="clickhouse", host="h", database="drt", table=table)
+    client = MagicMock()
+    client.query.return_value.result_rows = [("a",), ("b",), ("c",)]
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(RuntimeError, match="3 swap shadow tables already exist"):
+            ClickHouseDestination().load([{"id": 1}], config, options)
+
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_swap_failed_create_attempts_a_drop_and_keeps_the_error() -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    client = MagicMock()
+    client.command.side_effect = [RuntimeError("response lost"), RuntimeError("still down")]
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(RuntimeError, match="response lost"):
+            ClickHouseDestination().load([{"id": 1}], config, options)
+
+    assert client.command.call_args.args[0].startswith("DROP TABLE IF EXISTS")
+
+
+def test_swap_warns_when_the_shadow_cannot_be_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.side_effect = RuntimeError("denied")
+        with pytest.raises(RuntimeError, match="denied"):
+            destination.finalize_sync(config, options)
+
+    assert "scores__drt_swap_a1b2c3d400000000" in caplog.text

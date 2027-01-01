@@ -47,7 +47,11 @@ export KLAVIYO_API_KEY="pk_..."
 ## How upsert works
 
 Each profile row is identified **by email**, one record per request. The three
-`sync.match_policy` values use different API shapes:
+`sync.match_policy` values use different API shapes. Match policies apply only
+to `endpoint: profile`; `endpoint: event` requires `match_policy: upsert`.
+With `update_only` or `create_only` on the event endpoint, every event row is a
+row error rather than a policy skip, so `on_error: skip` can advance an
+incremental watermark without sending those events.
 
 - `upsert` (default) uses Klaviyo's documented server-side [Create or Update Profile](https://developers.klaviyo.com/en/v2026-07-15/reference/create_or_update_profile) endpoint, `POST /api/profile-import`. The same non-empty email and payload are reused across attempts, so a retry updates the same logical profile instead of creating another one.
 - `create_only` uses `POST /api/profiles/`; `409` is a policy skip. An ambiguous response is reconciled with the documented exact-email [Get Profiles filter](https://developers.klaviyo.com/en/v2026-07-15/reference/get_profiles): one ID is accepted, multiple IDs are refused, and a miss fails delivery-unknown by default.

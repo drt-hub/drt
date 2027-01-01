@@ -17,10 +17,12 @@ from dagster import (
     AssetKey,
     AssetMaterialization,
     ConfigurableResource,
+    EnvVar,
     MaterializeResult,
     MetadataValue,
     OpExecutionContext,
 )
+from pydantic import PrivateAttr
 
 from dagster_drt._secrets import project_secrets_scope
 from dagster_drt.event_iterator import DrtEventIterator, DrtEventType
@@ -57,10 +59,53 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             from ``@drt_assets`` metadata.
         dry_run: Default dry-run mode. Can be overridden per-run via
             ``DrtConfig`` in the Dagster UI.
+        allow_hooks: Constructor argument, code only: owner opt-in for SQL
+            hooks. Defaults to False; neither sync YAML nor Dagster run config
+            can set it. With either approval set, run config also cannot
+            change ``project_dir``.
+        allow_ai_execution: Explicit code-level owner opt-in for realtime AI.
+            Defaults to False and is never read from sync YAML. ``claude_code``
+            remains refused outside ``drt run``.
     """
 
     project_dir: str = ""
     dry_run: bool = False
+
+    # Private on purpose: a resource field can be overridden by Dagster run
+    # config (the launchpad YAML), and these approvals must come from code.
+    _allow_hooks: bool = PrivateAttr(default=False)
+    _allow_ai_execution: bool = PrivateAttr(default=False)
+
+    def __init__(
+        self, *, allow_hooks: bool = False, allow_ai_execution: bool = False, **data: Any
+    ) -> None:
+        super().__init__(**data)
+        self._allow_hooks = allow_hooks
+        self._allow_ai_execution = allow_ai_execution
+
+    def _with_updated_values(self, values: Any) -> Any:
+        # Dagster rebuilds the resource at execution time from its public config
+        # fields only, which would reset the approvals to False. This hook is
+        # Dagster-internal: if it changes, approved syncs are refused again (fail
+        # closed) and the approvals test fails.
+        out: Any = super()._with_updated_values(values)
+        # The approvals cover the project the code named. Run config can replace
+        # public fields, so it must not move them to another project.
+        if self._allow_hooks or self._allow_ai_execution:
+            # An EnvVar stays unresolved on some of Dagster's copies, so
+            # compare the paths they point to.
+            declared, updated = (
+                (value.get_value() or "") if isinstance(value, EnvVar) else value
+                for value in (self.project_dir, out.project_dir)
+            )
+            if updated != declared:
+                raise ValueError(
+                    "project_dir cannot be changed by run config when allow_hooks or "
+                    "allow_ai_execution is set; set it in code."
+                )
+        out._allow_hooks = self._allow_hooks
+        out._allow_ai_execution = self._allow_ai_execution
+        return out
 
     def _resolve_project_dir(self, context: AssetExecutionContext | OpExecutionContext) -> Path:
         """Resolve project_dir from resource config or asset metadata."""
@@ -158,16 +203,17 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         sync_names: Sequence[str] | None,
         row_count_inputs: dict[AssetKey, _SourceRowCountInput],
     ) -> Iterator[DrtEventType]:
-        from drt.cli.main import _get_destination, _get_source, _get_watermark_storage
+        from drt._identifiers import new_run_id
+        from drt.cli.main import _get_source
         from drt.config.credentials import load_profile
         from drt.config.parser import load_project, load_syncs
-        from drt.engine.observer import (
-            CompositeObserver,
-            DlqObserver,
-            StatePersistingObserver,
-            SyncObserver,
+        from drt.engine.invocation import (
+            InvocationHookService,
+            invocation_failure_metadata,
+            record_run_hook_failure,
+            run_query_tags,
         )
-        from drt.engine.sync import run_sync
+        from drt.integrations._runner import run_drt_sync_result
         from drt.state.factory import build_state_bundle
 
         effective_dry_run = dry_run if dry_run is not None else self.dry_run
@@ -221,85 +267,122 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         else:
             raise TypeError("context must be an AssetExecutionContext or OpExecutionContext.")
 
-        for key, sync_config in selected_syncs:
-            sync_name = sync_config.name
-            with project_secrets_scope(project_path):
-                destination = _get_destination(sync_config)
-                wm_storage = _get_watermark_storage(sync_config, project_path)
-
-            # The engine only persists state/watermark/DLQ through an
-            # observer (AGENTS.md: "state persistence... MUST flow through
-            # SyncObserver") — passing state_manager= alone gets cursor
-            # *reads* but no post-run save, matching drt/cli/commands/run.py's
-            # _build_observer(). No LoggingObserver here: context.log already
-            # gives Dagster-native structured logging for this run.
-            observers: list[SyncObserver] = [StatePersistingObserver(state_mgr, wm_storage)]
-            if (
-                not effective_dry_run
-                and sync_config.sync.dlq is not None
-                and sync_config.sync.dlq.enabled
-            ):
-                observers.append(
-                    DlqObserver(bundle.dlq, max_records=sync_config.sync.dlq.max_records)
-                )
-
-            with project_secrets_scope(project_path):
-                result = run_sync(
-                    sync_config,
-                    source,
-                    destination,
-                    profile,
-                    project_path,
-                    project_vars=project.vars,
-                    dry_run=effective_dry_run,
-                    state_manager=state_mgr,
-                    watermark_storage=wm_storage,
-                    observer=CompositeObserver(observers),
-                    history_manager=bundle.history if project.history.enabled else None,
-                    history_retention_days=project.history.retention_days,
-                    query_tagging=project.query_tagging,
-                    # #1118: dagster-drt previously never passed these two
-                    # through, so a project with state.idempotency: true /
-                    # state.audit_trail.enabled: true silently got neither
-                    # feature for syncs run through this resource — same class
-                    # of gap already fixed for history_manager above.
-                    idempotency_ledger=bundle.ledger,
-                    audit_trail=bundle.audit_trail,
-                    audit_fields=project.state.audit_trail.fields,
-                    audit_retain_days=project.state.audit_trail.retain_days or 30,
-                    hook_entry_point="Dagster resource",
-                )
-
-            context.log.info(
-                f"drt sync '{sync_name}': "
-                f"{result.rows_extracted} extracted, "
-                f"{result.success} synced, {result.failed} failed, "
-                f"{result.skipped} skipped (dry_run={effective_dry_run})"
-            )
-            for row_error in result.row_errors:
-                context.log.warning(f"Row error in '{sync_name}': {row_error}")
-
-            metadata = {
-                "sync_name": MetadataValue.text(sync_name),
-                "rows_extracted": MetadataValue.int(result.rows_extracted),
-                "rows_synced": MetadataValue.int(result.success),
-                "rows_failed": MetadataValue.int(result.failed),
-                "rows_skipped": MetadataValue.int(result.skipped),
-                "duration_seconds": MetadataValue.float(
-                    result.duration_seconds or 0.0,
-                ),
-                "dry_run": MetadataValue.bool(effective_dry_run),
-                "row_errors_count": MetadataValue.int(len(result.row_errors)),
-            }
-            row_count_inputs[key] = _SourceRowCountInput(
+        hook_service = None
+        hook_results: list[dict[str, Any]] = []
+        last_result: Any | None = None
+        if self._allow_hooks and (project.on_run_start or project.on_run_end):
+            hook_run_id = new_run_id()
+            hook_service = InvocationHookService(
                 source=source,
                 profile=profile,
-                sync_config=sync_config,
-                project_path=project_path,
-                query_tagging=project.query_tagging,
-                cursor_value_used=result.cursor_value_used,
+                project=project,
+                run_id=hook_run_id,
+                project_variables=project.vars,
+                query_tags=run_query_tags(project.query_tagging, hook_run_id),
+                dry_run=effective_dry_run,
             )
-            if is_asset_context:
-                yield MaterializeResult(asset_key=key, metadata=metadata)
-            else:
-                yield AssetMaterialization(asset_key=key, metadata=metadata)
+            with project_secrets_scope(project_path):
+                hook_service.start()
+
+        try:
+            for key, sync_config in selected_syncs:
+                sync_name = sync_config.name
+                with project_secrets_scope(project_path):
+                    result = run_drt_sync_result(
+                        sync_name,
+                        project_dir=str(project_path),
+                        profile=project.profile,
+                        profile_config=profile,
+                        source=source,
+                        sync_config=sync_config,
+                        state_manager=state_mgr,
+                        dry_run=effective_dry_run,
+                        hook_entry_point="Dagster resource",
+                        allow_hooks=self._allow_hooks,
+                        allow_ai_execution=self._allow_ai_execution,
+                        execute_project_run_hooks=hook_service is None,
+                    )
+                last_result = result
+
+                if hook_service is not None:
+                    hook_results.append(
+                        {
+                            "rows_synced": result.success,
+                            "failed": result.failed,
+                            "skipped": result.skipped,
+                            "interrupted": result.interrupted,
+                        }
+                    )
+
+                context.log.info(
+                    f"drt sync '{sync_name}': "
+                    f"{result.rows_extracted} extracted, "
+                    f"{result.success} synced, {result.failed} failed, "
+                    f"{result.skipped} skipped (dry_run={effective_dry_run})"
+                )
+                for row_error in result.row_errors:
+                    context.log.warning(f"Row error in '{sync_name}': {row_error}")
+
+                metadata = {
+                    "sync_name": MetadataValue.text(sync_name),
+                    "rows_extracted": MetadataValue.int(result.rows_extracted),
+                    "rows_synced": MetadataValue.int(result.success),
+                    "rows_failed": MetadataValue.int(result.failed),
+                    "rows_skipped": MetadataValue.int(result.skipped),
+                    "duration_seconds": MetadataValue.float(
+                        result.duration_seconds or 0.0,
+                    ),
+                    "dry_run": MetadataValue.bool(effective_dry_run),
+                    "row_errors_count": MetadataValue.int(len(result.row_errors)),
+                }
+                row_count_inputs[key] = _SourceRowCountInput(
+                    source=source,
+                    profile=profile,
+                    sync_config=sync_config,
+                    project_path=project_path,
+                    query_tagging=project.query_tagging,
+                    cursor_value_used=result.cursor_value_used,
+                )
+                if is_asset_context:
+                    yield MaterializeResult(asset_key=key, metadata=metadata)
+                else:
+                    yield AssetMaterialization(asset_key=key, metadata=metadata)
+        except BaseException as exc:
+            if hook_service is not None:
+                try:
+                    failure_metadata = invocation_failure_metadata(exc)
+                    if failure_metadata is not None:
+                        hook_results.append(failure_metadata)
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item.get("failed", 0)) for item in hook_results),
+                            skipped=sum(int(item.get("skipped", 0)) for item in hook_results),
+                            interrupted=any(
+                                bool(item.get("interrupted", False)) for item in hook_results
+                            )
+                            or not isinstance(exc, Exception),
+                            invocation_completed=False,
+                        )
+                except BaseException:
+                    # Preserve the sync/cancellation exception that caused the
+                    # invocation to fail; it is more actionable than a cleanup
+                    # hook exception and matches the shared runner contract.
+                    pass
+            raise
+        else:
+            if hook_service is not None:
+                try:
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item["failed"]) for item in hook_results),
+                            skipped=sum(int(item["skipped"]) for item in hook_results),
+                            interrupted=any(bool(item["interrupted"]) for item in hook_results),
+                        )
+                except BaseException as exc:
+                    if last_result is not None:
+                        record_run_hook_failure(last_result, exc)
+                    context.log.warning(
+                        "Dagster on_run_end hook failed after sync completion; details omitted."
+                    )

@@ -24,6 +24,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     DatabricksDestinationConfig,
     DestinationConfig,
+    DuckDBDestinationConfig,
     MetadataColumnsConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
@@ -285,6 +286,13 @@ def _capable_destination_config(destination_type: str) -> Any:
             mode="merge",
             upsert_key=["tenant_id", "id"],
         ),
+        "duckdb": DuckDBDestinationConfig(
+            type="duckdb",
+            database="contract-test.duckdb",
+            table="events",
+            mode="merge",
+            upsert_key=["tenant_id", "id"],
+        ),
         "databricks": DatabricksDestinationConfig(
             type="databricks",
             host_env="DBX_HOST",
@@ -368,7 +376,7 @@ def test_every_backfill_destination_rejects_invalid_key_before_write_and_checkpo
     destination = get_destination(config)
     load = MagicMock(return_value=SyncResult(success=1))
     monkeypatch.setattr(destination, "load", load)
-    if destination_type == "mysql":
+    if destination_type in {"duckdb", "mysql"}:
         monkeypatch.setattr(destination, "validate_backfill_target", lambda _config: None)
     state = MemoryState()
     checkpoint = CountingCheckpoint(state)
@@ -406,7 +414,7 @@ def test_every_backfill_destination_rejects_duplicate_composite_key_before_write
     destination = get_destination(config)
     load = MagicMock(return_value=SyncResult(success=2))
     monkeypatch.setattr(destination, "load", load)
-    if destination_type == "mysql":
+    if destination_type in {"duckdb", "mysql"}:
         monkeypatch.setattr(destination, "validate_backfill_target", lambda _config: None)
     state = MemoryState()
     checkpoint = CountingCheckpoint(state)
@@ -654,7 +662,7 @@ def test_every_backfill_destination_rejects_non_exact_key_domains_before_first_w
     destination = get_destination(config)
     load = MagicMock(return_value=SyncResult(success=1))
     monkeypatch.setattr(destination, "load", load)
-    if destination_type == "mysql":
+    if destination_type in {"duckdb", "mysql"}:
         monkeypatch.setattr(destination, "validate_backfill_target", lambda _config: None)
     state = MemoryState()
     checkpoint = CountingCheckpoint(state)
@@ -697,7 +705,7 @@ def test_backfill_engine_accepts_exact_integer_and_string_key_values(
     destination = get_destination(config)
     load = MagicMock(return_value=SyncResult(success=1))
     monkeypatch.setattr(destination, "load", load)
-    if destination_type == "mysql":
+    if destination_type in {"duckdb", "mysql"}:
         monkeypatch.setattr(destination, "validate_backfill_target", lambda _config: None)
     state = MemoryState()
     tenant_id: str | int = 1 if destination_type == "mysql" else "tenant"
@@ -755,7 +763,7 @@ def test_every_backfill_destination_replay_after_checkpoint_failure_is_idempoten
     config = _capable_destination_config(destination_type)
     sync = _sync_for_destination(config)
     destination = get_destination(config)
-    if destination_type == "mysql":
+    if destination_type in {"duckdb", "mysql"}:
         monkeypatch.setattr(destination, "validate_backfill_target", lambda _config: None)
     destination_rows: dict[tuple[Any, ...], dict[str, Any]] = {}
     write_calls = 0

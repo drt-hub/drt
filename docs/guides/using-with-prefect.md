@@ -8,6 +8,7 @@ Run drt syncs as Prefect tasks. No extra package needed — drt's Prefect integr
 from prefect import flow
 from drt.integrations.prefect import drt_sync_task
 
+
 @flow
 def reverse_etl_flow():
     drt_sync_task(
@@ -30,6 +31,7 @@ from prefect import flow, task
 from drt.integrations.prefect import run_drt_sync
 
 sync_users = task(run_drt_sync, name="sync-users", retries=3)
+
 
 @flow(name="reverse-etl")
 def my_flow():
@@ -76,3 +78,22 @@ pip install drt-core prefect
 ```
 
 No extra `drt-core[prefect]` extra is needed — the integration is pure Python and only imports Prefect at runtime.
+
+## Owner opt-in for SQL hooks and realtime AI
+
+Both features remain refused by default. An owner can approve them explicitly
+in flow code; they are not read from sync YAML:
+
+```python
+drt_sync_task(
+    sync_name="sync_users",
+    project_dir="/path/to/drt-project",
+    allow_hooks=True,
+    allow_ai_execution=True,
+)
+```
+
+The same keyword arguments are available on `run_drt_sync()` when applying
+your own `@task` decorator. Dry-runs never execute hooks or generate AI output,
+and results expose only safe counts/statuses and hook outcome metadata.
+`claude_code` remains refused outside `drt run`.

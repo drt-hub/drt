@@ -8,9 +8,8 @@
 
 | Destination | Coverage note |
 |---|---|
-| `clickhouse` | Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed mirror and replace configurations are rejected. |
+| `clickhouse` | Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed mirror and replace configurations are rejected. Keyed dry-run reads are not supported; the diff falls back to a full-table scan. |
 | `databricks` | True keyed target diff. |
-| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, and `upsert`); `replace` and `mirror` are not implemented yet. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
@@ -19,8 +18,9 @@
 
 | Destination | Why |
 |---|---|
-| `bigquery` | Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet. |
-| `sqlserver` | Append-only insert and merge can be planned; replace, mirror, managed DDL, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
+| `bigquery` | Destination `destination.mode: merge` (upsert) can be planned through one read-only, parameterized keyed target query containing at most 1,000 distinct source keys and 10,000 total key parameters. Larger key sets are unavailable before a target query is issued. `sync.mode: mirror` and `replace` remain unavailable. NULL keys, duplicate source upsert-key tuples, duplicate target keys, non-default STRING key collations, unknown collation metadata, and key types that do not compare exactly fail closed. The read uses a fixed `maximum_bytes_billed` limit of 1 GiB (1,073,741,824 bytes); a BigQuery rejection for exceeding it is unavailable with that limit named. These preview reads are query jobs and can incur BigQuery bytes-scanned charges; fake-client tests only, not verified against live BigQuery. |
+| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, `upsert`, `replace`, and destination-strategy `mirror`); managed CREATE/ALTER DDL is previewed without execution. Replace previews show the full rebuild's physical delete set; a plan without destination.upsert_key is unavailable rather than guessed. |
+| `sqlserver` | Append-only insert and merge can be planned; managed-table CREATE/ALTER statements are previewed without execution. Truncate replace, plain-table swap, and runtime mirror are supported, but mirror is not a target-read planning capability and swap staging is not represented by target read-back. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
 
 ## Planned through bounded API reads
 
@@ -59,6 +59,7 @@ _None._
 | `meta_conversions` | Event/message sink: there is no stored target state to diff. |
 | `mixpanel` | Events and user/people profiles are written through an API that drt cannot read back by key, so there is no plan. |
 | `parquet` | Writes whole files or objects; there are no keyed target rows to diff. |
+| `redshift` | Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run read-back remain refused because the destination has no target-read capability. |
 | `rest_api` | Generic HTTP endpoint: drt has no read-back contract for it. |
 | `s3` | Writes whole files or objects; there are no keyed target rows to diff. |
 | `sendgrid` | Event/message sink: there is no stored target state to diff. |

@@ -1,6 +1,6 @@
 # ADR 0026 — DuckDB and MotherDuck destination
 
-- **Status:** Accepted 2026-12-14 (owner approved; implemented through PR 4)
+- **Status:** Accepted 2026-12-14 (owner approved; local DuckDB destination shipped in v1.5.0; MotherDuck remains rejected)
 - **Issue:** TBD
 - **Relates to:** [ADR 0005](0005-state-location-and-write-grants.md) (state
   location and write grants), [ADR 0007](0007-protocol-stability-policy.md)
@@ -9,19 +9,29 @@
   backfill), [ADR 0022](0022-sync-hooks.md) (hook executor capability), and
   [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety).
 
+**Implementation status (2026-12-30):** The local DuckDB destination is shipped
+with `insert`, keyed `merge`, managed tables, read-back, type-fidelity checks,
+staged `sync.mode: replace` with `replace_strategy: truncate`,
+destination-strategy `sync.mode: mirror`, and keyed windowed backfill for
+pre-existing integer/VARCHAR targets. Replace uses a session-local staging table
+and one final target `DELETE` + `INSERT` transaction; mirror upserts observed
+keys and deletes absent keys only after a complete, successful run. The target
+relation is never dropped or renamed. Tracked/diff mirror, mirror scope, hooks,
+non-default `match_policy`, and MotherDuck remain unsupported.
+
 ## Context
 
 ### What this repository supports today
 
-DuckDB is currently a source connector, not a destination. `DuckDBSource`
+DuckDB is a source connector and a local-file destination. `DuckDBSource`
 asserts `DuckDBProfile`, imports the optional `duckdb` driver lazily, connects to
 `config.database`, streams with `fetchmany(config.fetch_size)`, and closes its
 connection in `finally` (`drt/sources/duckdb.py:23-63`). The profile is only
 `type`, `database` and `fetch_size`, with `database` documented as a local path
 or `:memory:` (`drt/config/profiles.py:72-80`). The built-in registry registers
-`duckdb` only in its source table (`drt/connectors/registry.py:436-458`); the
-destination table has BigQuery, Snowflake and Databricks but no DuckDB entry
-(`drt/connectors/registry.py:357-434`).
+`duckdb` in both source and destination tables. The destination supports
+transactional append/keyed writes and local managed CREATE/ALTER DDL; MotherDuck
+remains unverified and rejected.
 
 The source-side path already leaves room for MotherDuck, but this is not a
 verified MotherDuck integration. `credentials.py` treats `md:` and
@@ -66,9 +76,9 @@ finalization; dialect-specific connection, quoting and write SQL intentionally
 remain in subclasses (`drt/destinations/sql_base.py:1-19`, `:142-185`). Shared
 SQL helpers provide identifier quoting, mirror guards and query-tag comments
 (`drt/destinations/sql_utils.py:16-42`, `:90-199`, `:202-284`). DuckDB should
-reuse these seams, but it must not inherit `ModeCapable` or managed-table
-support from a base class until every declared hook is implemented and proven
-against a real DuckDB connection. The destination guide makes this explicit:
+reuse these seams, but it must not inherit `ModeCapable` or unrelated SQL-base
+orchestration. DuckDB implements the additive managed-table capability on its
+concrete class and proves it against real DuckDB files. The destination guide makes this explicit:
 advanced modes must be declared on the concrete class, and SQL validity needs
 real database tests rather than only mocks (`docs/guides/building-a-destination.md:199-245`).
 
@@ -239,17 +249,17 @@ and Databricks. The engine's `sync.mode` remains the existing `full`,
   constraint. Do not use `MERGE` in the first implementation unless a
   compatibility test proves it is needed; `ON CONFLICT` keeps the local and
   remote path closer to one tested SQL shape. Composite keys are supported.
-- `sync.mode: replace` is supported only after a real DuckDB test proves the
-  chosen `replace_strategy` semantics. The first slice should support
-  `replace_strategy: truncate` with one explicit transaction and should not
-  advertise atomic swap until DuckDB rename/DDL behavior is verified.
-- `sync.mode: mirror` is supported with a required `upsert_key`. It upserts
-  observed rows and deletes absent keys in finalization. The destination
-  strategy and tracked strategy should be implemented with a per-sync temporary
-  key relation; `mirror.strategy: diff` may consume the engine's exact removed
-  keys when the source provides `SnapshotDiffSource`. An empty source must not
-  delete the target, matching `BaseSqlDestination`'s existing safety state
-  (`drt/destinations/sql_base.py:145-158`).
+- `sync.mode: replace` uses `replace_strategy: truncate` only. DuckDB stages
+  source rows in a temporary table tied to the writer connection, and
+  `finalize_sync` performs one explicit transaction that deletes and reinserts
+  into the existing target relation. The target's constraints, types, defaults,
+  indexes, and dependent views therefore survive. The engine calls finalization
+  only after complete extraction; reset/connection close discards abandoned
+  staging. `replace_strategy: swap` is refused because this implementation never
+  renames the target.
+- `sync.mode: mirror` remains unsupported. It is refused rather than treated as
+  a keyed merge, because DuckDB has no implemented safe delete-finalization
+  contract for this destination slice.
 - `sync.write_policy: fill_empty` is not declared initially. Add it only after
   DuckDB type-aware tests prove NULL/empty-string behavior for scalar and JSON
   columns; otherwise reject it rather than silently overwriting values.
@@ -320,7 +330,7 @@ validated against the installed DuckDB driver:
 | Source value family | Proposed DuckDB type | Rule |
 |---|---|---|
 | bool | `BOOLEAN` | Never treat `bool` as an integer. |
-| int | `BIGINT` | Detect overflow before binding or require an explicit contract. |
+| int | `BIGINT` / `HUGEINT` | Infer from every row; detect overflow before binding. |
 | float | `DOUBLE` | Preserve NULL; do not stringify. |
 | `Decimal` | `DECIMAL` with a verified precision/scale policy | Refuse lossy inference. |
 | date/datetime | `DATE` / `TIMESTAMP` | Normalize aware datetimes as the engine already does for state. |
@@ -354,12 +364,15 @@ the existing distinct mirror-delete labels described in
 ### 7. Declare backfill only for keyed merge
 
 Implement `WindowedBackfillCapable` only for `mode: merge` with a non-empty,
-validated `upsert_key` and a proven target uniqueness contract. Its reason for
-`mode: insert` is append-only replay risk. The key-equality contract must be
-added to ADR 0021's destination table and to the backfill capability tests,
-including DuckDB's case/NULL/type rules. `PendingFlushCapable` is not needed:
-DuckDB writes are synchronous once the driver call returns, subject to the
-delivery-unknown caveat at a connection/commit failure.
+validated `upsert_key` and a pre-existing exact PRIMARY KEY/UNIQUE constraint
+whose key columns are NOT NULL and have integer/VARCHAR target types. Its
+reason for `mode: insert` is append-only replay risk. Managed-table creation is
+rejected for backfill because the target proof must complete before extraction.
+The key-equality contract is recorded in ADR 0021 and covered by the backfill
+allowlist tests plus real DuckDB target-preflight and replay tests.
+`PendingFlushCapable` is not needed: DuckDB writes are synchronous once the
+driver call returns, subject to the delivery-unknown caveat at a
+connection/commit failure.
 
 This does not make `sync.backfill` generally available today. ADR 0021 is
 accepted but its execution slices are still evolving; the new destination joins
@@ -409,18 +422,24 @@ smoke” means a checked-in real-I/O smoke, not a mock or a unit test.
 
 | Connector | Source / destination | Modes | Diff | Warehouse state backend | Windowed backfill | Hooks | Query tags | Live smoke / references |
 |---|---|---|---|---|---|---|---|---|
-| BigQuery | Source + destination (`registry.py:438-440`, `:422-425`) | Destination `insert|merge`; `replace|mirror` (`bigquery.py:1-26`, `:910-912`) | Source snapshot diff; destination plan **partial** (`sources/bigquery.py:374-510`, `plan_coverage.py:80-84`) | Yes: state/history/DLQ; no ledger/audit (`state/factory.py:191-203`) | Yes, keyed merge only (`tests/unit/test_backfill_destinations.py:29-47`) | Source hooks deferred: BigQuery job timeout/cancellation semantics need a separate design; destination hook excluded until executor/read-back work (`0022:227-232`) | Native BigQuery labels plus SQL comment (`bigquery.py:918-925`) | `tests/integration/dwh/test_bigquery_*_smoke.py`; gated in `tests/integration/dwh/README.md:1-21` |
+| BigQuery | Source + destination (`registry.py:438-440`, `:422-425`) | Destination `insert|merge`; `replace|mirror` (`bigquery.py:1-26`, `:910-912`) | Source snapshot diff; destination plan **partial** (`sources/bigquery.py:374-510`, `plan_coverage.py:80-84`) | Yes: state/history/DLQ; no ledger/audit (`state/factory.py:191-203`) | Yes, keyed merge only (`tests/unit/test_backfill_destinations.py:29-47`) | Source `pre_extract` hooks supported with server-side job timeout, client cancellation, and terminal-state confirmation; destination hook excluded until executor/read-back work (`0022:14-23`) | Native BigQuery labels plus SQL comment (`bigquery.py:918-925`) | `tests/integration/dwh/test_bigquery_*_smoke.py`; gated in `tests/integration/dwh/README.md:1-21` |
 | Snowflake | Source + destination | Destination `insert|merge`; `replace|mirror` (`config/destinations_sql.py:23-50`, `snowflake.py:528-530`) | Source snapshot diff; destination plan available (`sources/snowflake.py:413-583`, `plan_coverage.py:77-79`) | Yes; no ledger/audit (`state/factory.py:165-177`) | Yes, keyed merge only | Source + destination hook candidate in ADR 0022 (`0022:227-249`) | Native `QUERY_TAG` plus SQL comment (`sources/snowflake.py:227-246`, `sql_utils.py:202-268`) | `tests/integration/dwh/test_snowflake_*_smoke.py` |
 | Databricks | Source + destination | Destination `insert|merge`; `replace|mirror` (`config/destinations_sql.py:105-145`, `databricks.py:772-778`) | Source snapshot diff; destination plan available (`sources/databricks.py:433-619`, `plan_coverage.py:77-79`) | Yes; no ledger/audit (`state/factory.py:178-190`) | Yes, keyed merge only | Source + destination hook candidate in ADR 0022 | Native `query_tags` plus SQL comment (`sources/databricks.py:237-263`, `sql_utils.py:202-268`) | `tests/integration/dwh/test_databricks_*_smoke.py` |
 | PostgreSQL | Source + destination | Keyed upsert; `replace|mirror` (`postgres.py:146-160`, `:528-530`) | Source snapshot diff; destination plan available and managed DDL preview | Yes, including ledger/audit (`state/factory.py:141-164`) | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; no native tag in source (`sources/postgres.py:203-204`) | `tests/integration/local_sql/*`; warehouse state and ledger smokes |
 | MySQL | Source + destination | Keyed upsert; `replace|mirror` (`mysql.py:106-117`, `:590`) | No source snapshot diff; destination plan available | No warehouse state backend in factory | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; source tags unused (`sources/mysql.py:118-118`) | Local SQL smoke suite, including managed/match policy |
 | ClickHouse | Source + destination | `replace|mirror` (`clickhouse.py:92-92`) | No source snapshot diff; destination plan available; mirror diff supported | No warehouse state backend in factory | No destination backfill declaration | Source + destination hook candidate in ADR 0022 | SQL comment via `tag_query`; source tags unused (`sources/clickhouse.py:104-115`) | `tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py` |
-| DuckDB (local destination PR 4) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; no replace/mirror yet | No source snapshot diff; destination plan available through read-only keyed target rows (`destinations/query.py`, `engine/plan_coverage.py`) | No | Source extraction can participate in backfill query shape; destination backfill not declared | Source hook candidate in ADR 0022; no destination hook | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb.py`, `tests/integration/test_duckdb_e2e.py`, `tests/integration/test_duckdb_destination.py` |
+| DuckDB (local destination managed-table slice) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; staged `replace` with `truncate`; destination-strategy `mirror`; no tracked/diff mirror or scope | No source snapshot diff; destination plan available through read-only keyed target rows, physical replace-delete preview, and managed DDL preview (`destinations/query.py`, `engine/plan_coverage.py`) | No | Yes, keyed merge only; existing exact key constraint and integer/VARCHAR target types required | Source hook candidate in ADR 0022; no destination hook | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb_destination_config.py`, `tests/integration/test_duckdb_destination.py` |
 | SQLite | Source only (`sqlite.py:23-75`; registry source table) | None | No source snapshot diff; no destination plan | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only | Unit/source tests; no warehouse smoke |
 | Redshift | Source only (`redshift.py:30-144`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in Redshift live smoke |
 | SQL Server | Source only (`sqlserver.py:26-124`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in SQL Server live smoke |
 | Delta Lake | Source only (`deltalake.py:33-91`; registry source table) | No snapshot diff; ephemeral DuckDB/Arrow query | No destination | No | Source query shape support | Explicitly rejected for hooks because an external session cannot see the registered Arrow object (`0022:110-117`, `:227-232`) | SQL comment only | Source unit tests; no writer smoke |
 | Iceberg | Source only (`iceberg.py:42-84`; registry source table) | No snapshot diff; ephemeral DuckDB/Arrow query | No destination | No | Source query shape support | Explicitly rejected for hooks for the same ephemeral-registration reason | SQL comment only | Source unit tests; no writer smoke |
+
+**Implementation status (2026-12-30):** This table is a historical baseline.
+SQL Server is now also registered as a destination with `insert`, keyed
+`merge`, managed tables, and truncate replacement. DuckDB now also has staged
+truncate replacement and keyed local windowed backfill; the row above records
+its current local-file limits.
 
 The proposed DuckDB destination targets the BigQuery/Snowflake/Databricks
 destination tier where local semantics make it sensible: insert/merge,
@@ -607,6 +626,10 @@ Recommended order after DuckDB destination parity:
    registration is not a write contract.
 5. **Iceberg writer** — follow Delta only after commit, catalog, object-store,
    schema-evolution and concurrent-writer semantics are designed and live-tested.
+
+**Implementation status (2026-12-23):** This candidate list predates the v1.5.0
+SQL Server destination. SQL Server is no longer a destination candidate here;
+the remaining candidates are historical follow-ups.
 
 This order prioritizes reuse of existing driver boundaries and evidence. It does
 not promise that every candidate should become a destination; Athena and

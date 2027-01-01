@@ -199,7 +199,7 @@ No breaking changes — drop-in upgrade from v0.9.1.
 
 Released as **v1.0.0** on 2026-09-22. See [CHANGELOG.md](CHANGELOG.md#100---2026-09-22) and the [GitHub Release](https://github.com/drt-hub/drt/releases/tag/v1.0.0) for the full feature list.
 
-**Theme: Protocol freeze, semver guarantee, public launch — plus a deliberately bounded hardening pass so "stable" isn't just a version number.** The Source/Destination/StateManager interfaces are now frozen (#304); a breaking signature change requires a MAJOR version going forward, with deprecated methods staying for at least two minor releases first. `docs/migration/v0.x-to-v1.0.md` (#305) explains what that actually changes for connector/plugin authors (nothing for everyone else — every release since v0.4.0 has been a drop-in upgrade, and v1.0 is no exception). `VERSIONING.md`'s deprecation policy (#431) backs the freeze with a real mechanism, not just a promise. `pyproject.toml`'s trove classifier moves to `Development Status :: 5 - Production/Stable` (#1019) — deliberately held until this exact release cut, since unlike the freeze's own two-stage rollout, a classifier is a live, binary claim with no "documented but not yet binding" middle state.
+**Theme: Protocol freeze, semver guarantee, public launch — plus a deliberately bounded hardening pass so "stable" isn't just a version number.** The Source/Destination/StateManager interfaces are now frozen (#304); a breaking signature change requires a MAJOR version going forward, with deprecated methods staying for at least two minor releases first. `docs/migration/v0.x-to-v1.0.md` (#305) explains what that actually changes for connector/plugin authors (nothing for everyone else — every release since v0.4.0 has been a drop-in upgrade, and v1.0 is no exception). `VERSIONING.md`'s deprecation policy (#431) backs the freeze with a real mechanism, not just a promise. `pyproject.toml`'s trove classifier moves to `Development Status :: 5 - Production/Stable` (#1019) — deliberately held until this exact release cut, since unlike the freeze's own two-stage rollout, a classifier is a live, binary claim with no "documented but not yet binding" middle state. `integrations/dagster-drt` stays at `3 - Alpha`: it is versioned separately and has not earned the same claim yet.
 
 **Hardening pass (added 2026-09-17, see decision note below) — all six closed:** #1157 (`google_ads.cloud_project_id`, opt-in Cloud-project identity for correct rate-limit quota scoping under Google's new access model); #903 (`drt serve --auth oidc`, OIDC JWT verification for the Pub/Sub push leg via `drt-core[serve-oidc]`, five Codex review rounds — see CHANGELOG); #1075 (`klaviyo.backfill`, suppresses live flow triggers during historical event replay, also bumped the connector's default API revision to `2026-07-15`); #778 (`target/drt/run_results.json`, a durable per-invocation run artifact — seven Codex review rounds, the last of which replaced an increasingly-patched redaction regex with a structural fix once the regex proved to have no fixed point; see CHANGELOG for the full arc); #1134 (six destinations deriving write columns from `records[0]` alone — five of six fixed pre-dating this pass, `file.py` determined not a bug, BigQuery's leg stays genuinely blocked on #1137's MERGE-NULL-clobber wall, tracked there); #1147 (`drt retry --limit`'s silent-duplicate-drop hazard — the hazard itself fixed, a narrower `updates`-cross-contamination residual left open/unmilestoned pending a future `DlqBackend` Protocol change). **Two more real bugs surfaced and fixed during this pass's own verification work, neither part of the original six**: `dwh-smoke`'s Databricks leg had gone dark for 12 days (#1149, a Databricks workspace identity-verification gate, invisible because the workflow swallowed the API's actual error) and, once restored, immediately caught a genuinely pre-existing bug — Databricks' warehouse-backed DLQ (#1108) had been unable to write at all since it shipped, due to a `MERGE` grammar restriction on column-alias lists. Both fixed and verified live against a real warehouse before merging (see CHANGELOG).
 
@@ -295,7 +295,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 ---
 
-## v1.4 — Safe retries and backfill (in progress)
+## v1.4 — Safe retries and backfill ✅ Shipped 2026-12-04
 
 **Theme: make replays and long backfills safe before widening what drt can reach.** The original "Breadth" candidate list was re-scoped on 2026-12-03: what actually landed on `main` since v1.3.3 is the reliability work, so v1.4 is named for it and cut from what is on `main`. Items that need a live vendor account, are feedback-gated, or are not finished move to v1.5.
 
@@ -306,29 +306,82 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 | orchestration | [#425](https://github.com/drt-hub/drt/issues/425), [#426](https://github.com/drt-hub/drt/issues/426) | **Decided** ([ADR 0025](docs/adr/0025-fanout-and-sync-dependencies.md)): no `destinations:` list and no core dependency scheduling; fan-out guide shipped. |
 | destinations | [#1180](https://github.com/drt-hub/drt/issues/1180) | Kafka destination — merged. |
 | destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` (`update_only` / `create_only`) — merged. |
-| destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — in review (behaviour change). |
+| destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — done on `main`; verified with HTTP mocks only, with no live Zendesk account available. |
 | destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals (#1183) move to v1.5. |
 | ecosystem | [#1372](https://github.com/drt-hub/drt/issues/1372) | dagster-drt resolves `secrets.toml` from the drt project at every boundary — done. |
 
-**Moved to v1.5:** [#764](https://github.com/drt-hub/drt/issues/764) SQL hooks ([ADR 0022](docs/adr/0022-sync-hooks.md); the config-only first PR is held until after the v1.4 tag so a release never accepts hook config that does not run), [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account), [#471](https://github.com/drt-hub/drt/issues/471) (feedback-gated), [#1183](https://github.com/drt-hub/drt/issues/1183).
+**Moved to later work:** [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account), [#1183](https://github.com/drt-hub/drt/issues/1183) (Pipedrive organizations/deals).
+
+Released as **v1.4.0** on 2026-12-04. See [CHANGELOG.md](CHANGELOG.md#140---2026-12-04) for the release record. The v1.4.x patch releases followed on the same release line; later work is grouped under v1.5.
 
 ---
 
-## v1.5 — Warehouse parity, second wave and the `ai:` step (candidate)
+## v1.5 — Completion wave and small follow-ups ✅ Shipped 2026-12-31
 
-**Theme: bring the remaining warehouses to the BigQuery/Snowflake/Databricks tier, add the first AI enrichment step, and finish the first part of SQL hooks.** Tracking issue: [#1404](https://github.com/drt-hub/drt/issues/1404). Capability baselines: [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md), [ADR 0027](docs/adr/0027-sql-server-destination.md), [ADR 0028](docs/adr/0028-ai-enrichment-step.md).
+**Theme: finish the work already merged on `main`, then land small observability and AI-output follow-ups.** The detailed feature list is in [CHANGELOG.md](CHANGELOG.md#150---2026-12-31); this section is the release grouping, not a second changelog.
 
-**Release approach (decided 2026-12-08):** v1.5 ships the core below as soon as it is reviewed and verified. Everything under "Follow-ups" is released afterwards as small v1.5.x releases, each cut when its slice is done, instead of holding v1.5 for it.
+Released as **v1.5.0** on 2026-12-31. See [CHANGELOG.md](CHANGELOG.md#150---2026-12-31) for the release record. It includes the warehouse/destination parity, SQL hooks and observability, retry and state-safety work, AI providers and batch recovery, and the run-level narrative configuration/snapshot/chunk-reduce seams. The narrative seams are not real narrative execution: configured narratives still fail closed before source/provider work.
 
-| Area | v1.5 scope |
+The release still carries the existing evidence caveats. Live AI and warehouse smokes that need owner credentials/accounts are not claims of completion; the v1.4 windowed-backfill live smoke remains outstanding, and the Databricks dwh-smoke leg remains blocked by the inactive workspace. Redshift and BigQuery read-back coverage also retain their changelog caveats where tests are fake-client or PostgreSQL-compatible rather than live-cloud verification.
+
+**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)** and records of live checks with the version and date they were run. The AI-output and docs items included in the v1.5.1 release PR are grouped below.
+
+**Priority after v1.5.1:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors.
+
+## v1.5.1 — AI output and docs pass ✅ Shipped 2027-01-01
+
+Released as **v1.5.1** on 2027-01-01. See [CHANGELOG.md](CHANGELOG.md#151---2027-01-01) for the release record.
+
+| Area | Status / scope |
 |---|---|
-| ai | `ai:` step phase 1 ([#1406](https://github.com/drt-hub/drt/issues/1406)): `anthropic` provider, realtime, structured outputs, cost guards, `skip_unchanged`, dry-run prompt rendering |
-| destinations | DuckDB destination, local file, insert and keyed merge ([#1400](https://github.com/drt-hub/drt/issues/1400)); MotherDuck URIs stay rejected |
-| destinations | ClickHouse `manage_table` / `on_schema_change` ([#760](https://github.com/drt-hub/drt/issues/760)), including the v1.5.x `ignore` follow-up tracked in [#1404](https://github.com/drt-hub/drt/issues/1404) |
-| destinations | SQL Server destination, narrowed to insert, keyed merge and first-batch replace ([#1401](https://github.com/drt-hub/drt/issues/1401)) |
-| engine | SQL hooks, [ADR 0022](docs/adr/0022-sync-hooks.md) PRs 2-4: source `pre_extract`, destination `post_load`, shared invocation runner and run-level hooks ([#764](https://github.com/drt-hub/drt/issues/764)) |
+| AI output | **#1548** — `sync.ai.output_columns` maps validated top-level model properties to dedicated destination columns; `include_ai` can omit the nested object. |
+| AI delivery policy | **#1550 / #1555** — exact `sync.ai.deliver_if` filtering counts skipped rows; realtime `on_failure: deliver_without_ai` can deliver degraded rows only through the supported template destinations and reports its counter. |
+| AI provenance | **#1577 / #1572** — `metadata_columns.ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at` record per-row provenance; legacy cache entries without provenance write `null`. |
+| AI operator workflow | **#1551 / #1559 / #1578 / #1584 / #1583** — `drt ai-preview` previews up to 20 realtime rows without destination writes; `drt ai-compare` compares prompt versions against labelled examples; AI cache read/write failures are non-fatal and produce bounded warnings. |
+| MCP | **#1564 / #1569** — `drt_run_sync` documents and returns AI filter/degraded-delivery counters, including counters preserved in partial-failure responses. |
+| Docs / skills | **#1575 / #1576 / #1582** — AI first-run quickstart, warehouse approval recipe, LLM references, AI/metadata guides, and the paired `drt-create-sync` / `drt-review-sync` skills and commands are current. |
+| Test evidence | **#1579** — the live-smoke assertion now specifically checks truncation; this release PR does not claim a live BigQuery run or Gemini verification. |
 
-**Follow-ups, released as v1.5.x:** `ai:` phase 2 and 3 (more providers each as its own decision, batch mode, server tools); SQL hooks PRs 5-7 (apply and exact replay, safe observability, smoke coverage); DuckDB managed tables, replace/mirror and plan/diff; SQL Server managed tables, swap and mirror; Redshift destination ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR first); Athena and Delta/Iceberg writers (feasibility decision, [#1403](https://github.com/drt-hub/drt/issues/1403)); MotherDuck live verification (owner decision, no account yet); HubSpot API-based plan reads and human-edit preservation ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237), live account required); `--diff-fields` (feedback-gated).
+The release remains subject to the existing live-service evidence caveats. BigQuery
+was not run for this release work, and Gemini remains unverified. No live-service
+claim is implied by the feature or test entries above.
+
+## v1.6.0 — Review AI output before sending (planned)
+
+**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**). The row-filtering slice **#1550** is delivered on `main` and moved to the planned v1.5.1 release section above.
+
+The remaining v1.6 track is the work below that is not done: run-level AI narrative execution and delivery (the v1.5 planning seams are not execution); Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; the remaining Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
+
+**Unverified-live caveats:** Redshift needs an AWS account and spend cap for a live smoke and otherwise remains "not verified live"; Athena needs a small AWS account; MotherDuck needs a free-tier account/token and owner approval for a short check; HubSpot needs a free developer account. These are evidence requirements, not promises that the work is already shipped.
+
+**Held back on purpose:** content tracing of prompts and model output (conflicts with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and a self-hosted collector); `claude_code` in CI (the operator confirms with their organisation or Anthropic that scripted use of subscription credentials is covered; docs carry a warning until then).
+
+## v1.7.0 — HubSpot depth (planned)
+
+**Theme: do more than upsert properties.** Associations between contacts, companies and deals ([#1556](https://github.com/drt-hub/drt/issues/1556), with a contributor), keeping values a person edited ([#1237](https://github.com/drt-hub/drt/issues/1237)), and reading HubSpot so it can be diffed and planned ([#472](https://github.com/drt-hub/drt/issues/472), [#1305](https://github.com/drt-hub/drt/pull/1305)). Live checks need a free HubSpot developer account. A slice that is ready earlier ships earlier.
+
+**v1.7.x:** read-only web tools for the experimental `claude_code` provider ([#1557](https://github.com/drt-hub/drt/issues/1557)).
+
+**Later, not scheduled: more than one AI step per sync.** Today a sync has a single `sync.ai` step; one call can already return several fields, and two syncs can be run in sequence through a table. A multi-step form (for example, classify every row with a small model, then write text only for the rows that need it with a larger one) needs a design first: cost ceilings, failure handling and caching per step. It is taken up when a concrete use case asks for it.
+
+**Every other open issue, and where it sits (reviewed 2026-12-31 against the current branch).**
+
+| Issue | Where |
+|---|---|
+| [#1420](https://github.com/drt-hub/drt/issues/1420) dwh-smoke Databricks leg skipped, workspace INACTIVE | owner action: reactivate the Databricks workspace; until then Databricks has no live evidence in CI. Tracked with the warehouse-tier completeness bucket |
+| [#1307](https://github.com/drt-hub/drt/issues/1307) retry-safety audit (lost response on a committed create) | policy and the listed destination coverage are on `main`; no v1.5 slot remains for this completed coverage |
+| [#757](https://github.com/drt-hub/drt/issues/757) `match_policy` remaining destinations | DuckDB and SQL Server coverage is on `main`; remaining destinations stay in the warehouse-tier completeness bucket |
+| [#1254](https://github.com/drt-hub/drt/issues/1254) `drt init --from-ossie` | stage A spike merged; later stages unscheduled |
+| [#1183](https://github.com/drt-hub/drt/issues/1183) Pipedrive organizations and deals (persons shipped) | community backlog |
+| [#1181](https://github.com/drt-hub/drt/issues/1181), [#1184](https://github.com/drt-hub/drt/issues/1184), [#1185](https://github.com/drt-hub/drt/issues/1185), [#1186](https://github.com/drt-hub/drt/issues/1186), [#1187](https://github.com/drt-hub/drt/issues/1187) Pub/Sub, MongoDB, Redis, TikTok, LinkedIn destinations | community backlog (help wanted): contribution slots, not scheduled by the maintainer; each needs the usual retry-safety and evidence tier before merge |
+| [#1179](https://github.com/drt-hub/drt/issues/1179) rest_api recipes for long-tail SaaS | community / docs backlog |
+| [#1282](https://github.com/drt-hub/drt/issues/1282) test-infra ideas (fork-gated live tests) | CI-evidence follow-up after the capability matrix landed |
+| [#425](https://github.com/drt-hub/drt/issues/425) fan-out guide | docs backlog (ADR 0025) |
+| [#948](https://github.com/drt-hub/drt/issues/948) state.json layout under remote-backend `--threads` contention | evidence-gated: only if contention is measured |
+| [#808](https://github.com/drt-hub/drt/issues/808) docs-site follow-ups | docs backlog |
+| [#1017](https://github.com/drt-hub/drt/issues/1017) Rust distribution (Nuitka) | parked (ADR 0024) |
+| [#1259](https://github.com/drt-hub/drt/pull/1259), [#1255](https://github.com/drt-hub/drt/issues/1255) trust-layer explorations (canary apply, undo, blame) | exploration epic, draft spike only; not planned for v1.5.x |
+| growth / GTM issues (#75, #115-#117, #121, #284, #289, #294, #306, #375, #378) | tracked outside the engine roadmap (marketing plan) |
 
 **Cost rule:** a connector that is not a priority adds no new cloud spend. Each connector declares an evidence tier (local, cheap live, expensive live) up front; local tiers run on every PR, live tiers need explicit owner approval ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md#test-tiers-and-cost-policy)).
 

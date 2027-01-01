@@ -135,12 +135,18 @@ See [examples/](examples/) for the full collection (Discord, Google
 Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 [docs/connectors/](docs/connectors/) for per-connector reference.
 
-### What's new in v1.5
+### What's new in v1.5 / v1.5.1
 
-- `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the user's Anthropic API key.
+- `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the configured provider credentials.
+- **Start with the [AI step quickstart](docs/guides/ai-step-quickstart.md)** for a local DuckDB source and destination.
+- **Read the [DuckDB Parquet guide](docs/guides/duckdb-parquet.md)** for an offline `read_parquet` example and the current S3 boundary.
 - `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
+- Project `on_run_start` / `on_run_end` hooks run once around a normal `drt run` invocation; dry-runs skip them, and apply runs supported phases only when the entry point owner opts in. Hook templates use project vars and `DRT_VAR_*`, never per-invocation `--vars` / MCP vars.
 - DuckDB is available as a local keyed-merge destination.
 - SQL Server is available as a keyed-merge destination with env-var credentials.
+- v1.5.1 adds `sync.ai.output_columns` / `include_ai`, exact `sync.ai.deliver_if` filtering, and opt-in template-only `deliver_without_ai` handling with bounded result counters.
+- `metadata_columns` can record AI provider/model/template-hash/timestamp provenance; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
+- AI cache failures are non-fatal, `drt_run_sync` preserves delivery counts in partial failures, and the [AI approval recipe](docs/guides/ai-warehouse-approval.md) documents a DuckDB enrichment-and-publish workflow. BigQuery and Gemini are not verified by this release work.
 
 ### Customizing your sync
 
@@ -181,7 +187,7 @@ In the demo above (Docker + pip, no cloud accounts), a CRM table already has an 
 - **Try it:** [`examples/review-demo`](examples/review-demo) — one script, a 60-second walkthrough, with copy-paste prompts for an AI agent (`drt_plan` → human approval → `drt_apply`).
 - **In CI:** `drt deploy github-actions --with-plan` scaffolds a plan comment on the pull request and an apply on merge.
 - **Read the guide:** [plan / apply](docs/guides/plan.md), including what it guarantees and what it does not (it is a guard in front of a normal run, not a transaction; plan needs a destination drt can read back, which today means SQL databases and warehouses).
-- **Declare and protect the schema:** [column contracts](docs/guides/column-contracts.md) (fail before a renamed or retyped model column reaches a destination; derive them from an enforced dbt contract) and opt-in [managed destination tables](docs/guides/managed-destination-tables.md) for PostgreSQL, MySQL, and SQL Server.
+- **Declare and protect the schema:** [column contracts](docs/guides/column-contracts.md) (fail before a renamed or retyped model column reaches a destination; derive them from an enforced dbt contract) and opt-in [managed destination tables](docs/guides/managed-destination-tables.md) for PostgreSQL, MySQL, SQL Server, DuckDB, and ClickHouse.
 - **Exact replay:** `drt plan --include-values --recipient ...` + `drt apply --exact` (CLI only) write exactly the rows an approver staged, through an age-encrypted payload; see [plan / apply](docs/guides/plan.md).
 
 ## CLI Reference
@@ -251,6 +257,10 @@ in an orchestrator.
 
 See the [generated docs site guide](docs/guides/docs-site.md) for the HTML,
 single-object `--inline`, safe-label, run-history and large-catalog modes.
+
+See the generated [destination capability matrix](docs/guides/destination-capability-matrix.md)
+for write modes, read-back, managed tables, hooks, state backends, and test evidence by
+SQL/warehouse destination.
 
 Generate a Mermaid DAG from your local `drt_project.yml` and `syncs/*.yml` files:
 
@@ -417,7 +427,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
-| [SQL Server (upsert)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
+| [SQL Server (insert / merge / replace)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |
@@ -441,7 +451,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Snowflake               | ✅ v0.7   | `pip install drt-core[snowflake]`  | Password (env var)                |
 | Databricks Delta Lake   | ✅ v0.7.9 | `pip install drt-core[databricks]` | Personal Access Token (env var)   |
 | BigQuery                | ✅ v0.8   | `pip install drt-core[bigquery]`   | ADC / Service Account keyfile     |
-| DuckDB (local destination) | ✅ v1.5 | `pip install drt-core[duckdb]` | Local file path; pre-created table |
+| DuckDB (local destination) | ✅ v1.5 | `pip install drt-core[duckdb]` | Local file path; managed or pre-created table |
 
 </details>
 
@@ -481,8 +491,9 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | **v1.0.0** ✅        | **Stable Release** — Source/Destination/StateManager Protocol freeze (semver-guaranteed) · migration guide for connector/plugin authors · `Development Status :: 5 - Production/Stable` · hardening pass: `drt serve --auth oidc`, `klaviyo.backfill`, `target/drt/run_results.json` run artifact, `google_ads.cloud_project_id`, DLQ/destination-batch correctness fixes |
 | **v1.1.0** ✅        | **Warehouse parity** — managed tables · warehouse-backed state/history/DLQ · diff-based incremental · `replace`/`mirror` and `mirror.strategy: diff` across Snowflake, Databricks and BigQuery |
 | **v1.2.0** ✅        | **Reviewable syncs** — `drt plan` / `drt apply` (a saved, redacted change set; apply only if the world still matches) · change guards (`max_deletes` / `max_delete_pct`) at plan, apply and run on every mirror/replace destination · `write_policy: fill_empty` · CI PR review loop (`deploy github-actions --with-plan`) · MCP `drt_plan` / `drt_apply` with human approval · `drt init --from-ossie` · Amazon SQS destination |
+| **v1.5.1** ✅        | **AI output and docs pass** — `sync.ai.output_columns` · exact `deliver_if` filtering · opt-in `deliver_without_ai` for supported template destinations · AI provenance metadata columns · `drt ai-preview` · CLI-only `drt ai-compare` · non-fatal AI cache read/write warnings · MCP partial-delivery counters · AI first-run quickstart · warehouse approval recipe |
 
-**Next:** [v1.3 Depth and durability](ROADMAP.md#v13--depth-and-durability) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
+**Next:** [v1.6.0 — review AI output before sending](ROADMAP.md#v160--review-ai-output-before-sending-planned) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
 
 ---
 
@@ -498,9 +509,11 @@ pip install dagster-drt
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource
 
+
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],

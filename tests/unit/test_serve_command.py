@@ -252,3 +252,46 @@ def test_serve_rejects_zero_tolerance(monkeypatch: pytest.MonkeyPatch) -> None:
         ["serve", "--auth", "hmac", "--hmac-scheme", "stripe", "--hmac-tolerance", "0"],
     )
     assert result.exit_code != 0
+
+
+# ---------------------------------------------------------------------------
+# Owner opt-ins: the start-up flags must reach the runner, and only when given
+
+_OPT_INS = [
+    ([], False, False),
+    (["--allow-hooks"], True, False),
+    (["--allow-ai-execution"], False, True),
+]
+
+
+@pytest.mark.parametrize(("flags", "hooks", "ai"), _OPT_INS)
+def test_serve_flags_reach_every_run(
+    fake_http_server: type[_FakeHTTPServer],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    hooks: bool,
+    ai: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DRT_WEBHOOK_TOKEN", raising=False)
+    with (
+        mock.patch("drt.cli.server.SyncScheduler") as scheduler,
+        mock.patch("drt.integrations._runner.run_served_sync", return_value={}) as run,
+    ):
+        result = runner.invoke(app, ["serve", "--port", "0", *flags])
+        assert result.exit_code == 0, result.output
+        run_one = scheduler.call_args.args[0]
+        run_one("users", True)
+    assert run.call_args.kwargs["allow_hooks"] is hooks
+    assert run.call_args.kwargs["allow_ai_execution"] is ai
+
+
+@pytest.mark.parametrize(("flags", "hooks", "ai"), _OPT_INS)
+def test_mcp_flags_reach_the_server(flags: list[str], hooks: bool, ai: bool) -> None:
+    pytest.importorskip("fastmcp")
+    with mock.patch("drt.mcp.server.create_server") as create:
+        result = runner.invoke(app, ["mcp", "run", *flags])
+    assert result.exit_code == 0, result.output
+    assert create.call_args.kwargs == {"allow_hooks": hooks, "allow_ai_execution": ai}
+    create.return_value.run.assert_called_once_with()

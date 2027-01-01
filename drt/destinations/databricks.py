@@ -6,8 +6,9 @@ Supports:
 - MERGE (upsert via Delta Lake's native ``MERGE INTO``, ``config.mode: merge``)
 - ``sync.mode: replace`` (#643) — full table replace, two strategies:
   - ``replace_strategy: truncate`` (default) — ``TRUNCATE`` (once) then INSERT.
-  - ``replace_strategy: swap`` — stage into a shadow ``<table>__drt_swap``
-    (``CREATE OR REPLACE TABLE ... AS SELECT * ... WHERE 1=0``), then an
+  - ``replace_strategy: swap`` — stage into a per-run shadow
+    ``<table>__drt_swap_<16 hex>``
+    (``CREATE TABLE ... AS SELECT * ... WHERE 1=0``), then an
     atomic ``INSERT OVERWRITE <target> SELECT * FROM <shadow>`` in
     :meth:`finalize_sync`. Delta has no ``ALTER TABLE ... SWAP WITH``;
     ``INSERT OVERWRITE`` is atomic via snapshot isolation and preserves the
@@ -49,21 +50,83 @@ Example sync YAML:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import logging
 import re
+import uuid
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import (
+    HookSqlValidationError,
+    validate_databricks_hook_sql_shape,
+    validate_hook_sql_shape,
+)
 from drt.config.models import DatabricksDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import record_row_error
 from drt.destinations.sql_base import BaseSqlDestination, _union_columns
 from drt.destinations.sql_utils import check_mirror_supported, tagged_cursor
 from drt.engine.guards import GuardTripped, run_cleanup_preserving_guard, verify_committed_delete
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
+from drt.sources.hooks import dbapi_hook_executor, safe_error_code
 
 _SWAP_SUFFIX = "__drt_swap"
+_SWAP_RUN_SUFFIX = "__drt_swap_"
+_SWAP_TOKEN_LENGTH = 16
+_MAX_IDENTIFIER_LENGTH = 255
+MAX_SWAP_SHADOWS = 3
+logger = logging.getLogger(__name__)
 _ALLOW_COLUMN_DEFAULTS = "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')"
+
+
+def _is_databricks_statement_timeout(exc: BaseException) -> bool:
+    """Recognize Databricks SQL's server-side statement timeout outcome."""
+    values = {getattr(exc, name, None) for name in ("error_code", "sqlstate", "sql_state")}
+    context = getattr(exc, "context", None)
+    if isinstance(context, Mapping):
+        values.update(context.get(name) for name in ("error-code", "error_code", "sqlstate"))
+    return (
+        any(value in {"QUERY_EXECUTION_TIMEOUT_EXCEEDED", "HYT00", "57014"} for value in values)
+        or "timeout" in type(exc).__name__.casefold()
+    )
+
+
+def _is_databricks_connection_loss(exc: BaseException) -> bool:
+    """Recognize transport/service failures whose DML delivery is ambiguous."""
+    if _is_databricks_statement_timeout(exc):
+        return False
+    try:
+        dbsql_exc: Any = getattr(importlib.import_module("databricks.sql"), "exc", None)
+    except ImportError:
+        dbsql_exc = None
+    driver_classes = tuple(
+        cls
+        for cls in (
+            getattr(dbsql_exc, "OperationalError", None) if dbsql_exc else None,
+            getattr(dbsql_exc, "RequestError", None) if dbsql_exc else None,
+            getattr(dbsql_exc, "InterfaceError", None) if dbsql_exc else None,
+        )
+        if isinstance(cls, type)
+    )
+    if driver_classes and isinstance(exc, driver_classes):
+        return True
+    if type(exc).__name__.casefold() in {
+        "operationalerror",
+        "requesterror",
+        "interfaceerror",
+        "connectionerror",
+    }:
+        return True
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "sql_state", None)
+    return isinstance(sqlstate, str) and sqlstate.startswith("08")
+
+
+class _DatabricksHookStatementNotAllowed(Exception):
+    """Marker for a hook outside Databricks' single-DML safety contract."""
 
 
 def _value_expressions(
@@ -214,6 +277,9 @@ class DatabricksDestination(BaseSqlDestination):
         # Databricks-only first-run fall-through: target table doesn't exist
         # yet, so replace-swap writes straight to it and skips the swap.
         self._swap_direct_write: bool = False
+        self._swap_shadow: str | None = None
+        self._swap_delivery_unknown: bool = False
+        self._swap_shadow_for_reset: str | None = None
 
         # Databricks-only STRUCT/ARRAY/MAP column -> full type DDL cache.
         self._ddl_cache: dict[str, dict[str, str] | None] = {}
@@ -449,14 +515,22 @@ class DatabricksDestination(BaseSqlDestination):
         table_fq = f"{config.catalog}.{config.schema_}.{table}"
         category_map = self._resolve_schema(config)
         ddls = self._resolve_ddls(config)
-        shadow_fq = f"{table_fq}{_SWAP_SUFFIX}"
+        if not self._swap_shadow_created and not self._swap_direct_write:
+            self._swap_shadow = self._new_swap_shadow_name(table_fq)
+        shadow_fq = self._swap_shadow
 
         if not self._swap_shadow_created and not self._swap_direct_write:
             if self._target_exists(cur, config):
-                cur.execute(
-                    f"CREATE OR REPLACE TABLE {shadow_fq} {_ALLOW_COLUMN_DEFAULTS} "
-                    f"AS SELECT * FROM {table_fq} WHERE 1=0"
-                )
+                assert shadow_fq is not None
+                self._refuse_leftover_shadows(cur, config, table)
+                try:
+                    cur.execute(
+                        f"CREATE TABLE {shadow_fq} {_ALLOW_COLUMN_DEFAULTS} "
+                        f"AS SELECT * FROM {table_fq} WHERE 1=0"
+                    )
+                except Exception:
+                    self._drop_abandoned_shadow(config, shadow_fq)
+                    raise
                 self._swap_shadow_created = True
                 self._swap_table = table_fq
             else:
@@ -464,6 +538,7 @@ class DatabricksDestination(BaseSqlDestination):
                 self._swap_direct_write = True
 
         write_fq = table_fq if self._swap_direct_write else shadow_fq
+        assert write_fq is not None
 
         try:
             # Built per contiguous key-signature run (#1091) — see
@@ -488,9 +563,15 @@ class DatabricksDestination(BaseSqlDestination):
             # on_error=fail mid-swap: drop the half-built shadow and reset so a
             # re-run starts clean. (Direct-write path has no shadow to drop.)
             if self._swap_shadow_created:
-                cur.execute(f"DROP TABLE IF EXISTS {shadow_fq}")
-                self._swap_shadow_created = False
-                self._swap_table = None
+                assert shadow_fq is not None
+                try:
+                    cur.execute(f"DROP TABLE IF EXISTS {shadow_fq}")
+                except Exception as cleanup_error:
+                    logger.warning(
+                        "Could not drop swap shadow table %s: %s", shadow_fq, cleanup_error
+                    )
+                finally:
+                    self._reset_swap_state()
             raise
         return result
 
@@ -777,8 +858,98 @@ class DatabricksDestination(BaseSqlDestination):
         """Databricks honours ``fill_empty`` in the MERGE update clause (#1238)."""
         return frozenset({"overwrite", "fill_empty"})
 
+    @staticmethod
+    def _new_swap_shadow_name(table: str) -> str:
+        qualifier, _, name = table.rpartition(".")
+        suffix = f"{_SWAP_RUN_SUFFIX}{uuid.uuid4().hex[:_SWAP_TOKEN_LENGTH]}"
+        max_name_length = _MAX_IDENTIFIER_LENGTH - len(suffix)
+        if max_name_length <= 0:
+            raise ValueError("Databricks swap shadow suffix exceeds the identifier length limit")
+        shadow_name = f"{name[:max_name_length]}{suffix}"
+        return f"{qualifier}.{shadow_name}" if qualifier else shadow_name
+
     def _shadow_name(self, table: str) -> str:
-        return f"{table}{_SWAP_SUFFIX}"
+        if self._swap_shadow is not None and self._swap_table == table:
+            return self._swap_shadow
+        return self._new_swap_shadow_name(table)
+
+    @staticmethod
+    def _legacy_shadow_name(base_table: str) -> str:
+        return f"{base_table.rsplit('.', 1)[-1]}{_SWAP_SUFFIX}"
+
+    @classmethod
+    def _matches_swap_shadow(cls, name: str, base_table: str | None = None) -> bool:
+        if not name or "." in name:
+            return False
+        if base_table is None:
+            # Snowflake reports unquoted names in upper case.
+            pattern = r".+__drt_swap(?:_[0-9a-f]{16})?"
+            return bool(re.fullmatch(pattern, name, re.IGNORECASE))
+        base = base_table.rsplit(".", 1)[-1]
+        legacy = cls._legacy_shadow_name(base)
+        run_base = base[: _MAX_IDENTIFIER_LENGTH - len(_SWAP_RUN_SUFFIX) - _SWAP_TOKEN_LENGTH]
+        run_pattern = rf"{re.escape(run_base)}{re.escape(_SWAP_RUN_SUFFIX)}[0-9a-fA-F]{{16}}"
+        return name.casefold() == legacy.casefold() or bool(
+            re.fullmatch(run_pattern, name, re.IGNORECASE)
+        )
+
+    @classmethod
+    def _shadow_names_from_rows(cls, rows: list[Any], base_table: str) -> list[str]:
+        names: list[str] = []
+        for row in rows:
+            # SHOW TABLES returns tableName in column 2; one-column fake
+            # cursors are used by the unit tests and older drivers.
+            name = str(row[1] if len(row) > 1 else row[0])
+            if cls._matches_swap_shadow(name, base_table):
+                names.append(name)
+        return names
+
+    def _show_swap_shadows(
+        self, cur: Any, config: DatabricksDestinationConfig, table: str
+    ) -> list[str]:
+        base = table.rsplit(".", 1)[-1]
+        # Databricks SHOW TABLES takes "*" as its wildcard; "%" is a literal.
+        pattern = f"{base}{_SWAP_SUFFIX}*".replace("'", "''")
+        cur.execute(f"SHOW TABLES IN {config.catalog}.{config.schema_} LIKE '{pattern}'")
+        return self._shadow_names_from_rows(cur.fetchall(), base)
+
+    def _refuse_leftover_shadows(
+        self, cur: Any, config: DatabricksDestinationConfig, table: str
+    ) -> None:
+        found = self._show_swap_shadows(cur, config, table)
+        if len(found) >= MAX_SWAP_SHADOWS:
+            raise RuntimeError(
+                f"{len(found)} swap shadow tables already exist for {table!r}: "
+                f"{', '.join(found)}. Drop the ones no running sync is using, then run again."
+            )
+
+    def _drop_abandoned_shadow(self, config: DestinationConfig, shadow: str) -> None:
+        """Best-effort cleanup for a shadow whose cutover has not started."""
+        assert isinstance(config, DatabricksDestinationConfig)
+        try:
+            conn = self._connect(config)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {shadow}")
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run error
+            logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Drop an unfinished pre-cutover shadow and clear per-run state."""
+        shadow = self._swap_shadow if self._swap_shadow_created else self._swap_shadow_for_reset
+        try:
+            if shadow is not None and self._swap_shadow_for_reset is None:
+                self._drop_abandoned_shadow(config, shadow)
+        finally:
+            self._reset_swap_state()
+            self._swap_shadow_for_reset = None
+            self._replace_truncated = False
+            self._mirror_keys = None
+            self._mirror_scopes = None
+            self._ddl_cache = {}
+            super().reset_write_state(config, sync_options)
 
     def _swap_cursor_context(self, conn: Any, sync_options: SyncOptions) -> Any:
         return tagged_cursor(conn.cursor(), sync_options)
@@ -787,12 +958,24 @@ class DatabricksDestination(BaseSqlDestination):
         """Atomically overwrite target data, then drop the staging shadow."""
         # Atomic data overwrite — Delta snapshot isolation; the target
         # table object (grants / properties / clustering) is preserved.
-        cur.execute(f"INSERT OVERWRITE {table} SELECT * FROM {shadow}")
+        try:
+            cur.execute(f"INSERT OVERWRITE {table} SELECT * FROM {shadow}")
+        except Exception:
+            # Delta's overwrite may have committed even if the client lost the
+            # response. Keep the shadow recoverable; reset_write_state must not
+            # guess that it is safe to drop it.
+            self._swap_delivery_unknown = True
+            self._swap_shadow_for_reset = shadow
+            raise
         cur.execute(f"DROP TABLE IF EXISTS {shadow}")
 
     def _reset_swap_state(self) -> None:
+        if self._swap_delivery_unknown and self._swap_shadow is not None:
+            self._swap_shadow_for_reset = self._swap_shadow
         super()._reset_swap_state()
         self._swap_direct_write = False
+        self._swap_shadow = None
+        self._swap_delivery_unknown = False
 
     def _reset_swap_state_after_noop(self) -> None:
         self._swap_direct_write = False
@@ -1518,6 +1701,81 @@ class DatabricksDestination(BaseSqlDestination):
         finally:
             conn.close()
 
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute exactly one tagged DML statement on a fresh Databricks session.
+
+        Databricks' connector defaults to autocommit, where each statement is
+        its own transaction. The timeout SET is session configuration and the
+        hook DML is deliberately not wrapped in explicit transaction control:
+        a single Delta/managed-Iceberg DML statement is the atomic unit we can
+        prove here. A lost response is unknown because the statement may have
+        committed; this path never retries it.
+        """
+        assert isinstance(config, DatabricksDestinationConfig)
+        phase = str(context["phase"])
+        if len(statements) != 1:
+            raise SqlHookExecutionError(
+                HookStatementOutcome(
+                    phase=phase,
+                    index=1,
+                    status="failed",
+                    duration_seconds=0.0,
+                    error_code="hook_statement_not_allowed",
+                )
+            )
+
+        native_tags = dict(query_tags or {})
+        if query_tags is not None:
+            native_tags["hook_phase"] = phase
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            seconds = max(1, int(timeout))
+            cur.execute(f"SET STATEMENT_TIMEOUT = {seconds}")
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            try:
+                validate_databricks_hook_sql_shape(statement.sql)
+                validate_hook_sql_shape(tagged_sql)
+                stripped = tagged_sql.rstrip()
+                semicolon = stripped.find(";")
+                if semicolon >= 0 and semicolon != len(stripped) - 1:
+                    raise HookSqlValidationError("multiple statements")
+            except HookSqlValidationError:
+                raise _DatabricksHookStatementNotAllowed from None
+            cur.execute(tagged_sql)
+
+        def map_error(exc: BaseException) -> str:
+            if isinstance(exc, _DatabricksHookStatementNotAllowed):
+                return "hook_statement_not_allowed"
+            return safe_error_code(exc)
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config, query_tags=native_tags),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            execute_statement=execute_statement,
+            autocommit=True,
+            client_watchdog=False,
+            is_timeout=_is_databricks_statement_timeout,
+            is_unknown=_is_databricks_connection_loss,
+            map_error_code=map_error,
+        )
+
     # --- dialect hooks (#720 phase 1) -------------------------------------
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
         assert isinstance(config, DatabricksDestinationConfig)
@@ -1533,34 +1791,30 @@ class DatabricksDestination(BaseSqlDestination):
         base_table: str,
         older_than: timedelta | None = None,
     ) -> list[str]:
-        """List leftover ``<table>__drt_swap`` shadow tables for ``base_table``.
+        """List legacy and per-run shadow tables for ``base_table``.
 
         Used by ``drt clean --orphans``. ``older_than`` is accepted for Protocol
         compatibility but not applied. Scoped to the current sync's table so one
-        sync never sees another sync's shadow.
+        sync never sees another sync's shadow. The catalog LIKE result is
+        filtered again by exact legacy/per-run patterns before it is returned.
         """
         assert isinstance(config, DatabricksDestinationConfig)
-        shadow_name = f"{base_table.rsplit('.', 1)[-1]}{_SWAP_SUFFIX}"
+        base_name = base_table.rsplit(".", 1)[-1]
         conn = self._connect(config)
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    f"SHOW TABLES IN {config.catalog}.{config.schema_} LIKE '{shadow_name}'"
-                )
-                rows = cur.fetchall()
+                names = self._show_swap_shadows(cur, config, base_name)
         finally:
             conn.close()
-        if not rows:
-            return []
-        return [f"{config.catalog}.{config.schema_}.{shadow_name}"]
+        return [f"{config.catalog}.{config.schema_}.{name}" for name in names]
 
     def drop_orphan_swap_tables(
         self, config: DestinationConfig, tables: list[str]
     ) -> tuple[list[str], list[str]]:
         """Drop the given orphan swap tables; returns ``(dropped, failed)``.
 
-        Safety: only names whose final component ends with ``__drt_swap`` are
-        dropped; anything else is reported as failed without being touched.
+        Safety: only exact legacy or 16-hex per-run shadow names in this
+        destination's configured catalog and schema are dropped.
         """
         assert isinstance(config, DatabricksDestinationConfig)
         dropped: list[str] = []
@@ -1569,7 +1823,13 @@ class DatabricksDestination(BaseSqlDestination):
         try:
             with conn.cursor() as cur:
                 for name in tables:
-                    if not name or not name.split(".")[-1].endswith(_SWAP_SUFFIX):
+                    parts = name.split(".") if name else []
+                    if (
+                        len(parts) != 3
+                        or parts[0].casefold() != config.catalog.casefold()
+                        or parts[1].casefold() != config.schema_.casefold()
+                        or not self._matches_swap_shadow(parts[2])
+                    ):
                         failed.append(name)
                         continue
                     try:

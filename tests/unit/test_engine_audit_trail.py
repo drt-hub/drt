@@ -491,3 +491,33 @@ def test_swap_mode_replace_is_never_audited(tmp_path: Path) -> None:
     )
 
     assert not any(call[0] == "log_delivered" for call in audit.calls)
+
+
+def test_duckdb_replace_is_never_audited(tmp_path: Path) -> None:
+    """DuckDB replace stages every batch and writes the target in finalize_sync(), which
+    can still fail and keep the old rows."""
+    audit = FakeAuditTrail()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "duckdb",
+                "database": str(tmp_path / "target.duckdb"),
+                "table": "t",
+            },
+            "sync": {"mode": "replace"},
+        }
+    )
+
+    run_sync(
+        sync,
+        FakeSource([{"id": 1, "email": "a@example.com"}]),
+        ReplaceCapableDestination(),
+        _make_profile(),
+        tmp_path,
+        audit_trail=audit,
+        audit_fields=["email"],
+    )
+
+    assert not any(call[0] == "log_delivered" for call in audit.calls)

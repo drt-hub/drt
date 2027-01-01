@@ -42,6 +42,28 @@ def double_quote_ident_part(name: str) -> str:
     return f'"{name.replace(chr(34), chr(34) * 2)}"'
 
 
+def redshift_quote_ident_part(name: str) -> str:
+    """Quote one Redshift identifier component with double quotes.
+
+    Redshift identifiers are values, not SQL fragments. Empty components are
+    rejected so a malformed qualified name cannot turn into syntactically
+    different SQL after interpolation.
+    """
+    if not name:
+        raise ValueError("Redshift identifier components must not be empty.")
+    return double_quote_ident_part(name)
+
+
+def redshift_quote_ident(name: str) -> str:
+    """Quote a one- or two-part Redshift identifier component-wise."""
+    parts = name.split(".")
+    if not name or any(not part for part in parts):
+        raise ValueError("Redshift identifiers must not contain empty components.")
+    if len(parts) > 2:
+        raise ValueError("Redshift identifiers may contain at most schema and table.")
+    return ".".join(redshift_quote_ident_part(part) for part in parts)
+
+
 def bracket_quote_ident_part(name: str) -> str:
     """Quote one SQL Server identifier component with square brackets."""
     if not name:

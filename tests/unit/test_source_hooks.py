@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -18,7 +19,7 @@ from drt.config.credentials import (
     SQLServerProfile,
 )
 from drt.config.hooks import HookStatement, SyncHooksConfig
-from drt.config.models import ProjectConfig, SyncConfig
+from drt.config.models import SyncConfig
 from drt.destinations.base import (
     SyncResult,
     is_sql_hook_destination,
@@ -56,8 +57,8 @@ class Destination:
         return SyncResult(success=len(records))
 
 
-def test_bigquery_source_does_not_expose_sql_hook_capability() -> None:
-    assert not is_sql_hook_capable(BigQuerySource())
+def test_bigquery_source_exposes_sql_hook_capability() -> None:
+    assert is_sql_hook_capable(BigQuerySource())
 
 
 @pytest.mark.parametrize(
@@ -131,9 +132,11 @@ class _HookCursor:
         if self.fail:
             raise RuntimeError("driver echoed SECRET_FROM_HOOK_SQL")
 
-    def cancel(self) -> None: ...
-
     def close(self) -> None: ...
+
+
+class _DatabricksHookCursor(_HookCursor):
+    def cancel(self) -> None: ...
 
 
 class _HookConnection:
@@ -149,6 +152,8 @@ class _HookConnection:
         self.committed = True
 
     def rollback(self) -> None: ...
+
+    def cancel(self) -> None: ...
 
     def close(self) -> None: ...
 
@@ -174,7 +179,7 @@ def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
     statement = HookExecutionStatement("SELECT 'SECRET_FROM_HOOK_SQL'", 7.0)
     source: Any
     profile: Any
-    cursor = _HookCursor()
+    cursor: _HookCursor = _DatabricksHookCursor() if kind == "databricks" else _HookCursor()
     connection = _HookConnection(cursor)
     native_tag_calls: list[dict[str, Any]] = []
 
@@ -261,43 +266,31 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
         )
 
 
-@pytest.mark.parametrize("project_hooks", [False, True])
-def test_bigquery_source_hooks_fail_closed_before_extraction(
-    tmp_path: Path, project_hooks: bool
-) -> None:
+def test_bigquery_source_hooks_reach_source_capability_before_extraction(tmp_path: Path) -> None:
+    calls: list[str] = []
+
     class Source:
+        def execute_hook(
+            self, statements: Any, profile: Any, context: Any, query_tags: Any
+        ) -> list[Any]:
+            calls.append(context["phase"])
+            return [HookStatementOutcome("pre_extract", 1, "success", 0.0)]
+
         def extract(self, *_args: Any, **_kwargs: Any):
-            raise AssertionError("BigQuery hook rejection must precede extraction")
-            yield {}
+            yield {"id": 1}
 
-    sync = (
-        _sync("SELECT 1")
-        if not project_hooks
-        else SyncConfig.model_validate(
-            {
-                "name": "project_hook",
-                "model": "SELECT 1",
-                "destination": {"type": "rest_api", "url": "https://example.test"},
-            }
-        )
-    )
-    project = (
-        ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
-        if project_hooks
-        else None
+    result = run_sync(
+        _sync("SELECT 1"),
+        Source(),  # type: ignore[arg-type]
+        Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        allow_hooks=True,
+        hook_entry_point="test",
     )
 
-    with pytest.raises(ValueError, match="^BigQuery source hooks are not supported yet$"):
-        run_sync(
-            sync,
-            Source(),  # type: ignore[arg-type]
-            Destination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            allow_hooks=True,
-            hook_entry_point="test",
-            project=project,
-        )
+    assert calls == ["pre_extract"]
+    assert result.success == 1
 
 
 def test_run_sync_rejects_full_refresh_with_source_hooks_before_state_change(
@@ -527,7 +520,7 @@ class TimeoutSource(RedactingFailureSource):
 
 
 def test_timeout_failure_is_stable_and_precedes_extraction(tmp_path: Path) -> None:
-    with pytest.raises(SqlHookExecutionError, match="statement termination was not confirmed"):
+    with pytest.raises(SqlHookExecutionError, match="do not blindly retry"):
         run_sync(
             _sync("SELECT pg_sleep(30)"),
             TimeoutSource(),  # type: ignore[arg-type]
@@ -648,7 +641,7 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
         )
 
     assert len(cancel_calls) == 1
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
     assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert "secret_password" not in str(raised.value)
@@ -679,7 +672,7 @@ def test_execute_hook_statements_reports_unconfirmed_cancellation(
             cancel=lambda _conn: False,
         )
 
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
     assert "secret_password" not in str(raised.value)
 
@@ -872,9 +865,45 @@ def test_execute_hook_statements_commit_failure_rolls_back_and_closes_safely() -
             cancel=lambda _conn: None,
         )
 
-    assert raised.value.outcome.error_code == "CommitError:400"
-    assert connection.rollback_count == 2
+    assert raised.value.outcome.status == "unknown"
+    assert raised.value.outcome.error_code == "hook_rollback_failed:CommitError:400"
+    assert connection.rollback_count == 1
     assert connection.close_count == 1
+    assert "secret" not in str(raised.value)
+
+
+def test_execute_hook_statements_rollback_failure_preserves_timeout_category(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    class Connection:
+        def rollback(self) -> None:
+            raise OSError("rollback failed for SELECT secret")
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT secret", 0.1)],
+            {"phase": "pre_extract"},
+            None,
+            connect=Connection,
+            execute=lambda *_args: None,
+            rollback=lambda conn: conn.rollback(),
+            cancel=lambda _conn: None,
+        )
+
+    assert raised.value.outcome.status == "unknown"
+    assert raised.value.outcome.error_code == "hook_rollback_failed:hook_timed_out"
     assert "secret" not in str(raised.value)
 
 
@@ -1015,6 +1044,46 @@ def test_sql_hook_execution_error_replaces_unsafe_error_code() -> None:
     assert "secret" not in str(error)
 
 
+def test_engine_hook_result_rejects_driver_text_and_keeps_only_safe_outcome() -> None:
+    from drt.engine.sync import _run_pre_extract_hook
+
+    class DriverFailure:
+        def execute_hook(
+            self,
+            statements: Any,
+            profile: Any,
+            context: Any,
+            query_tags: Any,
+        ) -> list[HookStatementOutcome]:
+            raise RuntimeError("driver echoed SELECT 'TEMPLATE_SECRET'")
+
+    result = SyncResult(run_id="run", sync_run_id="sync-run")
+    with pytest.raises(SqlHookExecutionError) as raised:
+        _run_pre_extract_hook(
+            sync=_sync("SELECT 'TEMPLATE_SECRET'"),
+            source=DriverFailure(),
+            profile=SQLiteProfile(type="sqlite", database=":memory:"),
+            query_tags=None,
+            project_vars=None,
+            dry_run=False,
+            exact=False,
+            skipped=False,
+            result=result,
+            observer=MagicMock(),
+        )
+
+    assert "TEMPLATE_SECRET" not in str(raised.value)
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "RuntimeError",
+        }
+    ]
+
+
 def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> None:
     calls: list[tuple[str, Any]] = []
 
@@ -1050,7 +1119,7 @@ def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> No
 
 
 @pytest.mark.parametrize("explicit_cancel", [False, True])
-def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
+def test_dbapi_hook_executor_cancellation_uses_explicit_or_connection_cancel(
     monkeypatch: pytest.MonkeyPatch, explicit_cancel: bool
 ) -> None:
     class ImmediateTimer:
@@ -1067,13 +1136,13 @@ def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
     calls: list[str] = []
 
     class Cursor:
-        def cancel(self) -> None:
-            calls.append("cursor")
-
         def close(self) -> None:
             pass
 
     class Connection:
+        def cancel(self) -> None:
+            calls.append("connection")
+
         def close(self) -> None:
             pass
 
@@ -1093,7 +1162,7 @@ def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
         )
 
     assert raised.value.outcome.status == "timeout"
-    assert calls == (["explicit"] if explicit_cancel else ["cursor"])
+    assert calls == (["explicit"] if explicit_cancel else ["connection"])
 
 
 def test_mysql_hook_timeout_kills_query_over_a_second_connection(
@@ -1124,6 +1193,9 @@ def test_mysql_hook_timeout_kills_query_over_a_second_connection(
 
         def close(self) -> None:
             self.closed = True
+
+        def rollback(self) -> None:
+            pass
 
     primary = Connection(123)
     killer = Connection()
@@ -1197,6 +1269,9 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
         def close(self) -> None:
             self.closed = True
 
+        def rollback(self) -> None:
+            pass
+
     primary = Connection(456)
     killer = Connection(deny_kill=killer_failure == "query")
     source = MySQLSource()
@@ -1222,7 +1297,7 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
             None,
         )
 
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
     assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert primary.closed is True
@@ -1321,7 +1396,14 @@ def test_engine_pre_extract_hook_records_skipped_outcomes_without_execution() ->
         observer=NullObserver(),
     )
 
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "skipped"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        }
+    ]
 
 
 def test_engine_pre_extract_hook_reports_unsupported_source_diagnostic() -> None:
@@ -1344,7 +1426,15 @@ def test_engine_pre_extract_hook_reports_unsupported_source_diagnostic() -> None
         )
 
     assert raised.value.outcome.error_code == "unsupported_source_capability"
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "failed"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "unsupported_source_capability",
+        }
+    ]
 
 
 def test_engine_pre_extract_hook_redacts_render_diagnostic_and_notifies_observer() -> None:
@@ -1386,8 +1476,66 @@ def test_engine_pre_extract_hook_redacts_render_diagnostic_and_notifies_observer
     assert source.called is False
     assert raised.value.outcome.error_code == "render:ValueError"
     assert "missing_secret" not in str(raised.value)
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "failed"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "render:ValueError",
+        }
+    ]
     assert observer.on_warning.call_args.args == (
         "hook_safety",
         "Hook observer failure: RuntimeError.",
     )
+
+
+@pytest.mark.parametrize(
+    ("attribute", "code", "expected"),
+    [("pgcode", "57014", True), ("sqlstate", "57014", True), ("pgcode", "42601", False)],
+)
+def test_redshift_statement_timeout_is_recognised_by_sqlstate(
+    attribute: str, code: str, expected: bool
+) -> None:
+    from drt.sources.redshift import _is_redshift_statement_timeout
+
+    error = RuntimeError("driver error")
+    setattr(error, attribute, code)
+
+    assert _is_redshift_statement_timeout(error) is expected
+
+
+def test_dbapi_hooks_accept_a_driver_that_can_only_cancel_on_the_cursor() -> None:
+    conn = MagicMock(spec=["cursor", "commit", "rollback", "close"])
+
+    outcomes = dbapi_hook_executor(
+        [HookExecutionStatement("SELECT 1", 5.0)],
+        {"phase": "pre_extract"},
+        None,
+        connect=lambda: conn,
+        cursor=lambda connection: connection.cursor(),
+    )
+
+    assert [outcome.status for outcome in outcomes] == ["success"]
+    conn.close.assert_called_once()
+
+
+def test_dbapi_hook_timeout_cancels_through_the_cursor_when_that_is_all_there_is() -> None:
+    conn = MagicMock(spec=["cursor", "commit", "rollback", "close"])
+    cursor = conn.cursor.return_value
+    cancelled = threading.Event()
+    cursor.cancel.side_effect = cancelled.set
+    cursor.execute.side_effect = lambda *_: cancelled.wait(5)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        dbapi_hook_executor(
+            [HookExecutionStatement("SELECT 1", 0.05)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: conn,
+            cursor=lambda connection: connection.cursor(),
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    cursor.cancel.assert_called_once()
