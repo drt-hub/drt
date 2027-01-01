@@ -56,6 +56,7 @@ from drt.config.destinations_saas import (
     MixpanelDestinationConfig,
     NotionDestinationConfig,
     PipedriveDestinationConfig,
+    RedisDestinationConfig,
     RestApiDestinationConfig,
     SalesforceBulkDestinationConfig,
     SendGridDestinationConfig,
@@ -734,6 +735,10 @@ class SyncOptions(BaseModel):
     _executed_ddl: list[str] = PrivateAttr(default_factory=list)
     _source_column_types: dict[str, str] = PrivateAttr(default_factory=dict)
     _source_column_metadata_loaded: bool = PrivateAttr(default=False)
+    # Outcome-aware destinations use these per-run signals to distinguish an
+    # incomplete run from a commit whose delivery outcome may be ambiguous.
+    _outcome_aware_commit_attempted: bool = PrivateAttr(default=False)
+    _outcome_aware_commit_succeeded: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -1350,6 +1355,7 @@ DestinationConfig = Annotated[
     | Annotated[DatabricksDestinationConfig, Tag("databricks")]
     | Annotated[DuckDBDestinationConfig, Tag("duckdb")]
     | Annotated[ElasticsearchDestinationConfig, Tag("elasticsearch")]
+    | Annotated[RedisDestinationConfig, Tag("redis")]
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
     | Annotated[KlaviyoDestinationConfig, Tag("klaviyo")]
@@ -1733,6 +1739,17 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_redis_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, RedisDestinationConfig):
+            return self
+        if self.sync.mode in {"replace", "mirror"} or self.sync.mirror is not None:
+            raise ValueError(
+                "Redis destination supports upsert writes only; sync.mode replace/mirror "
+                "and sync.mirror are not supported."
             )
         return self
 

@@ -57,6 +57,7 @@ DESTINATIONS = [
     ("pipedrive", "Pipedrive"),
     ("postgres", "PostgreSQL"),
     ("redshift", "Redshift"),
+    ("redis", "Redis"),
     ("rest_api", "REST API"),
     ("s3", "Amazon S3"),
     ("salesforce_bulk", "Salesforce Bulk"),
@@ -88,6 +89,7 @@ _EXTRAS: dict[str, str] = {
     "iceberg": "iceberg",
     "s3": "s3",
     "sqs": "sqs",
+    "redis": "redis",
     "kafka": "kafka",
     "gcs": "gcs",
     "azure_blob": "azure",  # extra name differs from the type

@@ -89,6 +89,7 @@ retain their existing replay behavior and are not affected by this limitation.
 | Airtable append | Blind | None | A replay can append a duplicate for every row in the ten-row request. `primary_key` switches the request to Airtable's keyed `performUpsert` operation. |
 | Elasticsearch / OpenSearch bulk request | Keyed only when every document has an explicit `_id`; otherwise the whole request is blind | Configured `id_field`, rendered into each action's `_id` | An auto-id replay creates another document for every committed item. An `op_type: create` keyed replay can still return the normal per-item 409 and is handled as a row error. |
 | Google Ads conversion upload | Keyed only when every conversion has a non-empty rendered `orderId`; otherwise the whole request is blind | `native_idempotency_key`, rendered once per row and reused byte-for-byte | An unkeyed replay can import conversions twice. Google deduplicates reused order IDs; drt keeps treating `ORDER_ID_ALREADY_IN_USE` as successful delivery. |
+| Redis `json` / `hash` upsert | Keyed | Rendered Redis key | Replaying a write converges on the same string or hash key. A key whose existing Redis type does not match the configured format is left untouched and reported as a safe row failure; hash upserts retain fields omitted by the new row and refresh the configured TTL. |
 
 Vendor claims and endpoints above were rechecked on 2026-11-23. An absent field
 or a similarly named feature on another endpoint is not enough to promote a
@@ -132,6 +133,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `parquet` | Local file write | Nothing | Not applicable: no remote side effect |
 | `pipedrive` | Person create / update | Reconciled (see above) | Classified |
 | `postgres` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `redis` | String or hash upsert | Replays the same rendered key; mismatched existing types fail safely without replacing the key (see above) | Classified |
 | `redshift` | Warehouse write (not implemented) | Nothing: `load` fails closed before resolving credentials or opening a connection | Not applicable: destination writes are not implemented in ADR 0029 PR slice 1 |
 | `rest_api` | Generic HTTP write | Blind, or keyed with a configured native key (see above) | Classified |
 | `s3` | Object upload | Nothing: no drt retry; the SDK's own retries are not verified here | Documented only (ADR 0023 item 4) |
