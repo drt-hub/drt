@@ -212,6 +212,14 @@
           "title": "Context",
           "type": "array"
         },
+        "lookups": {
+          "items": {
+            "$ref": "#/$defs/AiLookupConfig"
+          },
+          "maxItems": 32,
+          "title": "Lookups",
+          "type": "array"
+        },
         "output_schema": {
           "additionalProperties": true,
           "title": "Output Schema",
@@ -511,6 +519,75 @@
         "equals"
       ],
       "title": "AiDeliverIfConfig",
+      "type": "object"
+    },
+    "AiLookupConfig": {
+      "additionalProperties": false,
+      "description": "One static, read-only warehouse query used by the row AI step.",
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "query": {
+          "maxLength": 256000,
+          "minLength": 1,
+          "title": "Query",
+          "type": "string"
+        },
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 8,
+          "minProperties": 1,
+          "title": "Match",
+          "type": "object"
+        },
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "title": "Columns",
+          "type": "array"
+        },
+        "use": {
+          "enum": [
+            "context",
+            "output"
+          ],
+          "title": "Use",
+          "type": "string"
+        },
+        "max_result_rows": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 1000000,
+          "title": "Max Result Rows",
+          "type": "integer"
+        },
+        "on_missing": {
+          "default": "null",
+          "enum": [
+            "null",
+            "error"
+          ],
+          "title": "On Missing",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "query",
+        "match",
+        "columns",
+        "use"
+      ],
+      "title": "AiLookupConfig",
       "type": "object"
     },
     "AiNarrativeConfig": {

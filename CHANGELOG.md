@@ -79,6 +79,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ADR 0033 A1 read-only AI lookups:** `sync.ai.lookups` runs each declared
+  static warehouse/database query once through `Source.extract`, bounds and
+  indexes its results, and joins them after row masking. `context` values are
+  model-only; `output` values are namespaced under `row.ai.tools.<name>`. Query
+  failures, duplicate keys, result-row overflow and unsupported modes fail
+  closed before model spend. Lookup values participate in input-token guards
+  and `skip_unchanged` fingerprints, while configs without lookups retain
+  their existing fingerprint behavior.
+
 ## [1.5.1] - 2027-01-01
 
 - **CLI-only labelled AI prompt comparison** ([#1583](https://github.com/drt-hub/drt/pull/1583), issue [#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.

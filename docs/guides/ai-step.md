@@ -78,6 +78,41 @@ This is intentionally a CLI-only gap. It is not exposed through MCP because
 it performs explicit model generation and displays potentially sensitive
 output directly to the operator who opted in.
 
+### A1 read-only AI lookups
+
+ADR 0033 A1 supports static warehouse/database enrichment under
+`sync.ai.lookups`. Each query is executed once through the source connector,
+then indexed and joined in memory after computed fields, field mappings and
+`sync.mask` have run. Queries must be one read-only `SELECT` or `WITH`
+statement; row values and templating are rejected.
+
+```yaml
+sync:
+  ai:
+    lookups:
+      - name: segment
+        query: "SELECT segment_id, tier FROM segments"
+        match: {segment_id: segment_id}
+        columns: [tier]
+        use: context
+        max_result_rows: 1000
+        on_missing: "null"
+```
+
+The exact keys are `name`, `query`, `match`, `columns`, `use`,
+`max_result_rows`, and `on_missing`. `match` maps a post-mask row field to a
+result column, and `columns` is the explicit result allowlist. `use: context`
+makes the values model-only; `use: output` keeps them under
+`row.ai.tools.<name>` for the destination. A missing match is either `null` or
+a fail-closed row error according to `on_missing`. Duplicate match keys,
+result-row overflow and query errors stop before model spend. Lookup values are
+included in the model input-token guard and in `skip_unchanged` fingerprints.
+
+Context values are removed before destination, result, plan, alert, DLQ, audit
+and state boundaries. A1 is limited to realtime `drt run`, `drt run --dry-run`,
+and `drt ai-preview`; batch mode, `drt plan`, and `drt ai-compare` reject a
+sync that declares lookups.
+
 ### Compare prompt versions with `drt ai-compare`
 
 Use labelled examples to compare prompt files without reading the sync source:
