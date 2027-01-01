@@ -244,6 +244,13 @@ def ensure_ai_execution_allowed(
                 "sync.ai.narrative execution is not implemented yet without an explicit "
                 "run_artifact delivery; destination-row and Slack delivery are not supported yet."
             )
+        # Same opt-in as row-level AI: library, retry, build, test, plan/apply and
+        # servers without the owner's setting fail before extraction.
+        if entrypoint != "run" or not execution_enabled:
+            raise ValueError(
+                "sync.ai.narrative is not executed by this entry point; use `drt run`, or "
+                "enable AI execution on the server."
+            )
         return
     if entrypoint == "plan" and allow_plan_generation:
         if ai.mode != "realtime":

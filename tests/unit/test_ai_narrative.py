@@ -1636,3 +1636,17 @@ def test_narrative_is_realtime_only() -> None:
                 "narrative": _narrative(),
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "enabled"),
+    [("library", True), ("serve", True), ("retry", True), ("build", True), ("run", False)],
+)
+def test_narrative_requires_the_same_opt_in_as_row_ai(entrypoint: str, enabled: bool) -> None:
+    sync = _sync()
+    sync.sync.ai.narrative.delivery = object()  # type: ignore[union-attr,assignment]
+    with pytest.raises(ValueError, match="not executed by this entry point"):
+        ensure_ai_execution_allowed(
+            sync, dry_run=False, entrypoint=entrypoint, execution_enabled=enabled
+        )
+    ensure_ai_execution_allowed(sync, dry_run=False, entrypoint="run", execution_enabled=True)
