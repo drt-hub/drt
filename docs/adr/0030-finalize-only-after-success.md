@@ -77,6 +77,11 @@ on_sync_ended is still the unconditional flush for DLQ and other buffered
 observer state. An observer event must not be treated as destination commit
 acknowledgement (drt/engine/sync.py:2926-2929, :1107-1115).
 
+**Exception (2027-01-01, owner decision):** DuckDB `replace` with `on_error: skip`
+keeps its shipped behaviour and replaces the table with the accepted rows when
+some rows were rejected. It still never finalizes an interrupted run or an
+unconsumed source. Changing this would break existing users.
+
 ### 2. Add an optional outcome-aware finalizer, without changing frozen Protocols
 
 Add a new @runtime_checkable capability, tentatively OutcomeAwareFinalizer,
