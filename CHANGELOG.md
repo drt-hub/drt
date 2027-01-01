@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **DuckDB ENUM upsert keys**: exact plan and dry-run diff read-back now accepts
+  `ENUM` columns as `upsert_key` values when source strings match the target's
+  declared labels. Invalid labels remain row errors; JSON and nested types
+  remain unavailable for keyed read-back.
+
 - **AI cache warning coverage:** `sync.ai.deliver_if` now reports a content-safe
   warning when caching filtered rows fails, matching the other AI cache paths;
   delivery remains unchanged and cache failures remain non-fatal.

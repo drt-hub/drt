@@ -54,7 +54,7 @@ _DUCKDB_TYPE_SUPPORT: dict[str, _DuckDBTypeSupport] = {
     "uuid": _DuckDBTypeSupport(True, "uuid", False, True),
     "float": _DuckDBTypeSupport(True, "real", False),
     "double": _DuckDBTypeSupport(True, "double", True),
-    "enum": _DuckDBTypeSupport(True, "varchar", True),
+    "enum": _DuckDBTypeSupport(True, "varchar", True, True),
     # DuckDB exposes JSON as a VARCHAR-compatible logical type object.  Its
     # rendered name keeps it write-supported but it remains outside exact diff.
     "json": _DuckDBTypeSupport(True),
