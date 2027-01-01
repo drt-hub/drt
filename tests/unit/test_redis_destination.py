@@ -26,12 +26,17 @@ class FakePipeline:
     def expire(self, key: str, seconds: int) -> None:
         self.commands.append(("expire", (key, seconds)))
 
+    def persist(self, key: str) -> None:
+        self.commands.append(("persist", key))
+
     def execute(self) -> list[bool]:
         for command, args in self.commands:
             if command == "hset":
                 self.client.hset(args[0], mapping=args[1])
-            else:
+            elif command == "expire":
                 self.client.expire(*args)
+            else:
+                self.client.persist(args)
         return [True] * len(self.commands)
 
 
@@ -40,6 +45,7 @@ class FakeRedis:
         self.json_writes: list[tuple[str, str, int | None]] = []
         self.hash_writes: list[tuple[str, dict[str, str]]] = []
         self.expirations: list[tuple[str, int]] = []
+        self.persists: list[str] = []
         self.values: dict[str, str | dict[str, str]] = {}
         self.closed = False
 
@@ -58,6 +64,9 @@ class FakeRedis:
 
     def expire(self, key: str, seconds: int) -> None:
         self.expirations.append((key, seconds))
+
+    def persist(self, key: str) -> None:
+        self.persists.append(key)
 
     def type(self, key: str) -> str:
         value = self.values.get(key)
@@ -162,6 +171,7 @@ def test_hash_upsert_without_ttl_and_value_serialization(
     result = RedisDestination(_factory(client, {})).load(
         [
             {
+                "user_id": "u1",
                 "text": "value",
                 "bytes": b"\xff",
                 "missing": None,
@@ -177,8 +187,9 @@ def test_hash_upsert_without_ttl_and_value_serialization(
     assert result.success == 1
     assert client.hash_writes == [
         (
-            "feature:",
+            "feature:u1",
             {
+                "user_id": "u1",
                 "text": "value",
                 "bytes": "\ufffd",
                 "missing": "null",
@@ -189,6 +200,7 @@ def test_hash_upsert_without_ttl_and_value_serialization(
         )
     ]
     assert client.expirations == []
+    assert client.persists == ["feature:u1"]
 
 
 def test_type_mismatch_is_a_safe_row_failure_and_preserves_existing_value(
@@ -327,12 +339,23 @@ def test_empty_batch_does_not_initialize_client(monkeypatch: pytest.MonkeyPatch)
     assert result.failed == 0
 
 
-def test_empty_rendered_key_is_a_safe_row_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("record", "key_template"),
+    [
+        ({}, "{{ user_id }}"),
+        ({"user_id": None}, "{{ user_id }}"),
+        ({"user_id": None}, "{{ row.user_id }}"),
+        ({"user_id": "   "}, "{{ user_id }}"),
+    ],
+)
+def test_invalid_rendered_key_is_a_safe_row_failure(
+    monkeypatch: pytest.MonkeyPatch, record: dict[str, Any], key_template: str
+) -> None:
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
 
     result = RedisDestination(_factory(FakeRedis(), {})).load(
-        [{"user_id": "   "}],
-        _config(key_template="{{ user_id }}"),
+        [record],
+        _config(key_template=key_template),
         SyncOptions(),
     )
 

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
-from jinja2 import Template
+from jinja2 import BaseLoader, Environment, StrictUndefined, Template
 
 from drt.config.credentials import resolve_env
 from drt.config.models import DestinationConfig, RedisDestinationConfig, SyncOptions
@@ -40,7 +40,7 @@ class RedisDestination:
             return SyncResult()
 
         client = self._get_client(config)
-        template = Template(config.key_template)
+        template = _KEY_TEMPLATE_ENV.from_string(config.key_template)
         result = SyncResult()
 
         for index, record in enumerate(records):
@@ -143,8 +143,8 @@ class RedisDestination:
 
     @staticmethod
     def _render_key(template: Template, record: dict[str, Any]) -> str:
-        context = dict(record)
-        context["row"] = record
+        context = {field: _replace_null_key_values(value, field) for field, value in record.items()}
+        context["row"] = _replace_null_key_values(record, "row")
         return template.render(context).strip()
 
     @staticmethod
@@ -165,14 +165,47 @@ class RedisDestination:
     ) -> None:
         _ensure_key_type(client, key, "hash")
         mapping = {str(field): _hash_value(value) for field, value in record.items()}
-        if ttl_seconds is None:
-            client.hset(key, mapping=mapping)
-            return
-
         pipeline = client.pipeline(transaction=True)
         pipeline.hset(key, mapping=mapping)
-        pipeline.expire(key, ttl_seconds)
+        if ttl_seconds is None:
+            # HSET preserves an existing expiry. PERSIST mirrors JSON SET's
+            # expiry-clearing behavior and stays atomic with the upsert.
+            pipeline.persist(key)
+        else:
+            pipeline.expire(key, ttl_seconds)
         pipeline.execute()
+
+
+def _reject_null_key_value(value: Any) -> Any:
+    if value is None:
+        raise ValueError("Redis key template referenced a null field")
+    return value
+
+
+def _replace_null_key_values(value: Any, name: str) -> Any:
+    if value is None:
+        return StrictUndefined(name=name)
+    if isinstance(value, dict):
+        return {
+            field: _replace_null_key_values(item, f"{name}[{field!r}]")
+            for field, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _replace_null_key_values(item, f"{name}[{index}]") for index, item in enumerate(value)
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _replace_null_key_values(item, f"{name}[{index}]") for index, item in enumerate(value)
+        )
+    return value
+
+
+_KEY_TEMPLATE_ENV = Environment(
+    loader=BaseLoader(),
+    undefined=StrictUndefined,
+    finalize=_reject_null_key_value,
+)
 
 
 def _ensure_key_type(client: Any, key: str, expected: str) -> None:

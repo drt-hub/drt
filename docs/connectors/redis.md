@@ -51,11 +51,13 @@ Credentials and resolved URLs are never written to errors or logs.
 | `password_env` | string | null | null | Optional environment/secret reference for the Redis password |
 
 `value_mode`, `format`, and `ttl` are accepted as compatibility aliases for
-`value_format` and `ttl_seconds`. A missing or empty rendered key is a row
-failure. An existing key must already have the Redis type selected by
+`value_format` and `ttl_seconds`. A missing, null, or empty rendered key is a
+row failure. An existing key must already have the Redis type selected by
 `value_format`; a mismatched key is left untouched and recorded as a safe
 per-row failure rather than being deleted or replaced. Hash writes update the
 fields present in the row and do not remove other fields already on the key.
+Duplicate rendered keys within one run follow normal upsert semantics: the
+last row written wins.
 
 ## Sync modes
 
@@ -73,6 +75,7 @@ partial run is not transactional across keys.
 - The `redis` extra is optional and imported only when a non-empty batch is sent.
 - `drt run --dry-run` previews the normal engine payload without connecting to Redis.
 - TTL is applied to each key written in that load; a later upsert refreshes the
-  TTL. Hash upserts do not remove stale fields that are absent from the newer
-  row, so use a different key or an explicit cleanup operation when fields must
-  disappear.
+  TTL. Omitting `ttl_seconds` clears any existing expiry as part of the write,
+  for both JSON and hash values. Hash upserts do not remove stale fields that
+  are absent from the newer row, so use a different key or an explicit cleanup
+  operation when fields must disappear.

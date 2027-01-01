@@ -83,6 +83,20 @@ def test_redis_json_and_hash_upserts_round_trip() -> None:
             assert client.hget("smoke:hash:u1", "score") == "5"
             assert 60 < client.ttl("smoke:hash:u1") <= 120
 
+            no_ttl_hash_result = destination.load(
+                [{"id": "u1", "score": 6}],
+                RedisDestinationConfig(
+                    type="redis",
+                    url_env="DRT_REDIS_SMOKE_URL",
+                    key_template="smoke:hash:{{ id }}",
+                    value_format="hash",
+                ),
+                SyncOptions(),
+            )
+            assert no_ttl_hash_result.success == 1
+            assert client.hget("smoke:hash:u1", "score") == "6"
+            assert client.ttl("smoke:hash:u1") == -1
+
             client.set("smoke:wrongtype:u1", "leave-me")
             mismatch_result = destination.load(
                 [{"id": "u1", "score": 6}],
