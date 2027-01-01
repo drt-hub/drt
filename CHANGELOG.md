@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Per-row AI provenance metadata** ([#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
 
+- **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
+
 ### Documentation
 
 - **Warehouse approval recipe for the AI step** ([#1571](https://github.com/drt-hub/drt/issues/1571)): a two-sync DuckDB example that stores generated values, sends only rows whose value matches an approved one, and documents removing stale rows and where else values remain. BigQuery is not verified.
