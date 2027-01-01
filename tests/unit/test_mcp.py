@@ -1237,6 +1237,9 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
         result = SyncResult()
         result.success = 1
         result.failed = 0
+        result.skipped_ai_filter = 2
+        result.ai_rows_delivered_without_ai = 3
+        result.warnings = ["AI cache read failed for sync 'notify' (OSError)"]
         result.diff = fake_diff  # type: ignore[attr-defined]
         return result
 
@@ -1262,6 +1265,9 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     )
 
     assert "diff" in result
+    assert result["rows_skipped_ai_filter"] == 2
+    assert result["ai_rows_delivered_without_ai"] == 3
+    assert result["warnings"] == ["AI cache read failed for sync 'notify' (OSError)"]
     assert result["diff"] == {
         "added": [{"id": 1}],
         "updated": [],
@@ -1443,8 +1449,21 @@ async def test_run_sync_guard_refusal_is_structured(project_dir: Path, monkeypat
 async def test_run_sync_non_guard_exception_still_propagates(
     project_dir: Path, monkeypatch: Any
 ) -> None:
+    error = RuntimeError("ordinary failure")
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 0,
+            "rows_failed": 1,
+            "rows_skipped": 4,
+            "sync_run_id": "sync-123",
+        },
+    )
+
     def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("ordinary failure")
+        raise error
 
     monkeypatch.setattr("drt.engine.sync.run_sync", boom)
     monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
@@ -1453,6 +1472,150 @@ async def test_run_sync_non_guard_exception_still_propagates(
 
     with pytest.raises(Exception, match="ordinary failure"):
         await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+
+@pytest.mark.asyncio
+async def test_run_sync_failure_preserves_delivery_counts(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """A raised engine failure keeps the rows delivered before the failure.
+
+    The engine attaches only bounded counters and correlation metadata to the
+    exception. MCP must project those fields just like the CLI does, without
+    exposing row values or changing the existing error text.
+    """
+    error = RuntimeError("destination unavailable")
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 3,
+            "rows_failed": 1,
+            "rows_skipped": 1,
+            "rows_skipped_ai_filter": 2,
+            "ai_rows_delivered_without_ai": 3,
+            "sync_run_id": "sync-123",
+        },
+    )
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    assert result["success"] == 3
+    assert result["failed"] == 1
+    assert result["status"] == "partial"
+    assert result["errors"] == ["destination unavailable"]
+    assert result["rows_extracted"] == 5
+    assert result["rows_synced"] == 3
+    assert result["rows_failed"] == 1
+    assert result["rows_skipped"] == 1
+    assert result["rows_skipped_ai_filter"] == 2
+    assert result["ai_rows_delivered_without_ai"] == 3
+    assert result["sync_run_id"] == "sync-123"
+    assert "row_errors" not in result
+    assert "records" not in result
+
+
+@pytest.mark.asyncio
+async def test_run_sync_replace_failure_is_not_reported_as_partial_delivery(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    sync_file = next((project_dir / "syncs").glob("*.yml"))
+    sync_file.write_text(sync_file.read_text() + "sync:\n  mode: replace\n")
+    error = RuntimeError("swap failed after loading the shadow table")
+    setattr(error, "_drt_sync_failure", {"rows_extracted": 3, "rows_synced": 3})
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    with pytest.raises(Exception, match="swap failed"):
+        await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+
+@pytest.mark.asyncio
+async def test_run_sync_dry_run_failure_is_not_reported_as_partial_delivery(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    error = RuntimeError("extraction failed after a preview batch")
+    setattr(error, "_drt_sync_failure", {"rows_extracted": 3, "rows_synced": 3})
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    with pytest.raises(Exception, match="extraction failed"):
+        await call(create_server(project_dir), "drt_run_sync", sync_name="notify", dry_run=True)
+
+
+@pytest.mark.asyncio
+async def test_run_sync_sql_hook_failure_preserves_delivery_counts_and_hook_fields(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """A SQL hook failure after delivery returns both counter sets and hook details."""
+    from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
+
+    error = SqlHookExecutionError(
+        HookStatementOutcome("post_load", 1, "failed", 0.01, "hook_timed_out")
+    )
+    setattr(
+        error,
+        "_drt_hook_failure",
+        {
+            "status": "partial",
+            "rows_synced": 3,
+            "rows_failed": 0,
+            "hook_outcomes": [error.outcome.to_safe_dict()],
+            "warnings": ["post-load hook warning"],
+        },
+    )
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 3,
+            "rows_failed": 0,
+            "rows_skipped": 2,
+            "sync_run_id": "sync-123",
+        },
+    )
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    assert result["success"] == 3
+    assert result["failed"] == 0
+    assert result["rows_extracted"] == 5
+    assert result["rows_synced"] == 3
+    assert result["rows_failed"] == 0
+    assert result["rows_skipped"] == 2
+    assert result["sync_run_id"] == "sync-123"
+    assert result["hook_outcomes"] == [error.outcome.to_safe_dict()]
+    assert result["warnings"] == ["post-load hook warning"]
 
 
 @pytest.mark.asyncio

@@ -121,6 +121,26 @@ UNMAPPED_COMMANDS: dict[str, str] = {
         "agent-orchestration primitive: it reports what is installed in the "
         "environment, which an agent can neither change nor act on mid-session"
     ),
+    "ai-batch status": (
+        "operator-only recovery diagnostic for a non-idempotent provider batch; "
+        "deliberately not exposed through MCP"
+    ),
+    "ai-batch resolve": (
+        "operator-only reconciliation of an ambiguous provider submission; "
+        "deliberately not exposed through MCP"
+    ),
+    "ai-batch discard": (
+        "operator-confirmed cleanup of a terminal provider batch; deliberately "
+        "not exposed through MCP"
+    ),
+    "ai-preview": (
+        "explicit CLI-only model-generation sample; it displays outputs only on "
+        "the operator terminal and deliberately has no MCP surface (#1551)"
+    ),
+    "ai-compare": (
+        "explicit CLI-only prompt-version comparison; it runs labelled examples and "
+        "displays aggregate results only on the operator terminal, with no MCP surface (#1573)"
+    ),
 }
 
 # --- Structural exclusions -------------------------------------------------
@@ -181,6 +201,10 @@ COMMAND_EXCLUSIONS: dict[str, dict[str, str]] = {
     "plan": {
         "--out": "drt_plan stores the plan itself and returns its plan_id (#1220)",
         "--detailed-exitcode": "exit codes do not exist over MCP; the response carries has_changes",
+        "--generate-ai": (
+            "opts into model generation, which can spend money or consume a user's quota; "
+            "MCP must remain value-free and never expose a spending switch (#1228)"
+        ),
         "--all": (
             "CI convenience that plans every sync into one comment; drt_plan plans one "
             "sync per call and an agent lists syncs with drt_list_syncs (#1219)"
@@ -203,6 +227,10 @@ COMMAND_EXCLUSIONS: dict[str, dict[str, str]] = {
         "--auto-approve": (
             "MCP approval is the client's permission prompt for drt_apply plus the "
             "mandatory approved_by, both recorded with the run (#1220)"
+        ),
+        "--accept-partial-review": (
+            "accepting unreviewed AI output is an operator decision; this is "
+            "intentionally CLI-only, and MCP apply must refuse partial-review plans"
         ),
         "--exact": (
             "agents must not decrypt or replay staged row values; MCP apply stays "

@@ -128,6 +128,7 @@ def register() -> None:
 ```python
 def acquire(self) -> None: ...
 
+
 def tighten_to(
     self,
     requests_per_second: float,

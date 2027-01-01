@@ -117,6 +117,21 @@ def test_a_plan_classifies_create_update_and_unchanged_from_exact_key_reads(
     assert sorted(body["properties"]) == ["email", "firstname"]
 
 
+def test_zero_key_api_read_plan_records_zero_calls_without_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        hubspot_module.HubSpotDestination,
+        "read_current",
+        lambda *_a, **_k: pytest.fail("a zero-call plan must not read the destination"),
+    )
+
+    result = _diff([])
+
+    assert result.supported
+    assert result.api_reads == {"calls": 0, "rows": 0}
+
+
 def test_internal_id_correlation_restores_the_requested_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

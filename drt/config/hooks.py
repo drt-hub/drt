@@ -39,9 +39,10 @@ MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
-# timeout.  BigQuery provides both through its query-job API; ClickHouse and
-# Snowflake currently do not provide a safe callback that can interrupt a
-# blocked client execute.
+# timeout. BigQuery provides both through its query-job API; ClickHouse and
+# Snowflake source hooks remain outside this static matrix because they do not
+# provide a safe callback that can interrupt a blocked client execute. Snowflake
+# destination hooks use the warehouse's server-side timeout.
 SOURCE_HOOK_TYPES = frozenset(
     {
         "bigquery",
@@ -54,7 +55,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake", "databricks"})
 MYSQL_HOOK_DDL_UNSUPPORTED = (
     "MySQL post_load hooks allow one transactional DML or SELECT statement; "
     "DDL and transaction-control statements are not supported because MySQL may "
@@ -119,6 +120,110 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
             "PostgreSQL hook statements must not contain ';' except as one final "
             "terminator; put SQL that needs semicolons in a SQL function or view "
             "called by the hook."
+        )
+
+
+_SNOWFLAKE_DML_TYPES = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
+_SQL_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def snowflake_hook_statement_type(sql: str) -> str | None:
+    """Return the top-level DML keyword for a Snowflake hook statement.
+
+    This is intentionally a small scanner, not a SQL parser.  It skips quoted
+    strings/identifiers and nested CTE bodies so a CTE-wrapped DML statement is
+    classified correctly, while comments at the beginning remain forbidden.
+    """
+    leading = sql.lstrip()
+    if leading.startswith(("--", "/*")):
+        raise HookSqlValidationError(
+            "Snowflake hook statements must not start with a SQL comment; "
+            "put the statement keyword first."
+        )
+    match = _SQL_WORD.match(leading)
+    if match is None:
+        return None
+    keyword = match.group(0).upper()
+    if keyword != "WITH":
+        return keyword
+
+    depth = 0
+    index = match.end()
+    quote: str | None = None
+    while index < len(leading):
+        char = leading[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(leading) and leading[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "-" and index + 1 < len(leading) and leading[index + 1] == "-":
+            newline = leading.find("\n", index + 2)
+            index = len(leading) if newline < 0 else newline + 1
+            continue
+        if char == "/" and index + 1 < len(leading) and leading[index + 1] == "*":
+            end_comment = leading.find("*/", index + 2)
+            index = len(leading) if end_comment < 0 else end_comment + 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            word = _SQL_WORD.match(leading, index)
+            if word is not None:
+                candidate = word.group(0).upper()
+                if candidate in _SNOWFLAKE_DML_TYPES:
+                    return candidate
+                index = word.end()
+                continue
+        index += 1
+    return None
+
+
+def validate_snowflake_hook_sql_shape(sql: str) -> None:
+    """Validate the conservative single-DML Snowflake hook contract."""
+    validate_hook_sql_shape(sql)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon >= 0 and semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "Snowflake hook statements must be one DML statement with at most one trailing ';'."
+        )
+    if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
+        raise HookSqlValidationError(
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
+        )
+
+
+def validate_databricks_hook_sql_shape(sql: str) -> None:
+    """Validate Databricks' one-item, single-DML hook contract.
+
+    Databricks executes each statement as its own transaction by default. The
+    hook path deliberately does not open an explicit transaction, so only one
+    DML statement is accepted and there is no rollback claim to make.
+    """
+    validate_hook_sql_shape(sql)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon >= 0 and semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "Databricks hook statements must be one DML statement with at most one trailing ';'."
+        )
+    if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
+        raise HookSqlValidationError(
+            "Databricks hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
         )
 
 
@@ -575,6 +680,7 @@ def hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str | None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Validate hook templates, connector eligibility, and backfill conflicts.
 
@@ -591,8 +697,18 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    for phase in run_phases:
-        errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
+    if (
+        allow_project_run_hooks
+        and run_phases
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
+        errors["drt_project"] = [
+            f"project run hooks are not supported for source connector {source_type!r}."
+        ]
+    elif not allow_project_run_hooks:
+        for phase in run_phases:
+            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -628,6 +744,10 @@ def hook_validation_errors(
                     if phase == "post_load":
                         if sync.destination.type == "postgres":
                             validate_postgres_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "snowflake":
+                            validate_snowflake_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "databricks":
+                            validate_databricks_hook_sql_shape(rendered_sql)
                         elif sync.destination.type == "mysql":
                             validate_mysql_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
@@ -676,6 +796,8 @@ def sync_hook_capability_errors(
         actual_destination_type = destination_type or sync.destination.type
         if not destination_hook_type_supported(actual_destination_type):
             errors.append(f"post_load is not supported for {actual_destination_type} yet.")
+        elif actual_destination_type == "databricks" and len(hooks.post_load) != 1:
+            errors.append("Databricks post_load requires exactly one hook item.")
     if (
         hooks.pre_extract
         and source_type is not None
@@ -703,9 +825,15 @@ def ensure_hook_configuration(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str,
+    allow_project_run_hooks: bool = False,
 ) -> None:
     """Raise before an invocation when any configured hook is invalid."""
-    errors = hook_validation_errors(project, syncs, source_type=source_type)
+    errors = hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
     if not errors:
         return
     details = "; ".join(
@@ -719,6 +847,7 @@ def project_hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     profile_name: str | None = None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Load project/profile context and return hook diagnostics for tooling."""
     from pydantic import ValidationError
@@ -758,7 +887,12 @@ def project_hook_validation_errors(
         )
     )
     if not needs_source_profile:
-        return hook_validation_errors(project, syncs, source_type="")
+        return hook_validation_errors(
+            project,
+            syncs,
+            source_type="",
+            allow_project_run_hooks=allow_project_run_hooks,
+        )
     # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
     resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
     try:
@@ -771,7 +905,12 @@ def project_hook_validation_errors(
         # keeps validation from parsing profile files itself (and never echoes loader text,
         # which can contain authored values).
         source_type = None
-    return hook_validation_errors(project, syncs, source_type=source_type)
+    return hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
 
 
 def hook_config_digest(

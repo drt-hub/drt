@@ -9,6 +9,11 @@ or through MCP/`drt serve` when the server owner explicitly enables hooks;
 `drt run --dry-run` and server dry-runs record them as skipped and do not
 execute SQL. `drt run --limit` loads only part of the rows, so it records
 `post_load` as skipped too (`pre_extract` still runs).
+Project-level `on_run_start` and `on_run_end` execute once per normal `drt run`
+invocation against the source profile. `on_run_start` completes before the
+first sync is submitted; `on_run_end` starts only after every submitted sync
+has settled, including in-flight work after `--fail-fast` or interruption.
+Dry-runs skip both project phases without opening a hook connection.
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 `pre_extract` before extraction and does not advance state or the watermark. A
@@ -16,9 +21,10 @@ per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 committed, but state, diff baseline, and watermark are not advanced. PostgreSQL
 destination hooks set `SET LOCAL statement_timeout = <ms>` inside the hook
 transaction before each statement. PostgreSQL's `57014` (`query_canceled`) is
-reported as a timeout outcome. The destination path deliberately has no client
-watchdog or cancellation worker; a stuck network call may outlast the timeout,
-subject to the driver's connection/keepalive settings. BigQuery source hooks
+reported as a timeout outcome. PostgreSQL and Redshift source-hook bounds rely
+on the server-side `statement_timeout`; a network partition can leave the
+client waiting beyond the configured hook timeout, subject to the driver's
+connection/keepalive settings. BigQuery source hooks
 submit one query job per statement with both a server-side `job_timeout_ms` and
 a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
 requests cancellation and confirms `done()` before reporting a timeout. If
@@ -32,6 +38,29 @@ connection and reports an unknown outcome because the statement may still be
 running. Check the database before replaying it. MySQL rollback only applies to
 transactional tables such as InnoDB; drt does not inspect table engines, so use
 transactional tables when rollback is required.
+
+Snowflake destination hooks use the server-side
+`STATEMENT_TIMEOUT_IN_SECONDS` session parameter before each statement and run
+the phase with autocommit disabled. Snowflake accepts only one DML statement
+per item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
+`SELECT`, `CALL`, DDL, transaction/session-control statements, and
+multi-statement text are rejected before execution because their timeout or
+transaction behavior cannot be proven under this contract.
+
+Databricks destination hooks accept exactly one item per `post_load` phase. The
+item must be one `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement, with a
+server-side `SET STATEMENT_TIMEOUT = <seconds>` applied immediately before it.
+The fresh Databricks SQL Connector session stays in its default autocommit
+mode: the DML statement is the transaction boundary, and drt does not issue
+`BEGIN`, `COMMIT`, or `ROLLBACK`. Delta Lake and managed Apache Iceberg provide
+the documented single-statement ACID guarantee; do not use a foreign or other
+non-transactional table for a hook that requires that guarantee. Databricks
+timeouts and connection/transport losses are timeout or unknown outcomes, not
+successes, and the hook is never automatically retried. Native session
+`query_tags` carry the run id on connector versions that support them; the
+universal SQL comment remains available for attribution. This capability is
+not live-verified in the current release; use the credential-gated smoke test
+for workspace verification.
 
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
@@ -56,22 +85,106 @@ SQLite and DuckDB `:memory:` profiles are rejected for source hooks because
 the hook and extraction open separate connections and therefore see different
 in-memory databases. Use a file-backed profile when hooks are needed.
 
+## Grants, replay safety, and query history
+
+Hooks run as the configured source or destination identity. There is no
+additional drt service account or privilege escalation. Grant only the
+database connection/login privilege and the schema, table, view, function, or
+procedure privileges required by the authored SQL. Pre-provision objects when
+possible and avoid granting CREATE, ALTER, DROP, or broad catalog access just
+because a hook might need it. PostgreSQL's transaction-local
+statement_timeout does not need an extra grant. MySQL's timeout watchdog uses a
+second connection as the same identity to issue KILL QUERY; that identity must
+be allowed to kill the hook session, otherwise drt closes the active connection
+and reports an unknown outcome. Test the actual role, not an admin role, before
+enabling a timeout-sensitive hook.
+
+Hooks are at-least-once operations, not an exactly-once ledger. drt does not
+retry a hook statement, but a rerun after a timeout, connection loss, partial
+post_load, or an orchestrator retry can execute already-committed side effects
+again. Prefer idempotent database operations such as keyed upserts,
+INSERT ... ON CONFLICT, INSERT ... ON DUPLICATE KEY UPDATE, idempotent
+refreshes, or a durable ledger keyed by run_id/sync_run_id. A successful hook
+followed by a later sync failure is still replayable; inspect the target before
+retrying.
+
+Every hook statement receives the universal SQL comment. The comment includes
+hook_phase, and post_load also carries the execution sync_run_id; PostgreSQL
+exposes the base payload through application_name, and MySQL exposes it through
+the connection's program_name attribute. The warehouse or database's own
+query/activity history is therefore the source of truth for execution-time
+attribution and may retain the full SQL, including secrets embedded in authored
+SQL. drt's history, plans, run results, logs, and docs artifacts intentionally
+retain only safe hook outcomes and never publish hook SQL. DuckDB has no native
+warehouse query-history surface; its file and driver logs are the available
+local evidence, while the SQL comment remains the only drt-level tag.
+
+The local smoke suite is the executable contract for these seams:
+
+- file-backed DuckDB exercises a real source hook commit and asserts phase
+  rollback;
+- PostgreSQL proves transactional source hooks, native session tags, source
+  timeout classification, and destination timeout plus fast-statement paths;
+- MySQL proves source timeout cancellation and native program_name exposure,
+  while destination smokes cover transactional rollback and the KILL QUERY
+  watchdog.
+
+The container cases require Docker and the optional psycopg2/pymysql drivers.
+They are skipped when Docker is unavailable; they are not substitutes for
+credential-gated warehouse smokes.
+
 `--full-refresh` is rejected for a sync with `sync.hooks.pre_extract` or
 project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, Airflow/Prefect, Dagster resources/assets/sensors,
-`drt retry`, and direct library calls. MCP and `drt serve` also reject them
-unless their server process was started with the server-owner `--allow-hooks`
-setting. These entry points report `sync.hooks are not supported through
-<entry point> yet (ADR 0022 PR 4)`; they do not silently skip hooks. The MCP
-and serve opt-ins use the shared invocation runner; the setting is never a
-client/request argument.
+`drt retry`, and direct library calls. `drt plan` and apply verification
+replans validate and bind hooks but remain hook-free: they never execute SQL.
+Normal `drt apply` requires the operator-owned `--allow-hooks` flag (off by
+default) for a hook-bearing change. Without it, apply refuses before claiming
+the plan and tells the operator to pass `--allow-hooks`. With it, apply claims
+the plan before running source hooks, re-verifies the hook-free plan afterward,
+and passes an already-executed marker into the real sync so `pre_extract`
+cannot run twice. If source hooks have already run when re-verification refuses
+the apply, the refusal says so; they will run again on a new apply. Hooks used
+by apply must therefore be idempotent. Interactive confirmation lists the hook
+phases that will run.
+Airflow, Prefect, and supported Dagster
+resource/asset APIs also reject them by default; their
+owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
+components and sensors remain fail-closed. MCP and `drt serve` require the
+server-owner `--allow-hooks` setting. These entry points report
+`sync.hooks are not supported through <entry point> yet (ADR 0022 PR 4)` when
+not opted in; they do not silently skip hooks. All opt-ins use the shared
+invocation runner and are never client/request arguments.
 
-`on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL, MySQL, and registered plugin destinations that
-declare the `SqlHookDestination.execute_hook` capability in this slice.
+Project run hooks (`on_run_start` / `on_run_end`) are supported by `drt run`,
+MCP, `drt serve`, Airflow, Prefect, and the Python Dagster resource/asset APIs
+when their owner-controlled hook opt-in is enabled. Normal CLI and MCP apply
+also execute project/source hooks after the plan claim when their corresponding
+owner-controlled `--allow-hooks` setting is enabled. They remain rejected as
+not executed yet through direct library calls, `drt build`, `drt plan`, Dagster
+components and sensors, and `drt retry`.
+
+The realtime entry points handle a failed `on_run_end` differently from the
+CLI: once the sync has completed, MCP, `drt serve`, Airflow, Prefect, and
+Dagster return
+the completed sync result instead of raising, because retrying could deliver
+the rows again. The result contains only content-safe `run_hook_failure`
+metadata and a warning is logged; hook SQL and driver error text are omitted.
+For Dagster, materialization events may already have been emitted when the
+failure occurs, so the failure is reported only in the warning log and not in
+Dagster's result.
+If the sync itself raises, its original exception is still raised. The CLI
+continues to report a failed `on_run_end` as an invocation failure, as before.
+Exact replay skips `on_run_start`, `pre_extract`, and `on_run_end` because it
+has no real source; it still runs destination `post_load` after replay
+finalization.
+
+`post_load`
+is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin
+destinations that declare the `SqlHookDestination.execute_hook` capability in
+this slice.
 Destinations without the SQL-hook capability are rejected during validation and
 again before a direct engine run with `post_load is not supported for <type>
 yet.`
@@ -85,6 +198,13 @@ that the server accepts as one statement, but all `SELECT ... INTO` forms are
 rejected. A failed `post_load` still leaves
 state and watermark promotion untouched, while already-committed destination
 work and a completed hook remain at-least-once on retry.
+
+If `post_load` fails during `drt apply`, do not try to recover by applying a new
+plan. The destination rows are already committed, while state and the watermark
+are not. For both full and incremental syncs, a new plan may therefore be a
+no-op: no-op apply does not rerun the hook or advance state. Fix the hook, then
+run `drt run --select <sync-name>` for that sync. This is intentionally an
+operator-directed recovery path; drt does not build a post-load replay path.
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
@@ -156,14 +276,34 @@ The accepted connector matrix is deliberately narrow:
 
 - `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
   SQLite, SQL Server.
-- `on_run_start` and `on_run_end`: not executed in this slice.
-- `post_load`: PostgreSQL, MySQL, and registered plugin destinations that declare the
+- `on_run_start` and `on_run_end`: `drt run` and the opted-in realtime entry
+  points, including the Python Dagster resource/asset APIs; other entry points
+  refuse them before execution. Dagster runs both phases once around one
+  `DagsterDrtResource.run()` invocation, even when that invocation selects
+  multiple sync assets.
+- `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
-REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
-Destinations without the SQL-hook capability are rejected for `post_load` in
-this slice; warehouse destinations are follow-ups. Hook
+ REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
+ Destinations without the SQL-hook capability are rejected for `post_load` in
+ this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
+
+For `on_run_end`, `rows_synced` is the aggregate of successful destination rows.
+The status is `success` only when every selected sync completed successfully;
+failed or skipped syncs produce `partial` when the invocation delivered any
+rows and `failed` otherwise. A signal produces `interrupted`. `drt run`
+force-exits 30 seconds after the signal. That budget covers in-flight syncs and
+`on_run_end` together, whatever the hook's own `timeout` says, so keep cleanup
+that must survive an interruption short: a hook cut off this way may not commit,
+and `run_results.json` may not be written. Cancellation exceptions such as
+`KeyboardInterrupt`, `asyncio.CancelledError`, and other non-`Exception`
+`BaseException` values reach `on_run_end` as `interrupted` and are re-raised
+unchanged. A failed
+`on_run_start` submits no syncs and suppresses `on_run_end`; a failed
+`on_run_end` changes the `drt run` invocation exit to failure but does not
+rewrite the per-sync state or history already persisted. The realtime behavior
+is described above.
 
 When `post_load` runs, its template receives `status: success` for a clean load
 or `status: partial` when `on_error: skip` allowed row failures to continue.
@@ -171,11 +311,23 @@ It runs after a successful zero-row load and after a partial `on_error: skip`
 load. It is skipped after interruption, contract failure, a fatal lookup or
 `on_error: fail`, a finalizer exception, or an unforced guard trip.
 
-Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
-carry digests and phase names only. `drt validate` scans hook SQL for known
-hardcoded credential patterns; use `${ENV_VAR}` references instead. Hook
-outcomes expose only phase, statement index, and status; SQL and driver error
-text are never included.
+Raw hook SQL is omitted from generated docs artifacts. The raw-YAML docs tab
+replaces every hook `sql` value with `« hook SQL omitted »` before rendering,
+including block scalars, aliases, and `--full-labels` generation. The JSON
+manifest exposes only `pre_extract_configured` and `post_load_configured`
+booleans; it never carries hook SQL. Plans and fingerprints carry digests and
+phase names only. `drt validate` scans hook SQL for known hardcoded credential
+patterns; use `${ENV_VAR}` references instead.
+
+Hook outcomes in `SyncResult`, history, `run_results.json`, alerts, and OTel
+spans expose only `phase`, one-based `index`, `status`,
+`duration_seconds`, and an optional bounded `error_code`. Rendered SQL,
+template values, parameters, query results, and driver error text are never
+included. Project run-hook outcomes are grouped under the invocation-level
+`hooks` object in `run_results.json`. `HookObserver` (compact event) and
+`HookDetailObserver` (the same safe mapping) are separate optional
+capabilities; neither changes the frozen `SyncObserver` Protocol, and an
+observer failure never changes the sync outcome.
 
 See [ADR 0022](../adr/0022-sync-hooks.md) for the complete lifecycle and future
 execution contract.

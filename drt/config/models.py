@@ -14,7 +14,14 @@ so single-file type-checking would pass while the 135 import sites fail. Keep
 
 from __future__ import annotations
 
-from drt.config.ai import AiAuthConfig, AiBatchConfig, AiConfig
+from drt.config.ai import (
+    AiAuthConfig,
+    AiBatchConfig,
+    AiConfig,
+    AiDeliverIfConfig,
+    AiNarrativeConfig,
+    NarrativeDeliveryConfig,
+)
 from drt.config.base import (
     ApiKeyAuth,
     AuthConfig,
@@ -77,6 +84,7 @@ from drt.config.destinations_sql import (
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     SnowflakeDestinationConfig,
     SQLServerDestinationConfig,
 )
@@ -123,6 +131,9 @@ __all__ = [
     "AiAuthConfig",
     "AiBatchConfig",
     "AiConfig",
+    "AiDeliverIfConfig",
+    "AiNarrativeConfig",
+    "NarrativeDeliveryConfig",
     "AcceptedValuesTest",
     "AirtableDestinationConfig",
     "AlertItem",
@@ -185,6 +196,7 @@ __all__ = [
     "ParquetDestinationConfig",
     "PipedriveDestinationConfig",
     "PostgresDestinationConfig",
+    "RedshiftDestinationConfig",
     "SQLServerDestinationConfig",
     "ProjectConfig",
     "QueryTaggingConfig",

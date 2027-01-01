@@ -1,17 +1,18 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, and experimental `claude_code` shipped in v1.5.0; batch execution remains unimplemented)
+- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, experimental `claude_code`, and the narrow one-batch `drt run` engine slice are implemented)
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
   and [ADR 0024](0024-rust-and-distribution-roadmap.md) (lazy imports and
   optional distribution dependencies).
 
-**Implementation status (2026-12-23):** v1.5.0 implements realtime AI for
+**Implementation status (2026-12-30):** v1.5.0 implements realtime AI for
 Anthropic, OpenAI, OpenAI-compatible endpoints, and Gemini, plus the explicit
 experimental `claude_code` path. No live-provider verification is claimed.
-`mode: batch` is accepted as configuration only and fails closed before source
-extraction or provider calls.
+`mode: batch` is executable only through the narrow `drt run` path described in
+the third amendment; `drt ai-batch` is the explicit, provider-free recovery
+surface for its durable sidecar.
 
 ## Context
 
@@ -149,8 +150,13 @@ They report AI changes as unavailable/non-deterministic rather than pretending
 to produce a stable change set. `--diff` may show source-side deterministic
 changes and the AI prompt/hash decision, but it must not claim the future
 `row.ai.*` value. `drt apply --exact` cannot apply a plan containing an AI
-generation result unless a later ADR defines a captured, approved output
-artifact; Phase 1 rejects that case.
+generation result unless the captured output artifact and its review metadata
+are present. The generated-AI plan amendment below supplies that artifact. Its
+bounded human review is fail-closed: the authenticated plan records the number
+of outputs hidden beyond the 50-row review limit and values shortened/bounded
+over 500 characters, and exact apply refuses before any destination write when
+either count is non-zero unless the operator passes
+`--accept-partial-review`.
 
 `skip_unchanged` uses a stable configured row identity (the sync key, or an
 explicit AI key) and a canonical hash of the post-mask rendered prompt plus
@@ -181,13 +187,14 @@ secret redaction rules and the privacy posture of [#696](https://github.com/drt-
 
 ### 6. Later work and explicit non-goals
 
-The following are not v1.5 Phase 1 commitments: Anthropic batch mode, the
+The following are not v1.5 Phase 1 commitments: broader batch orchestration, the
 `claude_code` provider, server tools, and Bedrock, Vertex or Foundry provider
 adapters. They may be separate ADRs or amendments after Phase 1 evidence.
 
-**Implementation status (2026-12-23):** This non-goal remains true for batch
-execution. The v1.5.0 configuration seam accepts `mode: batch` but rejects it
-before extraction or provider calls. The `claude_code` amendment below shipped
+**Implementation status (2026-12-30):** The one-batch `drt run` engine path is
+implemented with fake-transport coverage. Recovery CLI commands now provide
+the narrow status/reconcile/discard slice described in the third amendment;
+live provider smoke remains out of scope. The `claude_code` amendment below shipped
 as an explicit experimental opt-in.
 
 `claude_code` is specifically **not planned** until the owner decides. Shared
@@ -307,7 +314,8 @@ model ID and schema behavior it actually verifies.
   subscription login. Use `--setting-sources project` from the empty cwd so
   project settings are the only selected source, and pass
   `--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
-  `--no-session-persistence`, `--max-turns 1`, and
+  `--no-session-persistence`, `--max-turns 3` (amended from 1: a real run failed
+  rows with `error_max_turns`), and
   `--permission-mode dontAsk`. The provider verifies every required flag in
   `claude --help` before launch. `--bare` cannot be used with a subscription
   login. Claude Code concurrency defaults to one and is capped at four; the
@@ -500,11 +508,11 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0, but batch execution is not implemented)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam, durable sidecar, Anthropic adapter, narrow `drt run` engine slice, and recovery CLI slice are implemented; live smoke remains out of scope)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
-  decides the design and implementation boundary; it does not claim that the
-  feature is implemented.
+  decides the design and implementation boundary; the engine slice implements
+  the one-batch `drt run` path without broadening the frozen protocols.
 - **Scope:** Add `mode: batch` for `provider: anthropic`. `mode: realtime`
   remains the existing per-row path. Gemini, OpenAI, OpenAI-compatible and
   other providers do not inherit batch support from this amendment; each needs
@@ -516,10 +524,13 @@ listed as **unverified** must not be promoted by a fake-client test.
   again. A known batch ID is persisted before polling so a later process can
   resume reads instead of creating a replacement batch.
 
-**Implementation status (2026-12-23):** The repository validates the batch
-configuration but does not submit, poll, or resume provider batches. `drt run`
-refuses `mode: batch` before extraction and provider calls. No live-provider
-verification is claimed.
+**Implementation status (2026-12-30):** `drt run` submits at most one batch per
+sync after complete extraction and guard checks, persists the provider ID before
+polling, resumes pending results, and delivers them through the normal
+destination path. Unsupported combinations fail before provider calls;
+ambiguous creation is persisted as `submission_unknown`. Recovery commands
+never call Anthropic and live-provider verification remains intentionally
+outside this amendment's automated tests.
 
 ### 1. Anthropic facts verified on 2026-12-15
 
@@ -619,6 +630,11 @@ normal sync into a 100,000-request submission. `poll_interval` controls status
 polling only and is not a provider processing-time promise. The exact Pydantic
 names and duration type may follow the repository's existing config helpers.
 
+The Anthropic adapter also caps one streamed results response at 256 MiB total
+by default. `max_result_bytes` is an adapter-level bound that can only lower
+that constant; result rows are spooled in an anonymous temporary file and are
+not yielded unless the complete response fits the bound and validates.
+
 Batch-only fields stay inside `sync.ai.batch`. Provider-neutral engine code
 must depend on an additive optional capability, such as a
 `BatchCapableAiClient` protocol, with operations equivalent to:
@@ -640,7 +656,7 @@ destination batch and not as a new source abstraction:
 ```text
 extract → lookups → computed_fields → field_mappings → mask
         → render/count/guard eligible rows
-        → create one or more Anthropic batches
+        → create one Anthropic batch
         → poll each known batch ID
         → stream results and map by custom_id
         → validate/merge row.ai
@@ -654,12 +670,10 @@ durable batch sidecar. A custom ID never contains a raw customer key, prompt or
 row value. Duplicate source identities still receive distinct IDs within one
 batch.
 
-The first implementation should keep one logical batch per sync in flight at a
-time. It may split a sync into multiple provider batches when the configured
-request bound or the 100,000/256 MB provider limits require it, but it must
-persist each handle and manifest before moving to the next. This keeps restart
-and destination attribution tractable. Parallel batch submission is deferred
-until measured throughput evidence and a multi-batch recovery protocol exist.
+The first implementation keeps one logical batch per sync in flight and refuses
+inputs that would require multiple provider batches. This keeps restart and
+destination attribution tractable. Parallel or multi-batch submission is
+deferred until measured throughput evidence and a recovery protocol exist.
 
 After a terminal result is mapped, `succeeded` follows the realtime adapter's
 normal text-content, stop-reason, JSON parsing and full-schema validation. A
@@ -670,11 +684,15 @@ only through the existing bounded usage surface.
 `on_error: skip` loads successful rows from a partially successful batch and
 sends each terminal non-success row through the existing row-error/DLQ path;
 the watermark remains capped at the lowest failed row as it is for realtime
-AI. `on_error: fail` does not load successful rows from the current logical
-batch once a row-level AI failure is known, preserving the current engine
-semantics; earlier completed destination batches retain their existing result.
-No batch completion is credited as a successful sync until destination loading,
-observer notification and eligible state persistence have completed.
+AI. `on_error: fail` still loads every successful provider result, but keeps the
+ended sidecar pending when any row failed. A later run replays the same provider
+batch without another paid submission; successful destination writes may repeat,
+so batch mode is at-least-once and is restricted to keyed SQL upsert/merge
+targets. Failed rows remain in the DLQ and the run reports an explicit pending
+batch warning. The operator must fix and rerun, or explicitly discard the
+sidecar after accepting those rows will not be delivered. No batch completion is
+credited as a successful sync until destination loading, observer notification
+and eligible state persistence have completed.
 
 ### 4. Submission, polling and crash recovery
 
@@ -738,11 +756,10 @@ new configuration can consume an old asynchronous result.
 
 The batch API is not an exactly-once destination transaction. A crash after a
 successful destination write but before sidecar completion can still repeat a
-destination write on recovery. Batch mode therefore retains the existing AI
-restriction against append-only destinations and destructive replace/mirror
-modes, and requires the same keyed/replay-safe destination posture as realtime
-AI. The sidecar prevents duplicate model submissions; it cannot manufacture
-exactly-once delivery across Anthropic and an arbitrary destination.
+destination write on recovery. Batch mode therefore uses an explicit allowlist
+of keyed SQL upsert/merge destinations and refuses append-only, blind-create,
+replace, and mirror modes. The sidecar prevents duplicate model submissions; it
+cannot manufacture exactly-once delivery across Anthropic and a destination.
 
 ### 5. Guards, `skip_unchanged`, dry-run, plan and apply
 
@@ -866,8 +883,8 @@ ADR** and remain the operator's Anthropic contract/compliance responsibility.
 
 ### 9. Test tiers and live-smoke gate
 
-All PR and CI tests use a fake batch client; no Anthropic key, SDK network call
-or live batch is permitted. The fake must cover:
+All PR and CI tests use fake clients or `httpx.MockTransport`; no Anthropic key,
+SDK network call or live batch is permitted. The tests must cover:
 
 - request construction, JSON Schema/output parsing, masking, custom-ID syntax,
   out-of-order results, duplicate/unknown/missing IDs and 100,000/256 MB
@@ -902,9 +919,9 @@ not claim live Message Batches compatibility.
 |---:|---|---|
 | 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
 | 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
-| 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
-| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. The engine PR must add an end-to-end test proving the persisted snapshot holds masked values only; the sidecar cannot prove masking itself. |
-| 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
+| 3 | Anthropic adapter | **Implemented:** pinned Message Batches create/retrieve/results/cancel operations, pre-send request-count/body guards, streamed JSONL parsing, status/result types, delivery-unknown create handling, custom-ID integrity checks and SDK retry disablement. Contract tests use `httpx.MockTransport`; no engine lifecycle wiring is included. |
+| 4 | Engine integration | Implemented for the narrow one-batch `drt run` path: preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, existing row merge, destination path, watermark rules and `on_error` behavior. The engine refuses runs that would need broader orchestration before submission. |
+| 5 | Recovery, privacy and CLI surfaces | **Implemented narrowly:** `drt ai-batch status`, `resolve`, and `discard` provide bounded content-free diagnostics, explicit submission-unknown reconciliation, terminal-record cleanup, and next-action guidance without provider calls or payload output. |
 | 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
 
 ## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
@@ -1126,6 +1143,42 @@ capability and ADR rather than an expansion of `context`.
 
 ### 3. Output: per-row text versus a run-level narrative
 
+#### Amendment: opt-in delivery without AI output (#1555)
+
+The default row-failure policy remains `sync.ai.on_failure: error`. Realtime
+`drt run` may opt into `deliver_without_ai`; refusal, invalid structured output
+(including max-token truncation), delivery-unknown outcomes, and provider
+errors after retries are then delivered through the ordinary destination path
+with no model output. Configuration, authentication/401/403, and spend-guard
+errors remain fatal. The option is rejected for batch and narrative, and plan
+continues to fail closed.
+
+`deliver_without_ai` is allowed only for `slack`, `discord`, `teams`,
+`email_smtp`, and `twilio`, whose `load()` implementations construct outgoing
+payloads entirely from user templates. SendGrid is deliberately excluded
+because its loader copies the recipient field from the raw record. Slack,
+Discord, and Teams must receive an explicit `message_template`; their default
+template sends the raw row.
+
+For an allowed destination, successful rows carry `row.ai` and
+`row.ai_failed: false`; degraded rows carry every declared top-level
+`output_schema` property under `row.ai` as `null`, plus `row.ai_failed: true`.
+The shape is unconditional, so template-reference detection and a per-field
+allowlist are unnecessary. DLQ persistence removes both synthetic keys before
+replay, preventing a degraded row's internal shape from being delivered into a
+different destination. The additive `ai_rows_delivered_without_ai` result/CLI
+counter is credited only when the destination accepts the row, and a later
+destination failure remains an ordinary row failure. Degraded rows are never
+placed in the `skip_unchanged` cache. For incremental syncs, a row accepted
+without AI is delivered and is not retried by the watermark merely because
+generation failed.
+
+This amendment deliberately does not widen the frozen source, destination,
+state, or AI Protocols. The engine continues to route all persistence and
+logging through its existing boundaries. The destination-type check is a pure
+configuration/payload-shape rule, and every non-template destination is
+rejected at configuration time.
+
 Per-row free text is already supported by the structured-output contract. A
 sync can place categorical and explanatory fields together under `row.ai`:
 
@@ -1243,11 +1296,14 @@ outcome of a sync. The current tracer already falls back to no-op when the
 extra/configuration is unavailable and catches exporter initialization and
 shutdown errors; the AI code must preserve that property.
 
-The current drt exporter is OTLP/gRPC, while Langfuse's current ingestion
-documentation says gRPC is not supported. Therefore direct drt-to-Langfuse
-export is **not verified by this amendment** and should not be advertised as
-working: it needs an OTLP/HTTP exporter or an operator-managed collector
-bridge, which is a separate implementation choice. Langfuse documentation
+drt now supports opt-in OTLP/HTTP protobuf export alongside the unchanged
+OTLP/gRPC default. Langfuse's current ingestion documentation says gRPC is
+not supported, so direct drt-to-Langfuse export remains **not verified live by
+this amendment** and must not be advertised as a verified integration. Use the
+standard OTLP/HTTP signal endpoint and header variables, or the additive drt
+protocol setting, only after verifying the exact path and authentication for
+the operator's deployment. An operator-managed collector bridge remains a
+valid alternative. Langfuse documentation
 also shows different authentication examples across its endpoint and
 migration pages (Basic auth in the endpoint guide; Bearer plus project-id in
 the migration example), so the exact headers must be verified for the
@@ -1389,3 +1445,101 @@ promoting unverified backend mapping to a drt contract.
 8. **Should drt integrate with Langfuse prompt management now?**
    **Recommendation:** no. Keep repository-owned `prompt_file` local and
    content-hashed; treat remote prompt management as a separate ADR.
+
+## Amendment proposal (2026-12-31) — opt-in AI generation in `drt plan`
+
+- **Status:** Accepted (2026-12-31; smallest-first PR)
+- **Scope:** Realtime AI only. Batch mode (and narrative mode) remains excluded.
+
+### Proposal
+
+Add an explicit `drt plan --generate-ai` opt-in. Without that flag, `drt plan`,
+`drt run --dry-run` and `drt run --dry-run --diff` continue to make no model
+calls and incur no model spend. The opt-in must also request the existing exact
+replay payload (`--include-values` plus an age recipient); otherwise it refuses
+rather than generating output that cannot be replayed exactly. The command
+must preflight cache misses, `max_rows` and `max_input_tokens` before the first
+model call, with the same fail-closed token policy as realtime `drt run`.
+
+Generation uses the existing post-transform, post-`sync.mask` row and merges a
+validated result only under `row.ai`. The human-readable plan review (text or
+Markdown) includes bounded `row.ai` values for the generated changed rows so a
+reviewer can approve the actual output. `plan.json` remains value-free apart
+from payload metadata, hashes and ordinary review metadata; a published review
+render can therefore be sensitive and must be treated as such.
+
+The generated destination-facing rows, including `row.ai`, are serialized into
+the existing adjacent age-encrypted exact-replay sidecar. This reuses ADR 0014's
+actual guarantees: the plan seals the sidecar hash/row-count/byte-count, the
+payload is bounded by the existing 10,000-row and 10 MiB caps, plaintext is
+kept in memory by drt, and the apply side rejects symlinks and oversized or
+swapped files. Masking is not inferred from the sidecar: the planner must pass
+only post-mask rows, and prompts and ordinary logs, run results, alerts and
+DLQ records must not contain raw prompts or outputs.
+
+`drt apply --exact` is the only delivery path for such a plan. It decrypts the
+reviewed rows, treats their `row.ai` values as authoritative, re-diffs those
+rows against the current destination, and sends them through the normal
+destination path without reading the source, consulting the AI cache, or
+calling a model. Thus the approved generated outputs—not a regenerated answer—
+are delivered. A non-exact `drt apply` refuses a generated-AI plan; it must not
+replan and spend, or silently fall back to a new model call.
+
+`skip_unchanged` applies while planning: a valid identity/fingerprint cache hit
+reuses its validated `row.ai` result and is excluded from both spend guards;
+misses consume the guards and call the model. Both hits and newly generated
+outputs are captured in the payload so exact apply delivers the reviewed rows.
+Exact apply bypasses this cache interaction entirely.
+
+The review itself is bounded to 50 displayed outputs and 500 characters per
+displayed value. The sealed `ai.review.hidden` and `ai.review.shortened` counts
+are metadata only; no AI output value is placed in `plan.json`. Exact apply
+reports both counts without values and requires `--accept-partial-review` to
+continue when either count is non-zero. The flag is not accepted for ordinary
+apply or non-AI plans. MCP remains value-free and has no exact replay path, so
+`drt_apply` cannot use this acknowledgment to bypass the generated-AI refusal.
+
+Provider refusal, invalid/truncated/schema-invalid output, delivery-unknown
+failure, prompt failure, or a guard failure makes the plan unavailable. A
+partially successful generation must not produce an applicable partial plan or
+sidecar; any in-memory partial results are discarded, and no automatic retry is
+authorized. A provider call that may have been accepted remains subject to the
+existing delivery-unknown accounting, so a later operator retry may spend
+again.
+
+The existing exact-replay controls apply unchanged: `--max-age` bounds the
+payload (24h by default), the plan claim makes it single-use, and a successful
+exact apply—including a no-op—deletes the sidecar unless `--keep-payload` is
+used. A failed apply leaves the sidecar for diagnosis, but its claimed plan is
+not reusable; the operator must create a new plan.
+
+### Smallest first PR
+
+Limit the first PR to realtime planner opt-in, fake-provider coverage for
+pre-spend guards/cache hits/output validation, rendering `row.ai` in the
+review view, extending the existing payload schema, and exact-apply refusal or
+delivery tests. Do not add batch recovery, a new sidecar/state backend, a new
+provider, MCP exposure, or changes to frozen Protocols. No live API calls are
+needed in CI.
+### Amendment — per-row AI provenance metadata (#1572)
+
+`sync.metadata_columns` may opt into four additional destination column names:
+`ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at`. They are
+valid only when `sync.ai` is configured; a non-AI sync is rejected rather than
+silently writing null bookkeeping. The fields are independent and absent by
+default, so existing configurations and payloads are unchanged.
+
+For a successful generation, `ai_provider` is the configured provider,
+`ai_model` is the model reported by the response (or `null` when that provider
+does not report one), and `ai_generated_at` is a per-value UTC timestamp,
+distinct from the run-level `synced_at`. `ai_template_hash` is a SHA-256 over
+the prompt template or loaded prompt-file content, ordered static context block
+content, and `output_schema`; row content is deliberately excluded. The same
+provenance is carried through realtime and Anthropic Message Batch delivery.
+
+The AI cache entry is extended additively with these four nullable values.
+Missing fields in old sidecars decode as null and remain cache hits, so enabling
+provenance cannot cause a second billed request. Cache hits retain the original
+provenance rather than receiving the current run's timestamp. None of these
+metadata settings participate in the request or batch configuration fingerprint;
+changing them cannot strand or invalidate a paid request.

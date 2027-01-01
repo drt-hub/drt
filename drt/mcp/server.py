@@ -232,9 +232,16 @@ def create_server(
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with success count, failed count, errors, and
-            (when ``compute_diff=True``) a ``diff`` field with the
-            structured preview.
+            Content-safe result summary with ``success``, ``failed``, and
+            ``errors``. AI syncs may also include ``ai_rows``,
+            ``ai_input_tokens_estimate``, ``rows_skipped_ai_filter`` (rows
+            rejected by ``sync.ai.deliver_if``), and
+            ``ai_rows_delivered_without_ai`` (rows accepted by a supported
+            template destination after a row-level AI failure). A raised
+            sync can still return a ``status: partial`` summary with the
+            same delivery counters. When ``compute_diff=True``, the result
+            includes a structured ``diff`` preview. Cache read/write
+            failures are non-fatal and appear as bounded ``warnings``.
         """
         return _run_sync(
             ctx,
@@ -330,7 +337,9 @@ def create_server(
         approval prompt. It recomputes the plan first (mirrors ``drt apply``,
         #1217) and refuses, writing nothing, when the plan drifted, was edited,
         is older than ``max_age``, was made in another environment, or was
-        already applied. A plan is single-use.
+        already applied. A plan is single-use. MCP has no exact-replay or
+        payload-decryption path; generated-AI plans are refused and cannot
+        bypass the CLI exact-apply partial-review gate.
 
         Args:
             plan_id: The id ``drt_plan`` returned. Plans not fetched with
@@ -365,6 +374,7 @@ def create_server(
             profile_name=profile_name,
             manifest_path=manifest_path,
             vars=vars,
+            allow_hooks=allow_hooks,
         )
 
     # -----------------------------------------------------------------------

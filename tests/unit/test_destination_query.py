@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.models import (
+    BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DuckDBDestinationConfig,
@@ -19,6 +20,7 @@ from drt.config.models import (
     SQLServerDestinationConfig,
 )
 from drt.destinations.query import (
+    _sql_has_collate_clause,
     execute_test_query,
     fetch_all_keys,
     fetch_failing_rows,
@@ -127,6 +129,22 @@ def _has_psycopg2() -> bool:
 needs_psycopg2 = pytest.mark.skipif(not _has_psycopg2(), reason="requires drt-core[postgres]")
 
 
+@pytest.mark.parametrize(
+    ("sql", "has_collate_clause"),
+    [
+        ("CREATE TABLE collate_users (collate_id VARCHAR, note VARCHAR DEFAULT 'collate')", False),
+        ('CREATE TABLE quoted_collate ("collate" VARCHAR)', False),
+        ("CREATE TABLE users (id VARCHAR) -- COLLATE NOCASE", False),
+        ("CREATE TABLE users (id VARCHAR /* COLLATE NOCASE */)", False),
+        ("CREATE TABLE users (id VARCHAR COLLATE NOCASE)", True),
+    ],
+)
+def test_collate_clause_scanner_ignores_non_clause_tokens(
+    sql: str, has_collate_clause: bool
+) -> None:
+    assert _sql_has_collate_clause(sql) is has_collate_clause
+
+
 def test_postgres_is_queryable() -> None:
     config = PostgresDestinationConfig(
         type="postgres",
@@ -143,6 +161,18 @@ def test_rest_api_is_not_queryable() -> None:
         type="rest_api",
         url="http://example.com",
         method="POST",
+    )
+    assert is_queryable(config) is False
+
+
+def test_bigquery_keyed_readback_is_not_queryable() -> None:
+    config = BigQueryDestinationConfig(
+        type="bigquery",
+        project="project",
+        dataset="dataset",
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
     )
     assert is_queryable(config) is False
 
@@ -1590,3 +1620,13 @@ def test_fetch_failing_rows_snowflake_smoke() -> None:
 
     assert rows == [{"ID": 1, "EMAIL": "a@example.com"}]
     conn.close.assert_called_once()
+
+
+def test_backslash_literal_does_not_hide_a_later_collate_clause() -> None:
+    from drt.destinations.query import _sql_has_collate_clause
+
+    sql = (
+        r"CREATE TABLE t(d VARCHAR DEFAULT('\'), k VARCHAR COLLATE nocase, e VARCHAR DEFAULT(''));"
+    )
+
+    assert _sql_has_collate_clause(sql)

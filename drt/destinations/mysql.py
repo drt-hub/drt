@@ -22,12 +22,18 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping, Sequence
+from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
 from drt.config.hooks import HookSqlValidationError, validate_mysql_hook_sql_shape
 from drt.config.models import DestinationConfig, MySQLDestinationConfig, SyncOptions
+from drt.config.query_tags import (
+    mysql_program_name_from_connection_string,
+    render_mysql_program_name,
+)
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.sql_base import (
@@ -50,6 +56,7 @@ _BACKFILL_KEY_TYPES = {
     "smallint",
     "tinyint",
 }
+_MYSQL_MAX_WAIT_TIMEOUT = 31_536_000
 _SERVER_TIMEOUT_GRACE_SECONDS = 2.0
 _KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 _MYSQL_QUERY_INTERRUPTED = 1317
@@ -186,6 +193,11 @@ class MySQLDestination(BaseSqlDestination):
         lock_conn = self._connect(config)
         try:
             cur = lock_conn.cursor()
+            # The named-lock session is otherwise idle while batches write on
+            # another connection. Keep MySQL from expiring it between batches;
+            # losing this session releases the lock and could let orphan
+            # cleanup drop the live shadow before the next verification.
+            cur.execute(f"SET SESSION wait_timeout = {_MYSQL_MAX_WAIT_TIMEOUT}")
             # DATABASE() covers dbname_env and connection strings.
             cur.execute(
                 "SELECT CONCAT('drt_swap:', SHA1(LOWER(CONCAT("
@@ -590,7 +602,7 @@ class MySQLDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(config, read_timeout=hook_read_timeout),
+            connect=lambda: self._connect_for_hook(config, hook_read_timeout, query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
@@ -599,6 +611,26 @@ class MySQLDestination(BaseSqlDestination):
             is_unknown_timeout=_is_mysql_read_timeout,
             map_error_code=_mysql_hook_error_code,
         )
+
+    def _connect_for_hook(
+        self,
+        config: MySQLDestinationConfig,
+        read_timeout: float | None,
+        query_tags: dict[str, str] | None,
+    ) -> Any:
+        """Keep destination hook connection doubles compatible with the old seam."""
+        kwargs: dict[str, Any] = {}
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        if query_tags is not None:
+            kwargs["query_tags"] = query_tags
+        try:
+            return self._connect(config, **kwargs)
+        except TypeError as exc:
+            if "query_tags" not in str(exc) or query_tags is None:
+                raise
+            kwargs.pop("query_tags")
+            return self._connect(config, **kwargs)
 
     @staticmethod
     def _quote_ident(table: str) -> str:
@@ -612,8 +644,9 @@ class MySQLDestination(BaseSqlDestination):
 
     # --- dialect hooks (#719) ---------------------------------------------
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
-        del query_tags
-        return self._connect(config)  # _connect is @classmethod(config) — #723
+        if query_tags is None:
+            return self._connect(config)  # _connect is @classmethod(config) — #723
+        return self._connect(config, query_tags=query_tags)
 
     def _qualify_ident(self, name: str) -> Any:
         return self._quote_ident(name)  # _quote_ident is @staticmethod
@@ -872,6 +905,117 @@ class MySQLDestination(BaseSqlDestination):
 
     def _old_name(self, table: str) -> str:
         return f"{table}__drt_old"
+
+    def list_orphan_swap_tables(
+        self,
+        config: DestinationConfig,
+        base_table: str,
+        older_than: timedelta | None = None,
+    ) -> list[str]:
+        """List only the fixed shadow belonging to the configured MySQL table.
+
+        ``__drt_old`` is deliberately not part of this result. After a
+        cutover it can contain the only recoverable copy of the pre-swap data
+        when cleanup or recovery was interrupted.
+        """
+        assert isinstance(config, MySQLDestinationConfig)
+        schema, configured_name = self._mysql_table_parts(config.table)
+        if base_table.rsplit(".", 1)[-1] != configured_name:
+            return []
+        shadow_name = f"{configured_name}__drt_swap"
+        conn = self._connect(config)
+        try:
+            cur = conn.cursor()
+            query = [
+                "SELECT table_schema, table_name",
+                "FROM information_schema.tables",
+                "WHERE table_type = 'BASE TABLE'",
+                "  AND table_name = %s",
+                "  AND table_schema = COALESCE(%s, DATABASE())",
+            ]
+            params: list[Any] = [shadow_name, schema]
+            if older_than is not None:
+                query.append(
+                    "  AND (create_time IS NULL OR create_time < "
+                    "DATE_SUB(NOW(), INTERVAL %s SECOND))"
+                )
+                params.append(int(max(0.0, older_than.total_seconds())))
+            cur.execute("\n".join(query), tuple(params))
+            rows = cur.fetchall()
+            result: list[str] = []
+            for row in rows:
+                row_schema, name = row.values() if isinstance(row, dict) else row
+                if name == shadow_name and (schema is None or row_schema == schema):
+                    result.append(f"{row_schema}.{name}")
+            return result
+        finally:
+            conn.close()
+
+    def drop_orphan_swap_tables(
+        self, config: DestinationConfig, tables: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Drop exact MySQL shadows, never ``__drt_old`` recovery tables.
+
+        The fixed shadow is protected by the same named lock used by a live
+        swap. A cleanup connection therefore refuses to drop it while a sync
+        still owns that lock.
+        """
+        assert isinstance(config, MySQLDestinationConfig)
+        schema, configured_name = self._mysql_table_parts(config.table)
+        shadow_name = f"{configured_name}__drt_swap"
+        old_name = f"{configured_name}__drt_old"
+        dropped: list[str] = []
+        failed: list[str] = []
+        conn = self._connect(config)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT DATABASE()")
+            current_schema = self._first_value(cur.fetchone())
+            expected_schema = schema or str(current_schema or "")
+            lock_name: str | None = None
+            if expected_schema:
+                cur.execute(
+                    "SELECT CONCAT('drt_swap:', SHA1(LOWER(CONCAT(%s, '.', %s))))",
+                    (expected_schema, configured_name),
+                )
+                lock_name = str(self._first_value(cur.fetchone()))
+
+            for full_name in tables:
+                if not full_name or full_name.count(".") != 1:
+                    failed.append(full_name)
+                    continue
+                table_schema, table_name = full_name.split(".", 1)
+                if (
+                    table_schema != expected_schema
+                    or table_name != shadow_name
+                    or table_name == old_name
+                ):
+                    failed.append(full_name)
+                    continue
+                try:
+                    assert lock_name is not None
+                    cur.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
+                    if self._first_value(cur.fetchone()) != 1:
+                        logging.getLogger(__name__).warning(
+                            "refusing to drop active MySQL swap shadow %s", full_name
+                        )
+                        failed.append(full_name)
+                        continue
+                    try:
+                        cur.execute(f"DROP TABLE IF EXISTS {self._quote_ident(full_name)}")
+                        conn.commit()
+                        dropped.append(full_name)
+                    finally:
+                        cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    failed.append(full_name)
+            return dropped, failed
+        finally:
+            conn.close()
 
     @staticmethod
     def _mysql_table_parts(table: str) -> tuple[str | None, str]:
@@ -1627,6 +1771,7 @@ class MySQLDestination(BaseSqlDestination):
         connect_timeout: float | None = None,
         read_timeout: float | None = None,
         write_timeout: float | None = None,
+        query_tags: dict[str, str] | None = None,
     ) -> Any:
         try:
             import pymysql
@@ -1660,6 +1805,11 @@ class MySQLDestination(BaseSqlDestination):
                 kwargs["read_timeout"] = read_timeout
             if write_timeout is not None:
                 kwargs["write_timeout"] = write_timeout
+            user_program_name = mysql_program_name_from_connection_string(conn_str)
+            if user_program_name is not None:
+                kwargs["program_name"] = user_program_name
+            elif query_tags is not None:
+                kwargs["program_name"] = render_mysql_program_name(query_tags)
             return pymysql.connect(**kwargs)
 
         # Fall back to individual parameters
@@ -1690,6 +1840,8 @@ class MySQLDestination(BaseSqlDestination):
             kwargs_individual["read_timeout"] = read_timeout
         if write_timeout is not None:
             kwargs_individual["write_timeout"] = write_timeout
+        if query_tags is not None:
+            kwargs_individual["program_name"] = render_mysql_program_name(query_tags)
 
         if config.ssl and config.ssl.enabled:
             ssl_dict: dict[str, Any] = {}

@@ -42,11 +42,11 @@ a mistyped path fails instead of writing to a new, empty database. To create one
 `python -c "import duckdb; duckdb.connect('app.duckdb').close()"`.
 
 The destination supports append-only `insert`, keyed `merge`, and
-destination-strategy `sync.mode: mirror` using parameterized, transactional
-batches. Mirror requires `destination.upsert_key`; it upserts every observed
-source row, then deletes destination rows whose key was not observed. The delete
-is skipped for an empty, interrupted, limited, or partially failed run, and
-runtime delete guards are transactional.
+staged local-file `replace` and destination-strategy `sync.mode: mirror` using
+parameterized, transactional batches. Mirror requires `destination.upsert_key`;
+it upserts every observed source row, then deletes destination rows whose key
+was not observed. The delete is skipped for an empty, interrupted, limited, or
+partially failed run, and runtime delete guards are transactional.
 
 ```yaml
 destination:
@@ -55,7 +55,29 @@ destination:
   table: main.users
   mode: merge                 # insert (default) | merge
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
+sync:
+  match_policy: update_only   # upsert (default) | update_only | create_only
+  write_policy: fill_empty    # overwrite (default) | fill_empty
 ```
+
+For a full replacement, set `sync.mode: replace` with
+`sync.replace_strategy: truncate` (the default). drt first writes every batch to a
+temporary table. Only after the whole source has been read does one transaction
+delete the old rows and insert the new ones, so an error, an interruption or a crash
+leaves the old rows in place. The table itself is never dropped or renamed, and keeps
+its constraints, defaults, indexes and views.
+
+- An empty source, or a run in which every row was rejected, leaves the old rows.
+- With `on_error: skip`, rows that drt rejects before the final step are reported and
+  the remaining rows replace the table. Rows that break a table constraint, such as a
+  duplicate key, are only found in the final step: the run then fails and the old rows
+  stay, also with `on_error: skip`.
+- A table with a `PRIMARY KEY` or `UNIQUE` constraint needs the `duckdb` package 1.3 or
+  later. A table with a separate `CREATE UNIQUE INDEX` is refused, because DuckDB
+  rejects rows that keep their key in that case; use a constraint instead.
+- `drt retry` refuses `replace`, because the failed rows are not a full snapshot.
+- `state.audit_trail` records nothing for `replace`, because rows reach the target only
+  after the last batch. The same applies to `replace_strategy: swap` elsewhere.
 
 For mirror, set the sync mode and keep the same key:
 
@@ -74,14 +96,23 @@ Relative destination paths resolve against the project directory. Empty and
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
 destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
-DDL, but not `replace`, tracked/diff mirror strategies, mirror scope, backfill
-or hooks. `drt test`,
+DDL, staged replace, and destination-strategy mirror, but not tracked/diff mirror
+strategies, mirror scope, backfill, hooks, `fill_empty`, or
+non-default `match_policy`. `replace_strategy: swap` is refused because the
+local implementation never renames the target. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
 write to it. `destination.table` is either `table` or `schema.table`; three-part
 `catalog.schema.table` names are rejected because this local destination has no
-catalog support. DuckDB destination planning is available for the supported
-insert/merge/mirror write shapes when the sync has an `upsert_key`.
+catalog support. On keyed `merge`, `sync.match_policy: update_only` updates only
+existing keys and `create_only` inserts only new keys; a non-matching row is
+skipped and counted as `skipped_no_match`. `sync.write_policy: fill_empty`
+updates only NULL or space-only target values (new rows are inserted normally).
+Both policies are rejected for append-only `insert`; non-default `match_policy`
+is also rejected for `mirror`, while `fill_empty` is applied to mirror's keyed
+upsert pass before the delete pass. DuckDB destination planning is available
+for the supported insert/merge/mirror write shapes when the sync has an
+`upsert_key`.
 
 A preview checks each value against its column type. It does not predict rows that the
 load rejects for a duplicate `upsert_key` within a batch or a NULL in a `NOT NULL`
@@ -130,8 +161,8 @@ rules before this type-fidelity check.
 | naive `datetime.time` | `TIME` | `datetime.time` | Exact |
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
-| `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
-| `str` | `ENUM` | `str` | Exact only when the value is one of the labels declared by the target type; other strings are row errors |
+| `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; usable as an `upsert_key` only when the target table has DuckDB's default binary collation |
+| `str` | `ENUM` | `str` | Exact, including as an `upsert_key`, when the value is one of the labels declared by the target type; other strings are row errors |
 | `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
 | `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
 | `dict` | DuckDB `STRUCT` or `MAP` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
@@ -199,9 +230,25 @@ any declared type, including unsupported types, and all-`NULL` source columns
 may still be compared because no value can be altered.
 
 `upsert_key` read-back accepts exact integer, DECIMAL, BOOLEAN, DATE, TIME,
-UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. JSON and VARCHAR keys,
-and keys whose equality depends on an unverified or unsupported coercion, fail
-closed before a keyed read.
+UUID, BLOB, ENUM, naive TIMESTAMP, and TIMESTAMPTZ columns. VARCHAR keys are accepted
+only when the target table has no explicit collation and the read connection's
+default collation is DuckDB's binary default. A table with any explicit
+`COLLATE` clause is conservatively unavailable because DuckDB's catalog does not
+expose the per-column collation needed to prove key equality. JSON and keys
+whose equality depends on an unverified or unsupported coercion fail closed
+before a keyed read.
+
+For the exact diff contract, DECIMAL values are normalized to the target scale
+before comparison, so `Decimal("1.2")`, `Decimal("1.20")`, and the stored
+`DECIMAL(10,2)` value compare equal. Non-zero digits that would be rounded, an
+overflow in the declared precision, or a Python type that DuckDB would coerce
+make the result unavailable; drt never reports an unchanged row from such an
+ambiguous comparison. TIMESTAMPTZ values are normalized to UTC instants, so
+different aware timezones compare equal when they identify the same instant;
+NULL remains equal only to NULL. Under the binary VARCHAR contract, Python
+string equality is used, so case, accents, trailing spaces, NUL bytes, and
+Unicode normalization differences are distinct unless the strings are exactly
+equal. Non-binary collations remain unavailable.
 
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`

@@ -62,14 +62,18 @@ When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and t
 | `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
 
 The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
-Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
-Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
-`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+Snowflake, Databricks, PostgreSQL, and MySQL additionally get native tagging
+(BigQuery job `labels`, Snowflake session `QUERY_TAG`, Databricks `query_tags`, PostgreSQL
+`application_name`, and MySQL `program_name` connection attributes),
+so the engine's query history/activity views can attribute work per sync without grepping SQL
+text. Native values are sanitized and bounded for each engine; the SQL-comment fallback remains
+in place. ClickHouse, DuckDB, and SQL Server use only the universal comment.
 `sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
 paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
 that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
 id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
-to turn it off entirely.
+to turn it off entirely. Do not put secrets in `query_tagging.extra`, because tag values may be
+sent in SQL comments or warehouse query metadata.
 
 ### Project vars (#783)
 
@@ -293,9 +297,9 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports truncate replace and staged destination mirror
-  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate only
-  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports replace (truncate or plain-table swap) and destination-strategy mirror; DuckDB supports staged truncate replace and destination-strategy mirror
+  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate or plain-table swap; DuckDB accepts truncate only
+  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + ClickHouse (update_only only) + DuckDB + SQL Server (destination.mode: merge) + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); ClickHouse rejects create_only because ReplacingMergeTree merges are eventual and its insert path is not atomic; other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
   write_policy_overrides:  # optional: exact destination column/property name -> policy
     lifecycle_stage: overwrite
@@ -348,31 +352,67 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; MCP/serve require server-owner opt-in
+  ai:                       # optional (#1406, ADR 0028): realtime or one-batch execution for `drt run`; MCP/serve require server-owner opt-in
     provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
-    mode: realtime           # `realtime` or `batch`; batch is a fail-closed PR 1 seam
+    mode: realtime           # `realtime` or `batch`; batch is Anthropic-only and `drt run` only
+    on_failure: error        # `error` (default) | `deliver_without_ai` (realtime template destinations only)
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
+    output_columns:                       # optional: output_schema property -> destination column
+      segment: customer_segment           # only declared top-level properties; targets must be unique
+    include_ai: true                      # optional, default true; also deliver the nested `ai` object
+    deliver_if:                            # optional exact match against one required top-level output property
+      path: segment
+      equals: qualified
     max_rows: 1000
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
-    batch:                    # only with mode: batch; execution is not implemented yet
+    batch:                    # only with mode: batch; one provider batch per sync
       max_requests: 10000     # positive, <= 100000; operator bound
       poll_interval: 60s      # positive duration; status-poll interval
+    # AnthropicAdapter bounds one streamed results response at 256 MiB total
+    # by default; max_result_bytes may lower that adapter-level limit.
     auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY
     base_url: https://llm.example.test/v1  # required for openai_compatible
     allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in
     compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
+    # output_columns/include_ai are validated before extraction/model spend and apply to
+    # realtime, cache-hit, batch, DLQ, and managed-table delivery paths.
+    # deliver_if filters schema-valid fresh results and cache hits before destination delivery;
+    # on_failure: deliver_without_ai cannot be combined with deliver_if or output_columns.
+    narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
+      input: prepared_rows     # only accepted input shape
+      prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
+      # prompt_file: prompts/weekly-narrative.md  # bounded, project-relative UTF-8 Jinja file
+      output_schema: {type: object, properties: {narrative: {type: string}}, required: [narrative], additionalProperties: false}
+      order_by: [week, segment]  # or snapshot_key: unique_ordered_id
+      max_rows: 5000
+      max_chunks: 50
+      max_calls: 51
+      max_input_tokens: 100000
+      max_output_tokens: 512
+      max_total_output_tokens: 25600
+      skip_unchanged: false
+      key: weekly-summary       # required narrative product identity
+      on_error: skip            # skip | fail
+      delivery:                 # optional explicit delivery
+        type: run_artifact      # only accepted target in PR 1
+        path: narratives/{sync_name}/{sync_run_id}.json
+    # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
     sync_name: _drt_sync_name  # the sync's own name — off by default even when the other two are set
+    ai_provider: _drt_ai_provider        # optional; configured provider, null for legacy cache provenance
+    ai_model: _drt_ai_model              # optional; provider-reported model, otherwise null
+    ai_template_hash: _drt_ai_template   # optional; prompt/context/schema hash, never row values
+    ai_generated_at: _drt_ai_generated   # optional; generation time; cache hits retain the original value
     # runs LAST of every transform (after mask) — column names here are already destination-facing (chosen
     # directly, not derived), and values are engine bookkeeping, not source data, so nothing to rename/mask.
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
@@ -453,6 +493,15 @@ For a realtime run, `SyncResult.ai_rows_skipped_unchanged` and the matching
 `run_results.json` field count cache hits; those rows still pass through the
 destination load with their cached `row.ai` values.
 
+`SyncResult.ai_rows_delivered_without_ai` and the matching
+`run_results.json` field count rows accepted by a supported template
+destination after a row-level realtime AI failure when
+`on_failure: deliver_without_ai` is enabled. `SyncResult.skipped_ai_filter`
+and `rows_skipped_ai_filter` count rows rejected by `deliver_if`; those rows
+never reach the destination, DLQ, or idempotency ledger. Cache read/write
+failures are non-fatal and add a bounded warning to the result, once per
+operation per run, while the run continues without cache support.
+
 `sync.backfill` executes sequential `[low, high)` cursor windows and resumes
 from the exclusive boundary checkpoint written after each fully consumed,
 finalized, DLQ-flushed, destination-acknowledged window. Empty windows advance.
@@ -477,8 +526,9 @@ transaction-control statements because MySQL may implicitly commit them. If the
 kill cannot be issued, the hook outcome is unknown because the statement may
 still be running. Rollback applies only to transactional tables such as InnoDB;
 drt does not inspect table engines.
-`on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
-0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
+`on_run_start` and `on_run_end` execute for normal `drt run` and normal CLI
+apply when enabled by the applicable owner-controlled entry point. `drt run`
+opts into hooks and realtime AI by design. MCP and
 `drt serve` use the same runner only when the server owner starts them with
 `--allow-hooks` and/or `--allow-ai-execution`; those are server settings, not
 MCP request fields, and both default to off. Airflow, Prefect, and dagster-drt
@@ -487,20 +537,28 @@ remain fail-closed. Dry-run never executes hooks. With the server-owner
 endpoint for rendered prompts but never generates model output; without that
 setting, `sync.ai` is rejected before source extraction.
 
+`drt apply` has its own operator-controlled `--allow-hooks` flag, defaulting to
+off. A hook-bearing change is refused before the plan is claimed unless the
+flag is passed. Apply confirmation lists the configured hook phases that will
+execute; exact replay lists only destination `post_load`, because source and
+project phases have no source to run against. Planning and apply verification
+replans never execute hook SQL.
+
 ### Write policy (`sync.write_policy`, #1238)
 
 `write_policy: fill_empty` writes a column only when the destination's value is
 NULL, an empty string or only spaces; an existing value is never replaced (new rows
 are inserted in full). `write_policy_overrides` sets one column the other way. A
 non-text column is empty only when NULL; a stored `0` is a value. Supported on
-**PostgreSQL and MySQL** (upsert and `update_only`), **Snowflake** (the upsert
+**PostgreSQL and MySQL** (upsert and `update_only`), **DuckDB** (keyed merge,
+including `update_only`), **Snowflake** (the upsert
 `MERGE` path, including mirror), and **Databricks** (the staging-sourced Delta
 `MERGE`, composed with sparse-row presence flags, including mirror), and
 **BigQuery** (each typed-temp-table sparse `MERGE`, including mirror), and
 **HubSpot** (fail-closed batch read of ≤100 IDs, then filtered PATCH; new records
 POSTed in full). Snowflake, Databricks, and BigQuery do not support `update_only`;
-HubSpot does. Other destinations fail fast. The three warehouse destinations
-require destination `mode: merge` for an ordinary upsert
+HubSpot does. Other destinations fail fast. Snowflake, Databricks, BigQuery, and
+DuckDB require destination `mode: merge` for an ordinary upsert
 (`sync.mode: mirror` forces it); `mode: insert` is refused rather than silently
 ignoring the policy. Databricks and BigQuery semi-structured columns are empty
 only when SQL NULL. BigQuery determines text columns from the target schema. If
@@ -967,13 +1025,22 @@ destination:
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
   manage_table: true                 # optional managed CREATE/ALTER
   on_schema_change: append_new_columns # fail | ignore | append_new_columns
+sync:
+  match_policy: update_only           # upsert (default) | update_only | create_only
+  write_policy: fill_empty             # overwrite (default) | fill_empty
 ```
 
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
-`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+after the live verification planned in ADR 0026 PR 7. `sync.mode: replace` is supported
+with `replace_strategy: truncate`: DuckDB stages every batch in a temporary session table,
+then performs one target `DELETE` + `INSERT` transaction only after the source stream
+completes. The target object is never dropped or renamed. Destination-strategy `mirror`
+is supported with a keyed merge target; tracked/diff mirror, scope, and backfill in mirror
+mode are rejected. Keyed `merge` supports `match_policy: update_only` / `create_only`,
+`write_policy: fill_empty`, and windowed backfill; `insert`, replace, and mirror
+combinations with those policies are rejected at config validation. Managed CREATE/ALTER is previewed by plan and
 dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`
@@ -1368,9 +1435,9 @@ destination:
 
 > Uses transaction-scoped `UPDATE`-then-`INSERT` with `UPDLOCK, HOLDLOCK`; it
 > never uses SQL Server `MERGE`. `sync.mode: replace` supports
-> `replace_strategy: truncate` only. SQL Server preflights foreign-key references,
-> security policies, system-versioned tables, and ALTER permission before truncating;
-> it never falls back to DELETE. Mirror,
+> `replace_strategy: truncate` and plain-table `replace_strategy: swap`. SQL Server
+> preflights truncate safety and refuses swap when a `SELECT INTO` shadow would
+> lose metadata. Mirror,
 > tracked/diff mirror strategies, hooks, and windowed backfill are unsupported.
 
 ### `type: clickhouse` (destination)

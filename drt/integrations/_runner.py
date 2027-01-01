@@ -8,14 +8,21 @@ Keep this free of any orchestrator dependency.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from drt._identifiers import new_run_id
-from drt.engine.invocation import SyncInvocationContext, get_watermark_storage, run_sync_once
+from drt.destinations.base import SyncResult
+from drt.engine.invocation import (
+    InvocationHookService,
+    SyncInvocationContext,
+    get_watermark_storage,
+    record_run_hook_failure,
+    run_query_tags,
+    run_sync_once,
+)
 
 if TYPE_CHECKING:
     from drt.config.sync_options import SyncConfig
-    from drt.destinations.base import SyncResult
     from drt.state.manager import StateStore
 
 
@@ -99,6 +106,7 @@ def run_drt_sync_result(
     profile_config: Any | None = None,
     source: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     """Run a sync for an integration that needs the internal result object.
 
@@ -118,6 +126,7 @@ def run_drt_sync_result(
         profile_config=profile_config,
         source=source,
         sync_config=sync_config,
+        execute_project_run_hooks=execute_project_run_hooks,
     )
 
 
@@ -184,6 +193,7 @@ def _run_in_project_result(
     profile_config: Any | None = None,
     source: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     from drt.config.credentials import secrets_project_dir
 
@@ -207,6 +217,7 @@ def _run_in_project_result(
             profile_config,
             source,
             sync_config,
+            execute_project_run_hooks,
         )
 
 
@@ -222,6 +233,7 @@ def _run_drt_sync_scoped(
     profile_config: Any | None = None,
     source_override: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     from pydantic import ValidationError
 
@@ -261,7 +273,12 @@ def _run_drt_sync_scoped(
     # defensive for alternate parser implementations without weakening the
     # validation path for real parsed integrations.
     if isinstance(project, ProjectConfig) and isinstance(sync, SyncConfig):
-        ensure_hook_configuration(project, [sync], source_type=prof.type)
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=prof.type,
+            allow_project_run_hooks=allow_hooks,
+        )
     if isinstance(sync, SyncConfig):
         ensure_sync_hooks_allowed(
             sync,
@@ -269,6 +286,7 @@ def _run_drt_sync_scoped(
             entry_point=hook_entry_point,
             project=project if isinstance(project, ProjectConfig) else None,
             source_type=prof.type,
+            allow_project_run_hooks=allow_hooks,
         )
     source = source_override if source_override is not None else _get_source(prof)
     # Always build the bundle — even when the caller supplies their own
@@ -299,17 +317,47 @@ def _run_drt_sync_scoped(
         project_dir=pdir,
         allow_hooks=allow_hooks,
         hook_entry_point=hook_entry_point,
+        allow_project_run_hooks=allow_hooks,
         allow_ai_execution=allow_ai_execution,
         ai_entry_point="run" if allow_ai_execution else "serve",
         project=project,
     )
-    result = run_sync_once(
-        sync,
-        invocation_context,
-        prof,
-        destination_factory=_get_destination,
-        watermark_factory=_watermark_storage,
-    )
+
+    def operation() -> SyncResult:
+        return run_sync_once(
+            sync,
+            invocation_context,
+            prof,
+            destination_factory=_get_destination,
+            watermark_factory=_watermark_storage,
+        )
+
+    if execute_project_run_hooks and allow_hooks:
+        hook_service = InvocationHookService(
+            source=source,
+            profile=prof,
+            project=project,
+            run_id=invocation_context.run_id,
+            project_variables=project.vars,
+            query_tags=run_query_tags(project.query_tagging, invocation_context.run_id),
+            dry_run=dry_run,
+        )
+        result = cast(
+            SyncResult,
+            hook_service.execute(
+                operation,
+                summarize=lambda value: (
+                    [{"rows_synced": value.success}],
+                    int(value.failed > 0),
+                    value.skipped,
+                    bool(getattr(value, "interrupted", False)),
+                ),
+            ),
+        )
+        if hook_service.end_error is not None:
+            record_run_hook_failure(result, hook_service.end_error)
+    else:
+        result = operation()
     setattr(result, "_drt_ai_enabled", sync.sync.ai is not None)
 
     return result
@@ -330,6 +378,12 @@ def _result_to_dict(sync_name: str, dry_run: bool, result: SyncResult) -> dict[s
     }
     if result.hook_outcomes:
         response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
+    if result.warnings:
+        response["warnings"] = list(result.warnings)
+    if result.run_hook_failure is not None:
+        response["run_hook_failure"] = dict(result.run_hook_failure)
     if getattr(result, "_drt_ai_enabled", False):
         response["ai_rows"] = result.ai_rows
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate

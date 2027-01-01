@@ -78,6 +78,11 @@ def plan(
         "--include-values",
         help="Write destination-facing rows to an adjacent age-encrypted .payload sidecar.",
     ),
+    generate_ai: bool = typer.Option(
+        False,
+        "--generate-ai",
+        help="Opt in to realtime AI generation while planning; requires --include-values.",
+    ),
     recipient: list[str] | None = typer.Option(
         None,
         "--recipient",
@@ -121,6 +126,9 @@ def plan(
     if recipient and not include_values:
         print_error("--recipient is only valid with --include-values.")
         raise typer.Exit(1)
+    if generate_ai and not include_values:
+        print_error("--generate-ai requires --include-values and an age recipient.")
+        raise typer.Exit(1)
     if include_values and out is None and not all_syncs:
         print_error("--include-values requires --out (or use --all with --out-dir).")
         raise typer.Exit(1)
@@ -146,6 +154,7 @@ def plan(
             profile_name,
             manifest_path,
             include_values,
+            generate_ai,
             recipients,
             max_payload_rows,
         )
@@ -161,6 +170,8 @@ def plan(
             manifest_path=manifest_path,
             include_values=include_values,
             allow_api_reads=True,
+            generate_ai=generate_ai,
+            max_payload_rows=max_payload_rows,
         )
         plan_obj = plan_ctx.plan
         payload_bytes = (
@@ -317,6 +328,7 @@ def _plan_all(
     profile_name: str | None,
     manifest_path: Path | None,
     include_values: bool,
+    generate_ai: bool,
     recipients: list[str],
     max_payload_rows: int,
 ) -> None:
@@ -374,6 +386,8 @@ def _plan_all(
                 manifest_path=manifest_path,
                 include_values=include_values,
                 allow_api_reads=True,
+                generate_ai=generate_ai,
+                max_payload_rows=max_payload_rows,
             )
             one = context.plan
             if include_values:

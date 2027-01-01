@@ -15,7 +15,13 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from drt._identifiers import new_run_id
-from drt.engine.invocation import SyncInvocationContext, run_sync_once
+from drt.engine.invocation import (
+    InvocationHookService,
+    SyncInvocationContext,
+    record_run_hook_failure,
+    run_query_tags,
+    run_sync_once,
+)
 
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
@@ -183,30 +189,23 @@ def run_sync(
             project=project,
             source_type=getattr(profile, "type", ""),
             full_refresh=full_refresh,
+            allow_project_run_hooks=allow_hooks,
         )
     except ValueError as exc:
         return {"error": str(exc)}
     try:
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=getattr(profile, "type", ""),
+            allow_project_run_hooks=allow_hooks,
+        )
     except ValueError as exc:
         return {"error": str(exc)}
     source = _get_source(profile)
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
     watermark_storage = get_watermark_storage(sync, ctx.project_dir)
-    if full_refresh and not dry_run:
-        # Clear both watermark sources, mirroring `drt run --full-refresh`.
-        # engine/sync.py reads watermark_storage first and the state manager's
-        # cursor only when no storage is configured, so clearing one alone is
-        # silently a no-op in the other configuration.
-        #
-        # `not dry_run` guard (#876): dry_run is documented as a read-only
-        # preview, and a stored watermark is data — clearing it for real
-        # under dry_run=True contradicted that contract (same bug as the
-        # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
-        if watermark_storage is not None:
-            watermark_storage.delete(sync_name)
-        state_mgr.reset(sync_name)
 
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
@@ -242,6 +241,7 @@ def run_sync(
         project_dir=ctx.project_dir,
         allow_hooks=allow_hooks,
         hook_entry_point="MCP run_sync",
+        allow_project_run_hooks=allow_hooks,
         allow_ai_execution=allow_ai_execution,
         ai_entry_point="run" if allow_ai_execution else "mcp",
         project=project,
@@ -249,21 +249,57 @@ def run_sync(
         backfill_start=backfill_start,
         backfill_end=backfill_end,
     )
-    try:
-        result = run_sync_once(
+    hook_service = InvocationHookService(
+        source=source,
+        profile=profile,
+        project=project,
+        run_id=invocation_context.run_id,
+        project_variables=project.vars,
+        query_tags=run_query_tags(project.query_tagging, invocation_context.run_id),
+        dry_run=dry_run,
+    )
+
+    def execute_sync() -> Any:
+        if full_refresh and not dry_run:
+            # Clear both watermark sources, mirroring `drt run --full-refresh`.
+            # This remains after on_run_start so project hooks are the same
+            # invocation barrier as the CLI.
+            if watermark_storage is not None:
+                watermark_storage.delete(sync_name)
+            state_mgr.reset(sync_name)
+        return run_sync_once(
             sync,
             invocation_context,
             profile,
             destination_factory=_get_destination,
             watermark_factory=get_watermark_storage,
         )
+
+    def summarize_sync(value: Any) -> tuple[list[dict[str, object]], int, int, bool]:
+        return (
+            [{"rows_synced": value.success}],
+            int(value.failed > 0),
+            value.skipped,
+            bool(getattr(value, "interrupted", False)),
+        )
+
+    try:
+        result = hook_service.execute(
+            execute_sync,
+            summarize=summarize_sync,
+        )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata, hook_failure_metadata
+        from drt.engine.sync import (
+            backfill_failure_metadata,
+            hook_failure_metadata,
+            sync_failure_metadata,
+        )
         from drt.sources.base import SqlHookExecutionError
 
         failure_metadata = backfill_failure_metadata(exc)
         hook_metadata = hook_failure_metadata(exc)
+        failure_counts = sync_failure_metadata(exc)
         if isinstance(exc, ValueError) and str(exc).startswith("Unknown --diff-fields"):
             return {
                 "sync_name": sync_name,
@@ -287,9 +323,34 @@ def run_sync(
                         "warnings": hook_metadata.get("warnings", []),
                     }
                 )
+            if failure_counts is not None:
+                hook_failure_response.update(failure_counts)
             return hook_failure_response
         if not isinstance(exc, GuardTripped) and failure_metadata is None:
-            raise
+            if failure_counts is None:
+                raise
+            rows_synced = int(failure_counts.get("rows_synced", 0))
+            # A dry run counts previewed rows as synced; nothing was delivered.
+            # Under replace, loaded rows may still sit in a shadow table that was
+            # never swapped in, so the count does not prove delivery.
+            if dry_run or sync.sync.mode == "replace" or rows_synced <= 0:
+                raise
+            partial_failure_response: dict[str, Any] = {
+                "sync_name": sync_name,
+                "dry_run": dry_run,
+                "success": rows_synced,
+                "failed": int(failure_counts.get("rows_failed", 0)),
+                "errors": [str(exc)],
+            }
+            partial_failure_response.update(failure_counts)
+            partial_failure_response.update(
+                {
+                    "success": rows_synced,
+                    "failed": int(failure_counts.get("rows_failed", 0)),
+                    "status": "partial",
+                }
+            )
+            return partial_failure_response
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
@@ -299,6 +360,8 @@ def run_sync(
         }
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
+        if failure_counts is not None:
+            failure_response.update(failure_counts)
         if failure_metadata is not None:
             failure_response.update(failure_metadata)
         return failure_response
@@ -310,6 +373,12 @@ def run_sync(
         "failed": result.failed,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
     }
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
+    if getattr(result, "ai_rows_delivered_without_ai", 0):
+        response["ai_rows_delivered_without_ai"] = result.ai_rows_delivered_without_ai
+    if result.warnings:
+        response["warnings"] = list(result.warnings)
     if result.ddl:
         response["ddl"] = result.ddl
     if result.hook_outcomes:
@@ -348,4 +417,8 @@ def run_sync(
         from drt.cli.output import diff_to_dict
 
         response["diff"] = diff_to_dict(diff_value)
+    if hook_service.end_error is not None:
+        failure_metadata = record_run_hook_failure(result, hook_service.end_error)
+        response["run_hook_failure"] = failure_metadata
+        response["warnings"] = list(result.warnings)
     return response

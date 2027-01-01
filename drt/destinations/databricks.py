@@ -50,20 +50,29 @@ Example sync YAML:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import logging
 import re
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import (
+    HookSqlValidationError,
+    validate_databricks_hook_sql_shape,
+    validate_hook_sql_shape,
+)
 from drt.config.models import DatabricksDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import record_row_error
 from drt.destinations.sql_base import BaseSqlDestination, _union_columns
 from drt.destinations.sql_utils import check_mirror_supported, tagged_cursor
 from drt.engine.guards import GuardTripped, run_cleanup_preserving_guard, verify_committed_delete
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
+from drt.sources.hooks import dbapi_hook_executor, safe_error_code
 
 _SWAP_SUFFIX = "__drt_swap"
 _SWAP_RUN_SUFFIX = "__drt_swap_"
@@ -72,6 +81,52 @@ _MAX_IDENTIFIER_LENGTH = 255
 MAX_SWAP_SHADOWS = 3
 logger = logging.getLogger(__name__)
 _ALLOW_COLUMN_DEFAULTS = "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')"
+
+
+def _is_databricks_statement_timeout(exc: BaseException) -> bool:
+    """Recognize Databricks SQL's server-side statement timeout outcome."""
+    values = {getattr(exc, name, None) for name in ("error_code", "sqlstate", "sql_state")}
+    context = getattr(exc, "context", None)
+    if isinstance(context, Mapping):
+        values.update(context.get(name) for name in ("error-code", "error_code", "sqlstate"))
+    return (
+        any(value in {"QUERY_EXECUTION_TIMEOUT_EXCEEDED", "HYT00", "57014"} for value in values)
+        or "timeout" in type(exc).__name__.casefold()
+    )
+
+
+def _is_databricks_connection_loss(exc: BaseException) -> bool:
+    """Recognize transport/service failures whose DML delivery is ambiguous."""
+    if _is_databricks_statement_timeout(exc):
+        return False
+    try:
+        dbsql_exc: Any = getattr(importlib.import_module("databricks.sql"), "exc", None)
+    except ImportError:
+        dbsql_exc = None
+    driver_classes = tuple(
+        cls
+        for cls in (
+            getattr(dbsql_exc, "OperationalError", None) if dbsql_exc else None,
+            getattr(dbsql_exc, "RequestError", None) if dbsql_exc else None,
+            getattr(dbsql_exc, "InterfaceError", None) if dbsql_exc else None,
+        )
+        if isinstance(cls, type)
+    )
+    if driver_classes and isinstance(exc, driver_classes):
+        return True
+    if type(exc).__name__.casefold() in {
+        "operationalerror",
+        "requesterror",
+        "interfaceerror",
+        "connectionerror",
+    }:
+        return True
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "sql_state", None)
+    return isinstance(sqlstate, str) and sqlstate.startswith("08")
+
+
+class _DatabricksHookStatementNotAllowed(Exception):
+    """Marker for a hook outside Databricks' single-DML safety contract."""
 
 
 def _value_expressions(
@@ -1645,6 +1700,81 @@ class DatabricksDestination(BaseSqlDestination):
                 return int(result)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute exactly one tagged DML statement on a fresh Databricks session.
+
+        Databricks' connector defaults to autocommit, where each statement is
+        its own transaction. The timeout SET is session configuration and the
+        hook DML is deliberately not wrapped in explicit transaction control:
+        a single Delta/managed-Iceberg DML statement is the atomic unit we can
+        prove here. A lost response is unknown because the statement may have
+        committed; this path never retries it.
+        """
+        assert isinstance(config, DatabricksDestinationConfig)
+        phase = str(context["phase"])
+        if len(statements) != 1:
+            raise SqlHookExecutionError(
+                HookStatementOutcome(
+                    phase=phase,
+                    index=1,
+                    status="failed",
+                    duration_seconds=0.0,
+                    error_code="hook_statement_not_allowed",
+                )
+            )
+
+        native_tags = dict(query_tags or {})
+        if query_tags is not None:
+            native_tags["hook_phase"] = phase
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            seconds = max(1, int(timeout))
+            cur.execute(f"SET STATEMENT_TIMEOUT = {seconds}")
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            try:
+                validate_databricks_hook_sql_shape(statement.sql)
+                validate_hook_sql_shape(tagged_sql)
+                stripped = tagged_sql.rstrip()
+                semicolon = stripped.find(";")
+                if semicolon >= 0 and semicolon != len(stripped) - 1:
+                    raise HookSqlValidationError("multiple statements")
+            except HookSqlValidationError:
+                raise _DatabricksHookStatementNotAllowed from None
+            cur.execute(tagged_sql)
+
+        def map_error(exc: BaseException) -> str:
+            if isinstance(exc, _DatabricksHookStatementNotAllowed):
+                return "hook_statement_not_allowed"
+            return safe_error_code(exc)
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config, query_tags=native_tags),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            execute_statement=execute_statement,
+            autocommit=True,
+            client_watchdog=False,
+            is_timeout=_is_databricks_statement_timeout,
+            is_unknown=_is_databricks_connection_loss,
+            map_error_code=map_error,
+        )
 
     # --- dialect hooks (#720 phase 1) -------------------------------------
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:

@@ -35,6 +35,14 @@ Mutations rewrite affected parts and are expensive — mirror mode is
 appropriate for small/medium reference tables, not for high-volume
 fact tables.
 
+``sync.match_policy: update_only`` is also supported. It reads the existing
+keys and applies matching rows with synchronous ``ALTER TABLE ... UPDATE``
+mutations; rows without a target key are skipped. ``create_only`` remains
+rejected because ClickHouse has no atomic keyed insert/uniqueness primitive:
+``ReplacingMergeTree`` resolves duplicate keys only during eventual merges,
+so an insert-only filter cannot guarantee that an existing logical row stays
+untouched.
+
 Requires: pip install drt-core[clickhouse]
 
 Example sync YAML:
@@ -52,9 +60,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -130,6 +139,10 @@ class ClickHouseDestination:
         """Declare the advanced sync modes implemented by ClickHouse."""
         return frozenset({"replace", "mirror"})
 
+    def supported_match_policies(self) -> frozenset[str]:
+        """ClickHouse can update existing rows, but cannot guarantee create-only."""
+        return frozenset({"upsert", "update_only"})
+
     def prepare_table(
         self,
         records: list[dict[str, Any]],
@@ -204,7 +217,7 @@ class ClickHouseDestination:
                 return TablePreparation(self._managed_encode_json_columns(records))
 
         table_q = self._quote_ident(config.table)
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         ddl: list[str] = []
         warnings: list[str] = []
         try:
@@ -1409,6 +1422,94 @@ class ClickHouseDestination:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
 
+    def list_orphan_swap_tables(
+        self,
+        config: DestinationConfig,
+        base_table: str,
+        older_than: timedelta | None = None,
+    ) -> list[str]:
+        """List exact legacy and per-run ClickHouse swap shadows.
+
+        Current runs use ``<table>__drt_swap_<16 hex>``; releases before the
+        per-run shadow change used exactly ``<table>__drt_swap``. No other
+        prefix match is accepted. ClickHouse has no portable table-creation
+        timestamp in this catalog, so ``older_than`` is best-effort and is
+        intentionally reported rather than guessed from modification time.
+        """
+        assert isinstance(config, ClickHouseDestinationConfig)
+        configured_database, _, configured_name = config.table.rpartition(".")
+        base_database, _, base_name = base_table.rpartition(".")
+        if configured_name != (base_name or base_table):
+            return []
+        if configured_database and base_database and configured_database != base_database:
+            return []
+        if older_than is not None:
+            logger.info(
+                "older_than filter requested but ClickHouse table age is not reliable; "
+                "returning all exact swap-name matches"
+            )
+
+        pattern = rf"^{re.escape(configured_name)}__drt_swap(?:_[0-9a-fA-F]{{16}})?$"
+        client = self._connect(config)
+        try:
+            database_clause = (
+                "database = {database_name:String}"
+                if configured_database
+                else "database = currentDatabase()"
+            )
+            parameters: dict[str, Any] = {
+                "legacy_name": f"{configured_name}__drt_swap",
+                "pattern": pattern,
+            }
+            if configured_database:
+                parameters["database_name"] = configured_database
+            result = client.query(
+                "SELECT database, name FROM system.tables "
+                f"WHERE {database_clause} "
+                "AND engine NOT LIKE '%View%' "
+                "AND (name = {legacy_name:String} OR match(name, {pattern:String})) "
+                "ORDER BY name",
+                parameters=parameters,
+            )
+            matches: list[str] = []
+            for database, name in result.result_rows:
+                if re.fullmatch(pattern[1:-1], str(name)):
+                    matches.append(f"{database}.{name}")
+            return matches
+        finally:
+            client.close()
+
+    def drop_orphan_swap_tables(
+        self, config: DestinationConfig, tables: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Drop only exact swap shadows for the configured ClickHouse table."""
+        assert isinstance(config, ClickHouseDestinationConfig)
+        configured_database, _, configured_name = config.table.rpartition(".")
+        pattern = rf"^{re.escape(configured_name)}__drt_swap(?:_[0-9a-fA-F]{{16}})?$"
+        dropped: list[str] = []
+        failed: list[str] = []
+        client = self._connect(config)
+        try:
+            current_database = configured_database
+            if not current_database:
+                current_database = str(client.query("SELECT currentDatabase()").result_rows[0][0])
+            for full_name in tables:
+                if not full_name or full_name.count(".") != 1:
+                    failed.append(full_name)
+                    continue
+                database, name = full_name.split(".", 1)
+                if database != current_database or re.fullmatch(pattern[1:-1], name) is None:
+                    failed.append(full_name)
+                    continue
+                try:
+                    client.command(f"DROP TABLE IF EXISTS {self._quote_ident(full_name)}")
+                    dropped.append(full_name)
+                except Exception:
+                    failed.append(full_name)
+            return dropped, failed
+        finally:
+            client.close()
+
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         """Clear per-run managed-table state after real or preview runs."""
         del sync_options
@@ -1443,6 +1544,12 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
+        update_only_key_types: dict[str, str] | None = None
+        if sync_options.match_policy == "update_only":
+            self._validate_update_only_records(records, config.upsert_key, config.table)
+            update_only_key_types = self._inspect_update_only_key_types(config, sync_options)
+            self._validate_update_only_key_values(records, update_only_key_types, config.table)
+
         preparation = self.prepare_table(records, config, sync_options, dry_run=False)
         records = preparation.records
         # Managed ``on_schema_change: ignore`` filtering is validated during
@@ -1452,7 +1559,7 @@ class ClickHouseDestination:
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         result = SyncResult()
 
         try:
@@ -1463,6 +1570,11 @@ class ClickHouseDestination:
                     config.table,
                     sync_options,
                     config,
+                )
+            elif sync_options.match_policy == "update_only":
+                assert update_only_key_types is not None
+                result = self._load_update_only(
+                    client, records, config, sync_options, update_only_key_types
                 )
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
@@ -1520,6 +1632,259 @@ class ClickHouseDestination:
 
         result.ddl.extend(preparation.ddl)
         return result
+
+    def _load_update_only(
+        self,
+        client: Any,
+        records: list[dict[str, Any]],
+        config: ClickHouseDestinationConfig,
+        sync_options: SyncOptions,
+        key_types: dict[str, str],
+    ) -> SyncResult:
+        """Update only physical rows already present in ClickHouse.
+
+        ClickHouse has no transactional keyed UPDATE/INSERT operation. A
+        synchronous mutation is nevertheless safe for ``update_only`` because
+        it can only rewrite rows selected by its key predicate; it never
+        inserts a missing key. The existence read is used for
+        ``skipped_no_match`` accounting. Counts are based on that pre-write
+        check and assume no concurrent delete and reinsert of the same keys
+        between the check and the mutation.
+        """
+        if not config.upsert_key:
+            raise ValueError("sync.match_policy: update_only requires destination.upsert_key.")
+
+        self._validate_update_only_records(records, config.upsert_key, config.table)
+        self._validate_update_only_key_values(records, key_types, config.table)
+        result = SyncResult()
+        existing = self._existing_match_keys(
+            client, config.table, config.upsert_key, records, sync_options
+        )
+        base_index = 0
+        for columns, run_records in self._contiguous_signature_runs(records):
+            update_columns = [column for column in columns if column not in config.upsert_key]
+            if not update_columns:
+                raise ValueError(
+                    "sync.match_policy: update_only needs at least one non-key "
+                    "column to update, but every column is in upsert_key."
+                )
+
+            for local_index, record in enumerate(run_records):
+                index = base_index + local_index
+                key = self._managed_mirror_target_key_tuple(
+                    config.upsert_key,
+                    tuple(record[column] for column in config.upsert_key),
+                )
+                if key not in existing:
+                    result.skipped += 1
+                    result.skipped_no_match += 1
+                    continue
+
+                assignments = ", ".join(
+                    f"{backtick_quote_ident_part(column)} = %(value_{offset})s"
+                    for offset, column in enumerate(update_columns)
+                )
+                predicates = " AND ".join(
+                    f"{backtick_quote_ident_part(column)} = %(key_{offset})s"
+                    for offset, column in enumerate(config.upsert_key)
+                )
+                statement = (
+                    f"ALTER TABLE {self._quote_ident(config.table)} UPDATE {assignments} "
+                    f"WHERE {predicates}"
+                )
+                parameters = {
+                    **{
+                        f"value_{offset}": record[column]
+                        for offset, column in enumerate(update_columns)
+                    },
+                    **{
+                        f"key_{offset}": record[column]
+                        for offset, column in enumerate(config.upsert_key)
+                    },
+                }
+                try:
+                    client.command(
+                        tag_query(statement, sync_options),
+                        parameters=parameters,
+                        settings={"mutations_sync": 1},
+                    )
+                    result.success += 1
+                except Exception as exc:  # noqa: BLE001 — preserve row-level destination contract
+                    result.failed += 1
+                    result.row_errors.append(
+                        RowError(
+                            batch_index=index,
+                            record_preview=json.dumps(record, default=str)[:200],
+                            http_status=None,
+                            error_message=str(exc),
+                        )
+                    )
+                    if sync_options.on_error == "fail":
+                        return result
+            base_index += len(run_records)
+        return result
+
+    @staticmethod
+    def _validate_update_only_records(
+        records: list[dict[str, Any]], keys: list[str] | None, table: str
+    ) -> None:
+        """Validate all update-only records before touching ClickHouse."""
+        if not keys:
+            raise ValueError("sync.match_policy: update_only requires destination.upsert_key.")
+
+        missing_by_record: dict[int, list[str]] = {}
+        key_only_records: list[int] = []
+        key_set = set(keys)
+        for index, record in enumerate(records):
+            missing = [key for key in keys if key not in record]
+            if missing:
+                missing_by_record[index] = missing
+            if not any(column not in key_set for column in record):
+                key_only_records.append(index)
+
+        problems: list[str] = []
+        if missing_by_record:
+            problems.append(
+                "upsert_key column(s) missing by record: "
+                + ", ".join(f"{index}: {columns}" for index, columns in missing_by_record.items())
+            )
+        if key_only_records:
+            problems.append(
+                "update_only needs at least one non-key column to update; "
+                "record(s): " + str(key_only_records)
+            )
+        if problems:
+            raise ValueError(
+                f"sync.match_policy: update_only records for {table!r} are invalid; "
+                + "; ".join(problems)
+            )
+
+    @staticmethod
+    def _validate_update_only_key_values(
+        records: list[dict[str, Any]], key_types: dict[str, str], table: str
+    ) -> None:
+        """Require Python key values to match the inspected ClickHouse types."""
+        for key, data_type in key_types.items():
+            family = ClickHouseDestination._update_only_key_type_family(data_type)
+            assert family is not None
+            expected = "int" if family == "integer" else "str"
+            for index, record in enumerate(records):
+                value = record[key]
+                matches = (
+                    isinstance(value, int) and not isinstance(value, bool)
+                    if family == "integer"
+                    else isinstance(value, str)
+                )
+                if not matches:
+                    raise ValueError(
+                        "sync.match_policy: update_only key "
+                        f"{key!r} in record {index} for {table!r} must be a Python "
+                        f"{expected} for ClickHouse type {data_type!r}; got "
+                        f"{type(value).__name__}."
+                    )
+
+    def _inspect_update_only_key_types(
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+    ) -> dict[str, str]:
+        """Read and validate update-only key types before any write or DDL."""
+        assert config.upsert_key
+        client = self._connect_for_sync(config, sync_options)
+        try:
+            database, separator, table_name = config.table.rpartition(".")
+            database_clause = (
+                "database = {database_name:String}" if separator else "database = currentDatabase()"
+            )
+            parameters: dict[str, Any] = {
+                "table_name": table_name if separator else config.table,
+                "key_names": config.upsert_key,
+            }
+            if separator:
+                parameters["database_name"] = database
+            result = client.query(
+                tag_query(
+                    "SELECT name, type FROM system.columns "
+                    f"WHERE {database_clause} AND table = {{table_name:String}} "
+                    "AND name IN {key_names:Array(String)}",
+                    sync_options,
+                ),
+                parameters=parameters,
+            )
+        finally:
+            client.close()
+
+        found = {str(row[0]): str(row[1]) for row in result.result_rows}
+        missing = [key for key in config.upsert_key if key not in found]
+        if missing:
+            raise ValueError(
+                "sync.match_policy: update_only destination.upsert_key column(s) "
+                f"{missing} were not found in ClickHouse table {config.table!r}."
+            )
+
+        key_types = {key: found[key] for key in config.upsert_key}
+        for key, data_type in key_types.items():
+            if self._update_only_key_type_family(data_type) is None:
+                raise ValueError(
+                    "sync.match_policy: update_only only supports integer or String "
+                    "ClickHouse upsert_key columns (optionally wrapped in Nullable "
+                    f"or LowCardinality); column {key!r} is {data_type!r}."
+                )
+        return key_types
+
+    @staticmethod
+    def _update_only_key_type_family(data_type: str) -> str | None:
+        """Return the supported update-only key family, after known wrappers."""
+        normalized = re.sub(r"\s+", "", data_type)
+        while True:
+            match = re.fullmatch(r"(?:Nullable|LowCardinality)\((.*)\)", normalized)
+            if not match:
+                break
+            normalized = match.group(1)
+        if normalized == "String":
+            return "string"
+        if re.fullmatch(r"(?:U?Int)(?:8|16|32|64|128|256)", normalized):
+            return "integer"
+        return None
+
+    def _existing_match_keys(
+        self,
+        client: Any,
+        table: str,
+        upsert_columns: list[str],
+        records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+    ) -> set[tuple[str, ...]]:
+        """Read the physical key set used to classify ``update_only`` rows."""
+        keys = list(
+            {
+                self._managed_mirror_target_key_tuple(
+                    upsert_columns,
+                    tuple(record[column] for column in upsert_columns),
+                )
+                for record in records
+            }
+        )
+        table_q = self._quote_ident(table)
+        if len(upsert_columns) == 1:
+            key_expr = f"toString({backtick_quote_ident_part(upsert_columns[0])})"
+            statement = (
+                f"SELECT {key_expr} FROM {table_q} WHERE {key_expr} IN {{keys:Array(String)}}"
+            )
+            parameters: dict[str, Any] = {"keys": [key[0] for key in keys]}
+        else:
+            key_expr = (
+                "("
+                + ", ".join(
+                    f"toString({backtick_quote_ident_part(column)})" for column in upsert_columns
+                )
+                + ")"
+            )
+            tuple_type = "Tuple(" + ", ".join("String" for _ in upsert_columns) + ")"
+            statement = (
+                f"SELECT {key_expr} FROM {table_q} WHERE {key_expr} IN {{keys:Array({tuple_type})}}"
+            )
+            parameters = {"keys": keys}
+        rows = client.query(tag_query(statement, sync_options), parameters=parameters).result_rows
+        return {tuple(str(value) for value in row) for row in rows}
 
     def _contiguous_signature_runs(
         self, records: list[dict[str, Any]]
@@ -1770,7 +2135,7 @@ class ClickHouseDestination:
         table_q = self._quote_ident(table)
         shadow_q = self._quote_ident(shadow)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             try:
                 if delete_guards_enabled(sync_options):
@@ -2014,7 +2379,7 @@ class ClickHouseDestination:
         scope_cols = sync_options.mirror.scope if sync_options.mirror is not None else None
         scopes = list(self._mirror_scopes or set()) if scope_cols else None
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             self._guard_mirror_delete(
                 client,
@@ -2054,7 +2419,7 @@ class ClickHouseDestination:
         keys = [tuple(row[col] for col in upsert_cols) for row in removed_keys]
         table_q = self._quote_ident(config.table)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Diff reports no percentage baseline: max_delete_pct fails closed.
             self._guard_mirror_delete(
@@ -2189,7 +2554,7 @@ class ClickHouseDestination:
             else None
         )
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Pre-provisioning (mirrors #695): only CREATE when the state
             # table is genuinely absent, so a locked-down destination user
@@ -2496,8 +2861,21 @@ class ClickHouseDestination:
         finally:
             client.close()
 
+    def _connect_for_sync(
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+    ) -> Any:
+        query_tags = getattr(sync_options, "_query_tags", None)
+        if query_tags is None:
+            return self._connect(config)
+        return self._connect(config, query_tags=query_tags)
+
     @classmethod
-    def _connect(cls, config: ClickHouseDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: ClickHouseDestinationConfig,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Any:
         try:
             import clickhouse_connect  # type: ignore[import-untyped]
         except ImportError as e:
@@ -2512,7 +2890,8 @@ class ClickHouseDestination:
             else None
         )
         if conn_str:
-            return clickhouse_connect.get_client(dsn=conn_str)
+            dsn_kwargs: dict[str, Any] = {"dsn": conn_str}
+            return clickhouse_connect.get_client(**dsn_kwargs)
 
         # Fall back to individual parameters
         host = resolve_env(config.host, config.host_env)
@@ -2525,11 +2904,12 @@ class ClickHouseDestination:
         if not database:
             raise ValueError("ClickHouse destination: database could not be resolved.")
 
-        return clickhouse_connect.get_client(
-            host=host,
-            port=config.port,
-            database=database,
-            username=user or "default",
-            password=password,
-            secure=config.secure,
-        )
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "port": config.port,
+            "database": database,
+            "username": user or "default",
+            "password": password,
+            "secure": config.secure,
+        }
+        return clickhouse_connect.get_client(**kwargs)

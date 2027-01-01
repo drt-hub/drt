@@ -45,10 +45,23 @@ def apply(
         "--force-guards",
         help="Apply even though a sync.guards limit trips (recorded in the run results).",
     ),
+    allow_hooks: bool = typer.Option(
+        False,
+        "--allow-hooks",
+        help="Operator opt-in: execute configured SQL hooks during this apply.",
+    ),
     exact: bool = typer.Option(
         False,
         "--exact",
         help="Replay the plan's encrypted .payload rows instead of extracting the source.",
+    ),
+    accept_partial_review: bool = typer.Option(
+        False,
+        "--accept-partial-review",
+        help=(
+            "Allow --exact to apply generated AI output when the review hid rows "
+            "or shortened values; the refusal reports both counts."
+        ),
     ),
     keep_payload: bool = typer.Option(
         False,
@@ -102,6 +115,9 @@ def apply(
     if keep_payload and not exact:
         print_error("--keep-payload is only valid with --exact.")
         raise typer.Exit(1)
+    if accept_partial_review and not exact:
+        print_error("--accept-partial-review is only valid with --exact.")
+        raise typer.Exit(1)
     try:
         max_age_delta = parse_duration(max_age)
     except ValueError as e:
@@ -149,6 +165,7 @@ def apply(
                     plan_text,
                     payload_path_for(source_file),
                     max_age=max_age_delta,
+                    accept_partial_review=accept_partial_review,
                 )
                 if exact
                 else None
@@ -168,7 +185,9 @@ def apply(
                 json_output=output == "json",
                 # stderr, so `--output json` stays one parseable document on stdout.
                 notify=lambda message: typer.echo(message, err=True),
+                allow_hooks=allow_hooks,
                 exact_records=loaded_payload.records if loaded_payload is not None else None,
+                accept_partial_review=accept_partial_review,
             )
         except ApplyRefused as e:
             if isinstance(e, ApplyAborted):  # the person declined: not an error
@@ -178,7 +197,7 @@ def apply(
                 print_error(f"{label}{e}")
             raise typer.Exit(1)
 
-        if exact and not outcome.had_error and not keep_payload:
+        if exact and outcome.applied and not outcome.had_error and not keep_payload:
             sidecar = payload_path_for(source_file)
             try:
                 current = sidecar.stat(follow_symlinks=False)

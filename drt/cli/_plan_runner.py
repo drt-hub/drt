@@ -25,6 +25,8 @@ from drt.cli._helpers import (
     resolve_profile_name,
 )
 from drt.config.models import SyncConfig
+from drt.config.sync_options import ensure_ai_exact_replay_policy, ensure_ai_review_write_policy
+from drt.destinations.base import writes_disabled_reason
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
     Plan,
@@ -86,6 +88,16 @@ def sync_fingerprint(
         },
         plan_key,
     )
+
+
+def hook_binding(
+    project: Any, sync: SyncConfig, plan_key: bytes
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return SQL-free hook metadata to bind a plan to its hook configuration."""
+    from drt.config.hooks import configured_hook_phases, hook_config_digest
+
+    phases = configured_hook_phases(project, sync)
+    return hook_config_digest(project, sync, key=plan_key), phases
 
 
 def load_plan_key(project_dir: Path = Path(".")) -> bytes:
@@ -175,6 +187,80 @@ def _plan_key_columns(sync: SyncConfig) -> list[str]:
     return list(getattr(destination, "upsert_key", None) or [])
 
 
+def _cursor_value_for_fingerprint(
+    sync: SyncConfig,
+    state_bundle: Any,
+    project_dir: Path,
+    cursor_value_override: str | None,
+) -> str | None:
+    """Resolve the cursor without extracting rows or reading a destination."""
+    if sync.sync.mode != "incremental":
+        return None
+    if cursor_value_override is not None:
+        return cursor_value_override
+
+    watermark_storage = get_watermark_storage(sync, project_dir)
+    value: str | None = None
+    from_storage = False
+    if watermark_storage is not None:
+        value = watermark_storage.get(sync.name)
+        from_storage = value is not None
+    else:
+        previous = state_bundle.state.get_last_sync(sync.name)
+        if previous is not None:
+            value = previous.last_cursor_value
+            from_storage = value is not None
+    if value is None and sync.sync.watermark is not None:
+        default = sync.sync.watermark.default_value
+        if default is not None:
+            value = str(default)
+
+    watermark = sync.sync.watermark
+    if from_storage and value is not None and watermark is not None and watermark.lag is not None:
+        from drt.engine.sync import _apply_watermark_lag
+
+        value = _apply_watermark_lag(value, watermark.lag)
+    return value
+
+
+def _verify_expected_fingerprints(
+    sync: SyncConfig,
+    project: Any,
+    project_vars: dict[str, Any] | None,
+    profile: Any,
+    state_bundle: Any,
+    project_dir: Path,
+    plan_key: bytes,
+    expected: dict[str, Any] | None,
+    cursor_value_override: str | None,
+) -> None:
+    """Fail before extraction or keyed destination reads when a plan is stale."""
+    if expected is None:
+        return
+    current_config = sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key)
+    current_environment = environment_fingerprint(sync, project_vars, profile, plan_key)
+    cursor_value = _cursor_value_for_fingerprint(
+        sync, state_bundle, project_dir, cursor_value_override
+    )
+    current_cursor = hash_value(cursor_value, plan_key) if cursor_value is not None else None
+    if current_config != expected.get("config_hash"):
+        raise PlanCliError(
+            "The sync definition (or the model SQL it references) changed since the plan "
+            "was made. Re-run `drt plan`."
+        )
+    if current_environment != expected.get("environment_hash"):
+        raise PlanCliError(
+            "The environment differs from the one the plan was made in (profile, project "
+            "vars, environment variables or the resolved destination). Re-run `drt plan` "
+            "here, or apply from the environment that made the plan."
+        )
+    if current_cursor != expected.get("cursor_hash"):
+        raise PlanCliError(
+            "The incremental watermark moved since the plan was made, so the plan covers a "
+            "different window. Re-run `drt plan`."
+        )
+
+
 def compute_plan(
     sync_name: str,
     *,
@@ -187,6 +273,9 @@ def compute_plan(
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
     allow_api_reads: bool = False,
+    generate_ai: bool = False,
+    max_payload_rows: int = 10_000,
+    expected_fingerprints: dict[str, Any] | None = None,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -238,21 +327,68 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    plan_key = load_plan_key(project_dir)
+    if generate_ai and not include_values:
+        raise PlanCliError("--generate-ai requires --include-values and an age recipient.")
+    if generate_ai and (sync.sync.ai is None or sync.sync.ai.narrative is not None):
+        raise PlanCliError(
+            "--generate-ai requires a realtime sync.ai configuration; batch and narrative "
+            "plans remain unavailable."
+        )
+    if generate_ai:
+        try:
+            ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
+        except ValueError as exc:
+            raise PlanCliError(str(exc)) from None
+        from drt.cli._plan_payload import MAX_PAYLOAD_BYTES, serialize_rows
+
+        sync.sync._plan_payload_max_rows = max_payload_rows
+        sync.sync._plan_payload_max_bytes = MAX_PAYLOAD_BYTES
+        sync.sync._plan_payload_serializer = serialize_rows
+    if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
+        raise PlanCliError(
+            "--include-values is not supported for sync.ai.narrative: narrative execution is "
+            "not implemented, so the plan cannot be replayed."
+        )
+    destination = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="plan")
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=True,
+            entrypoint="plan",
+            allow_plan_generation=generate_ai,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
 
     try:
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=getattr(profile, "type", ""),
+            allow_project_run_hooks=True,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from exc
 
-    blocker = unsupported_reason(sync)
+    blocker = writes_disabled_reason(destination, sync.destination.type) or unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
+    _verify_expected_fingerprints(
+        sync,
+        project,
+        project_vars,
+        profile,
+        state_bundle,
+        project_dir,
+        plan_key,
+        expected_fingerprints,
+        cursor_value,
+    )
+    result: Any | None = None
     if blocker is not None:
         # Known-unplannable is a result, not an error: `plan --all` records it as
         # unavailable and carries on, and MCP answers `available: false`.
@@ -263,7 +399,6 @@ def compute_plan(
         if preflight is not None:
             # Cheap checks that must run before the (possibly expensive) extraction.
             preflight(project, state_bundle, sync)
-        result: Any | None = None
         try:
             sync.sync._capture_plan_payload = include_values
             sync.sync._planning = True
@@ -271,7 +406,7 @@ def compute_plan(
                 result = run_sync(
                     sync,
                     get_source(profile),
-                    get_destination(sync),
+                    destination,
                     profile,
                     project_dir,
                     True,
@@ -288,6 +423,14 @@ def compute_plan(
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
                     allow_api_reads=allow_api_reads,
+                    allow_ai_execution=generate_ai,
+                    ai_entry_point="plan",
+                    generate_ai=generate_ai,
+                    # This is still a read-only preview. The flag permits the
+                    # configured hooks to reach the engine's dry-run skip
+                    # seam; no hook connector call is made.
+                    allow_hooks=True,
+                    allow_project_run_hooks=True,
                 )
             finally:
                 sync.sync._planning = False
@@ -326,14 +469,16 @@ def compute_plan(
         else None
     )
 
-    plan_key = load_plan_key(project_dir)
-    destination = sync.destination
+    destination_config = sync.destination
+    hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
         diff,
         sync_name=sync.name,
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
-        destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
+        destination=getattr(
+            destination_config, "describe_safe", lambda: str(destination_config.type)
+        )(),
         config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
@@ -345,6 +490,18 @@ def compute_plan(
         guards=sync.sync.guards,
         cursor_value=cursor_value_used,
         ddl=planned_ddl,
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
+        ai_narrative=(getattr(result, "ai_narrative", None) if result is not None else None),
+        ai_realtime=(
+            {
+                "status": "generated",
+            }
+            if generate_ai
+            else None
+        ),
+        ai_review_rows=payload_records if generate_ai else None,
+        ai_output_columns=(sync.sync.ai.output_columns if sync.sync.ai is not None else None),
     )
     return PlanContext(
         plan,
@@ -363,12 +520,15 @@ def compute_plan_from_records(
     records: list[dict[str, Any]],
     *,
     redact_keys: bool = False,
+    cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
     manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     allow_api_reads: bool = False,
+    generated_ai: bool = False,
+    expected_fingerprints: dict[str, Any] | None = None,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
@@ -410,16 +570,53 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    plan_key = load_plan_key(project_dir)
+    if generated_ai:
+        ai_config = sync.sync.ai
+        if ai_config is None:
+            raise PlanCliError(
+                "The generated-AI exact replay payload has no realtime AI configuration; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
+        if ai_config.include_ai:
+            missing_output = any(not isinstance(record.get("ai"), dict) for record in records)
+        else:
+            required = set(ai_config.output_schema.get("required", []))
+            required_columns = {
+                ai_config.output_columns[property_name]
+                for property_name in required
+                if property_name in ai_config.output_columns
+            }
+            missing_output = any(
+                any(column not in record for column in required_columns) for record in records
+            )
+            if not ai_config.output_columns:
+                missing_output = True
+        if missing_output:
+            raise PlanCliError(
+                "The generated-AI exact replay payload is missing validated AI output; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
+    destination_impl = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        if not generated_ai:
+            ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        else:
+            ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
 
     try:
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=getattr(profile, "type", ""),
+            allow_project_run_hooks=True,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from exc
     from drt.engine.contract import declared_destination_types
@@ -428,7 +625,20 @@ def compute_plan_from_records(
         sync.columns, sync.sync.field_mappings, sync.sync.mask
     )
     state_bundle = build_state_bundle(project, project_dir)
-    blocker = unsupported_reason(sync)
+    _verify_expected_fingerprints(
+        sync,
+        project,
+        project_vars,
+        profile,
+        state_bundle,
+        project_dir,
+        plan_key,
+        expected_fingerprints,
+        cursor_value,
+    )
+    blocker = writes_disabled_reason(destination_impl, sync.destination.type) or unsupported_reason(
+        sync
+    )
     planned_ddl: list[str] = []
     if blocker is not None:
         diff = DiffResult(supported=False, fallback_reason=blocker)
@@ -437,9 +647,7 @@ def compute_plan_from_records(
             preflight(project, state_bundle, sync)
         from drt.destinations.base import ManagedDestinationTableCapable
 
-        destination_impl: Any = None
         try:
-            destination_impl = get_destination(sync)
             sync.sync._planning = True
             if isinstance(destination_impl, ManagedDestinationTableCapable):
                 prepared_records: list[dict[str, Any]] = []
@@ -469,14 +677,16 @@ def compute_plan_from_records(
                 destination_impl.reset_write_state(sync.destination, sync.sync)
             sync.sync._planning = False
 
-    plan_key = load_plan_key(project_dir)
-    destination = sync.destination
+    destination_config = sync.destination
+    hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
         diff,
         sync_name=sync.name,
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
-        destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
+        destination=getattr(
+            destination_config, "describe_safe", lambda: str(destination_config.type)
+        )(),
         config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
@@ -487,6 +697,13 @@ def compute_plan_from_records(
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         ddl=planned_ddl,
+        ai_realtime={"status": "generated"} if generated_ai else None,
+        ai_review_rows=records if generated_ai else None,
+        ai_output_columns=(
+            sync.sync.ai.output_columns if generated_ai and sync.sync.ai is not None else None
+        ),
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
     )
     return PlanContext(plan, sync, project, profile, state_bundle, project_vars)
 

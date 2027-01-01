@@ -164,6 +164,7 @@ Caveats:
 - Swap is refused when the target has incoming or outgoing foreign keys, or any triggers. `CREATE TABLE ... LIKE` does not copy foreign keys or triggers, and an incoming foreign key follows the renamed target to `{table}__drt_old`, where it prevents the cleanup drop. For outgoing foreign keys or triggers, use `replace_strategy: truncate`; for an incoming foreign key, truncate is not safe either — use `sync.mode: upsert` / `full`, or remove/change the dependency. MySQL shows a trigger only to a user with the `TRIGGER` privilege on the table. Without that privilege drt cannot detect triggers, and a swap drops them: grant `TRIGGER` to the destination user, or check with `SHOW TRIGGERS` as an administrator before using swap.
 - drt checks those objects before staging and again immediately before the rename. A stale `{table}__drt_old` from an older failed run is also refused before staging.
 - If a post-rename `DROP TABLE {table}__drt_old` fails, drt attempts to rename the tables back and remove the shadow. If that recovery fails, stop concurrent runs and inspect both tables before retrying.
+- An interrupted swap can leave `{table}__drt_swap` or `{table}__drt_old`. Use `drt clean --orphans` first without `--execute` to preview the exact configured shadow. The command never lists or drops `{table}__drt_old`, because that table may contain the only surviving copy of the pre-swap data. The live swap's named-lock session raises its `wait_timeout` to the server maximum and is checked before each batch and cutover, so `--execute` refuses the shadow while that lock is held; an unexpected lock-session disconnect fails the sync closed. Recover or compare `__drt_old` manually as a DBA before removing it.
 
 ### Recovering a stuck swap
 
@@ -319,7 +320,7 @@ into the destination and cannot be un-sent. See
 ## Notes
 
 - Requires `pip install drt-core[mysql]` (uses `pymysql`)
-- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every write query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment by default (MySQL has no native session/job-tagging mechanism) — see `query_tagging` in `docs/llm/API_REFERENCE.md`.
+- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every query gets the leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment and PyMySQL's bounded `program_name` connection attribute by default; a `program_name` in the connection URL is preserved. The driver omits connection attributes when an older server does not advertise support; disabled tagging sends neither. See `query_tagging` in `docs/llm/API_REFERENCE.md`.
 - `upsert_key` columns must have a UNIQUE or PRIMARY KEY constraint on the target table
 - `drt test` validators (row_count, not_null, freshness, unique, accepted_values, query) work with MySQL
 - `--dry-run` shows row count diff for `mode: replace`

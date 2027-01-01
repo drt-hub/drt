@@ -89,6 +89,9 @@ def test_openai_request_shape_and_success_without_key_in_url(
     assert "test-secret-key" not in str(seen[0].url)
     assert seen[0].headers["authorization"] == "Bearer test-secret-key"
     body = json.loads(seen[0].content)
+    assert body["max_completion_tokens"] == config.max_output_tokens
+    assert "max_tokens" not in body
+    assert "temperature" not in body
     assert body["response_format"] == {
         "type": "json_schema",
         "json_schema": {
@@ -319,6 +322,30 @@ def test_openai_429_type_field_controls_retry_classification(
 
     with pytest.raises(AiProviderError):
         OpenAIAdapter(client=_client(billing)).generate(request)
+
+
+def test_openai_http_error_keeps_status_in_safe_error_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"type": "authentication_error", "message": "secret detail"}},
+            request=http_request,
+        )
+
+    with pytest.raises(AiProviderError, match="HTTP 401") as exc_info:
+        OpenAIAdapter(client=_client(handler)).generate(request)
+    assert "secret detail" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -863,3 +890,128 @@ def test_private_compatible_base_url_requires_opt_in_and_key_is_not_sent_over_ht
 def test_openai_schema_capability_rejection(schema: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="OpenAI|additionalProperties|unsupported|valid JSON"):
         _config(output_schema=schema)
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent", "absent"),
+    [
+        ("openai", "max_completion_tokens", "max_tokens"),
+        ("openai_compatible", "max_tokens", "max_completion_tokens"),
+    ],
+)
+def test_output_token_limit_field_per_provider(provider: str, sent: str, absent: str) -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter._post = lambda request, path, payload: adapter.client.post(  # type: ignore[method-assign,union-attr]
+        "https://example.invalid" + path, json=payload
+    )
+    adapter.generate(
+        AiRequest(
+            model="m",
+            prompt="p",
+            output_schema={"type": "object"},
+            system_prompt=None,
+            max_output_tokens=7,
+            api_key_env="UNUSED",
+            base_url="https://example.invalid",
+            provider=provider,
+            allow_private_hosts=False,
+        )
+    )
+    assert bodies[0][sent] == 7
+    assert absent not in bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("message", "row_failure"),
+    [
+        (
+            "Could not finish the message because max_tokens or model output limit was "
+            "reached. Please try again with higher max_tokens.",
+            True,
+        ),
+        ("Unknown parameter: 'foo'.", False),
+    ],
+)
+def test_output_limit_400_fails_the_row_not_the_run(message: str, row_failure: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        error = {"type": "invalid_request_error", "code": None, "message": message}
+        return httpx.Response(400, json={"error": error})
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter._post = lambda request, path, payload: adapter.client.post(  # type: ignore[method-assign,union-attr]
+        "https://example.invalid" + path, json=payload
+    )
+    request = AiRequest(
+        model="m",
+        prompt="p",
+        output_schema={"type": "object"},
+        system_prompt=None,
+        max_output_tokens=1,
+        api_key_env="UNUSED",
+        base_url="https://example.invalid",
+        provider="openai",
+        allow_private_hosts=False,
+    )
+
+    if row_failure:
+        outcome = adapter.generate(request)
+        assert (outcome.kind, outcome.stop_reason) == ("invalid_output", "max_tokens")
+    else:
+        with pytest.raises(AiProviderError):
+            adapter.generate(request)
+
+
+def test_output_limit_400_remains_fatal_for_openai_compatible() -> None:
+    message = (
+        "Could not finish the message because max_tokens or model output limit was "
+        "reached. Please try again with higher max_tokens."
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": None,
+                    "message": message,
+                }
+            },
+            request=request,
+        )
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    client = adapter.client
+    assert client is not None
+    setattr(
+        adapter,
+        "_post",
+        lambda request, path, payload: client.post("https://example.invalid" + path, json=payload),
+    )
+    request = AiRequest(
+        model="m",
+        prompt="p",
+        output_schema={"type": "object"},
+        system_prompt=None,
+        max_output_tokens=1,
+        api_key_env="UNUSED",
+        base_url="https://example.invalid",
+        provider="openai_compatible",
+        allow_private_hosts=False,
+    )
+
+    with pytest.raises(AiProviderError):
+        adapter.generate(request)
+
+
+def test_output_limit_check_ignores_unreadable_bodies() -> None:
+    from drt.ai.providers.openai import _hit_output_limit
+
+    for body in (b"not json", b"[]", b'{"error": {}}', b'{"error": {"message": 1}}'):
+        assert _hit_output_limit(httpx.Response(400, content=body)) is False

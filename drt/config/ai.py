@@ -14,6 +14,8 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictBool,
+    StrictInt,
     StrictStr,
     field_validator,
     model_validator,
@@ -26,10 +28,12 @@ from drt.config.ai_prompt import (
     _normalise_relative_path,
     context_text_info,
 )
+from drt.config.ai_schema import infer_ai_output_column_type
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
 MAX_CLAUDE_CODE_SCHEMA_BYTES = 64 * 1024
+MAX_NARRATIVE_ROWS = 100_000
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_ENV_NAME_RE = re.compile(
     r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)|^(?:AWS|ANTHROPIC|OPENAI|GOOGLE|DRT)_",
@@ -53,6 +57,10 @@ _PROVIDER_DEFAULT_API_KEY_ENVS = {
     "openai": "OPENAI_API_KEY",
 }
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
+_NARRATIVE_PATH_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
+_NARRATIVE_CREDENTIAL_PATH_RE = re.compile(
+    r"(?:api[_-]?key|credential|password|secret|token)", re.IGNORECASE
+)
 
 
 def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
@@ -132,6 +140,31 @@ class AiBatchConfig(BaseModel):
         return value
 
 
+class AiDeliverIfConfig(BaseModel):
+    """Exact match against one required top-level per-row AI output property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: StrictStr = Field(min_length=1)
+    equals: Any
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("sync.ai.deliver_if.path must not be blank.")
+        return value
+
+    @field_validator("equals")
+    @classmethod
+    def _validate_json_value(cls, value: Any) -> Any:
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("sync.ai.deliver_if.equals must be an exact JSON value.") from None
+        return value
+
+
 class AiContextBlock(BaseModel):
     """One literal, repository-owned static context block."""
 
@@ -187,6 +220,165 @@ class AiContextBlock(BaseModel):
         return normalized
 
 
+class NarrativeDeliveryConfig(BaseModel):
+    """Explicit delivery target for a future run-level narrative."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["run_artifact"]
+    path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        _, normalized = _normalise_relative_path(
+            value,
+            field_name="narrative.delivery.path",
+        )
+        placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.findall(normalized)
+        if any(name not in {"sync_name", "sync_run_id"} for name in placeholders):
+            raise ValueError(
+                "sync.ai.narrative.delivery.path may use only {sync_name} and {sync_run_id}."
+            )
+        if "sync_name" not in placeholders or "sync_run_id" not in placeholders:
+            raise ValueError(
+                "sync.ai.narrative.delivery.path must include both {sync_name} and "
+                "{sync_run_id} for a run-scoped artifact."
+            )
+        if not normalized.lower().endswith(".json"):
+            raise ValueError("sync.ai.narrative.delivery.path must name a .json artifact.")
+        path_without_placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.sub("", normalized)
+        if _NARRATIVE_CREDENTIAL_PATH_RE.search(path_without_placeholders):
+            raise ValueError(
+                "sync.ai.narrative.delivery.path must not contain credential-like path names."
+            )
+        return normalized
+
+
+class AiNarrativeConfig(BaseModel):
+    """Strict, configuration-only boundary for a run-level AI narrative."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "string"}},
+                    "not": {"required": ["prompt_file"]},
+                },
+                {
+                    "required": ["prompt_file"],
+                    "properties": {"prompt_file": {"type": "string"}},
+                    "not": {"required": ["prompt"]},
+                },
+            ]
+        },
+    )
+
+    input: Literal["prepared_rows"] = "prepared_rows"
+    prompt: str | None = Field(default=None, min_length=1)
+    prompt_file: StrictStr | None = Field(default=None, min_length=1)
+    output_schema: dict[str, Any]
+    order_by: list[StrictStr] | None = Field(default=None, min_length=1, max_length=128)
+    snapshot_key: StrictStr | None = Field(default=None, min_length=1)
+    max_rows: StrictInt = Field(default=5000, gt=0, le=MAX_NARRATIVE_ROWS)
+    max_chunks: StrictInt = Field(default=50, gt=0)
+    max_calls: StrictInt = Field(default=51, gt=0)
+    max_input_tokens: StrictInt = Field(default=100_000, gt=0)
+    max_output_tokens: StrictInt = Field(default=512, gt=0)
+    max_total_output_tokens: StrictInt = Field(default=25_600, gt=0)
+    skip_unchanged: bool = False
+    key: StrictStr = Field(min_length=1)
+    on_error: Literal["skip", "fail"] = "skip"
+    delivery: NarrativeDeliveryConfig | None = None
+    _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_one_prompt_source(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_prompt = value.get("prompt") is not None
+        has_prompt_file = value.get("prompt_file") is not None
+        if has_prompt == has_prompt_file:
+            raise ValueError("sync.ai.narrative requires exactly one of prompt or prompt_file.")
+        return value
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            validate_sandboxed_template_syntax(value)
+        except ValueError as exc:
+            raise ValueError(f"sync.ai.narrative.prompt: {exc}") from None
+        return value
+
+    @field_validator("prompt_file")
+    @classmethod
+    def _validate_prompt_file_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _, normalized = _normalise_relative_path(
+            value,
+            field_name="narrative.prompt_file",
+        )
+        return normalized
+
+    @field_validator("output_schema")
+    @classmethod
+    def _validate_output_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            Draft202012Validator.check_schema(value)
+        except Exception:
+            raise ValueError(
+                "sync.ai.narrative.output_schema must be a valid JSON Schema."
+            ) from None
+        if value.get("type") != "object":
+            raise ValueError("sync.ai.narrative.output_schema must describe a JSON object.")
+        format_path = _format_keyword_path(value)
+        if format_path is not None:
+            raise ValueError(
+                "sync.ai.narrative.output_schema does not support 'format' constraints; "
+                f"found {format_path}."
+            )
+        return value
+
+    @field_validator("order_by")
+    @classmethod
+    def _validate_order_by(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if any(not field.strip() for field in value):
+            raise ValueError("sync.ai.narrative.order_by fields must not be blank.")
+        if len(value) != len(set(value)):
+            raise ValueError("sync.ai.narrative.order_by fields must be unique.")
+        return value
+
+    @field_validator("snapshot_key", "key")
+    @classmethod
+    def _validate_identity_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("sync.ai.narrative identity fields must not be blank.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_order_contract(self) -> AiNarrativeConfig:
+        if self.order_by is None and self.snapshot_key is None:
+            raise ValueError(
+                "sync.ai.narrative requires order_by or snapshot_key for deterministic input."
+            )
+        if self.max_total_output_tokens < self.max_output_tokens:
+            raise ValueError(
+                "sync.ai.narrative.max_total_output_tokens must be at least max_output_tokens."
+            )
+        return self
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
@@ -212,6 +404,16 @@ class AiConfig(BaseModel):
         "anthropic"
     )
     mode: Literal["realtime", "batch"] = "realtime"
+    # A failed row normally fails the sync / reaches the DLQ.  The opt-in
+    # degradation is deliberately realtime-only: async batch recovery has a
+    # separate durable lifecycle and narrative execution is not implemented.
+    on_failure: Literal["error", "deliver_without_ai"] = Field(
+        default="error",
+        description=(
+            "Row failure policy. deliver_without_ai is limited to slack, discord, teams, "
+            "email_smtp, and twilio destinations with template-produced payloads."
+        ),
+    )
     model: str | None = Field(default=None, min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False
@@ -220,6 +422,10 @@ class AiConfig(BaseModel):
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
+    deliver_if: AiDeliverIfConfig | None = None
+    output_columns: dict[str, StrictStr] = Field(default_factory=dict)
+    include_ai: StrictBool = True
+    narrative: AiNarrativeConfig | None = None
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
     skip_unchanged: bool = False
@@ -322,6 +528,19 @@ class AiConfig(BaseModel):
             )
         return value
 
+    @field_validator("output_columns")
+    @classmethod
+    def _validate_output_columns(cls, value: dict[str, str]) -> dict[str, str]:
+        for property_name, column_name in value.items():
+            if not property_name.strip():
+                raise ValueError("sync.ai.output_columns property names must not be blank.")
+            if not column_name.strip():
+                raise ValueError("sync.ai.output_columns destination columns must not be blank.")
+        columns = list(value.values())
+        if len(columns) != len({column.casefold() for column in columns}):
+            raise ValueError("sync.ai.output_columns destination columns must be unique.")
+        return value
+
     @field_validator("cache_ttl")
     @classmethod
     def _validate_cache_ttl(cls, value: str | None) -> str | None:
@@ -359,6 +578,48 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        validate_ai_on_failure_config(self)
+        if self.deliver_if is not None:
+            properties = self.output_schema.get("properties")
+            required = self.output_schema.get("required")
+            if (
+                not isinstance(properties, dict)
+                or self.deliver_if.path not in properties
+                or not isinstance(required, list)
+                or self.deliver_if.path not in required
+            ):
+                raise ValueError(
+                    "sync.ai.deliver_if.path must name a top-level property declared and "
+                    "required in sync.ai.output_schema."
+                )
+            if self.narrative is not None:
+                raise ValueError("sync.ai.deliver_if cannot be combined with sync.ai.narrative.")
+            if not self.include_ai and self.deliver_if.path not in self.output_columns:
+                raise ValueError(
+                    "sync.ai.deliver_if requires include_ai: true or an output_columns mapping "
+                    f"for {self.deliver_if.path!r}."
+                )
+
+        schema_properties = self.output_schema.get("properties", {})
+        unknown_properties = sorted(set(self.output_columns) - set(schema_properties))
+        if unknown_properties:
+            raise ValueError(
+                "sync.ai.output_columns may reference only output_schema.properties; "
+                f"unknown property(s): {unknown_properties}."
+            )
+        for property_name in self.output_columns:
+            if infer_ai_output_column_type(schema_properties[property_name]) is None:
+                raise ValueError(
+                    "sync.ai.output_columns property "
+                    f"{property_name!r} must have one determinable JSON type: "
+                    "a single scalar type, object, or array; mixed unions, $ref, "
+                    "and mixed-type enum/const schemas are not supported."
+                )
+        if self.narrative is not None and self.mode != "realtime":
+            raise ValueError(
+                "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
+                "narrative execution is realtime-only in the first slice."
+            )
         if self.mode == "batch":
             if self.provider != "anthropic":
                 raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
@@ -495,6 +756,22 @@ class AiConfig(BaseModel):
         if default_api_key_env is not None and not self.auth.model_fields_set:
             self.auth = self.auth.model_copy(update={"api_key_env": default_api_key_env})
         return self
+
+
+def validate_ai_on_failure_config(ai: AiConfig) -> None:
+    """Reject AI output features that cannot be evaluated for degraded rows."""
+    if ai.on_failure == "deliver_without_ai" and ai.deliver_if is not None:
+        raise ValueError(
+            "sync.ai.deliver_if cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; a failed AI call has no "
+            "condition value to evaluate."
+        )
+    if ai.on_failure == "deliver_without_ai" and ai.output_columns:
+        raise ValueError(
+            "sync.ai.output_columns cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; degraded rows do not have "
+            "safely renderable mapped output columns."
+        )
 
 
 def _validate_ai_base_url(value: str, *, allow_private_hosts: bool = False) -> None:

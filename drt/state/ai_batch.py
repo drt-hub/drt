@@ -68,6 +68,7 @@ _MAX_JSON_DEPTH = 64
 _MAX_CURSOR_STRING_LENGTH = 1024
 _MAX_OPERATOR_REFERENCE_LENGTH = 256
 _MAX_BATCH_ID_LENGTH = 256
+_PROVIDER_RESULT_RETENTION = timedelta(days=29)
 _ResultT = TypeVar("_ResultT")
 _Clock = Callable[[], datetime]
 
@@ -277,6 +278,17 @@ class AiBatchStore(Protocol):
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
 
+    def renew(
+        self,
+        sync_name: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        config_fingerprint: str,
+        fencing_token: int,
+        now: datetime | None = None,
+    ) -> AiBatchRecord: ...
+
     def update(
         self,
         sync_name: str,
@@ -312,6 +324,7 @@ class AiBatchStore(Protocol):
         fencing_token: int,
         provider_batch_id: str | None = None,
         now: datetime | None = None,
+        lease_owner: str | None = None,
     ) -> AiBatchRecord: ...
 
     def cleanup(
@@ -319,6 +332,7 @@ class AiBatchStore(Protocol):
         sync_name: str,
         *,
         config_fingerprint: str,
+        fencing_token: int,
         provider_batch_terminal: bool = False,
     ) -> AiBatchRecord: ...
 
@@ -568,6 +582,7 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
         if audit_entry.event in {"terminal", "cleanup"} and audit_entry.state not in {
             "applied",
+            "ended",
             "expired",
         }:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
@@ -996,13 +1011,17 @@ def _cleanup_audit_entry(
     record: AiBatchRecord, timestamp: datetime, *, reason: str | None = None
 ) -> AiBatchAuditEntry:
     """Record scrubbing without changing the terminal generation snapshot."""
-    state: Literal["applied", "expired"]
+    state: Literal["applied", "expired", "ended"]
     if record.state == "applied":
         state = "applied"
     elif record.state == "expired":
         state = "expired"
+    elif record.state == "ended":
+        state = "ended"
     else:
-        raise AiBatchInvalidTransitionError("only an applied or expired batch can be cleaned up")
+        raise AiBatchInvalidTransitionError(
+            "only an applied, ended, or expired batch can be cleaned up"
+        )
     return AiBatchAuditEntry(
         generation=record.fencing_token,
         run_id=record.run_id,
@@ -1083,6 +1102,31 @@ class _BatchStoreMixin:
             raise AiBatchInvalidTransitionError("new batch records must start in prepared state")
 
         def create(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
+            if current is not None and current.state == "prepared":
+                # A prepared record has never reached the provider. Replace it
+                # atomically so a process crash between create_prepared() and
+                # submission cannot strand every later run behind stale rows.
+                # An unexpired lease still belongs to a live worker and must
+                # not be overwritten.
+                if (
+                    current.lease is not None
+                    and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > self._now()
+                ):
+                    raise AiBatchLeaseError(
+                        "prepared batch recovery record is actively claimed by another process"
+                    )
+                reusable = _replace_record(
+                    record,
+                    now=self._now(),
+                    fencing_token=current.fencing_token + 1,
+                    last_applied_run_id=current.last_applied_run_id,
+                    last_applied_at=current.last_applied_at,
+                    last_applied_batch_id=current.last_applied_batch_id,
+                    last_applied_identity_count=current.last_applied_identity_count,
+                    last_applied_identity_digest=current.last_applied_identity_digest,
+                    audit_trail=current.audit_trail,
+                )
+                return reusable, reusable
             if current is not None and current.state not in {"applied", "expired"}:
                 raise AiBatchAlreadyExistsError(
                     f"sync '{record.sync_name}' already has a batch recovery record"
@@ -1198,6 +1242,63 @@ class _BatchStoreMixin:
             )
         return claimed
 
+    def renew(
+        self,
+        sync_name: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        config_fingerprint: str,
+        fencing_token: int,
+        now: datetime | None = None,
+    ) -> AiBatchRecord:
+        """Extend the current lease with an atomic fencing check.
+
+        Renewal never changes the fencing token or lease owner.  A worker that
+        misses its lease deadline, or loses a compare-and-swap race to a new
+        claimant, therefore cannot revive the old generation.
+        """
+        if (
+            not isinstance(owner, str)
+            or not owner
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise AiBatchLeaseError("batch lease owner and positive duration are required")
+        timestamp = self._now(now)
+
+        def extend(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
+            if current is None:
+                raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
+            _assert_fingerprint(current, config_fingerprint)
+            _assert_fencing_token(current, fencing_token)
+            if current.lease is None or current.lease.owner != owner:
+                raise AiBatchLeaseError("batch renewal requires the current lease owner")
+            lease_expired = (
+                _parse_timestamp(current.lease.expires_at, "lease.expires_at") <= timestamp
+            )
+            record_expired = _parse_timestamp(current.expires_at, "expires_at") <= timestamp
+            if lease_expired or record_expired:
+                terminal_state: BatchState = (
+                    "submission_unknown" if current.state == "submitting" else "expired"
+                )
+                lost = _replace_record(current, state=terminal_state, now=timestamp, lease=None)
+                return lost, lost
+            renewed = _replace_record(
+                current,
+                lease=AiBatchLease(
+                    owner,
+                    _timestamp(timestamp + timedelta(seconds=lease_seconds)),
+                ),
+                now=timestamp,
+            )
+            return renewed, renewed
+
+        renewed = self._atomic_update(sync_name, extend)
+        if renewed.lease is None:
+            raise AiBatchLeaseError("batch lease expired before it could be renewed")
+        return renewed
+
     def update(
         self,
         sync_name: str,
@@ -1274,6 +1375,11 @@ class _BatchStoreMixin:
                     batch_id=batch_id if to_state == "accepted" else None,
                     lease=current.lease,
                     now=timestamp,
+                    expires_at=(
+                        _timestamp(timestamp + _PROVIDER_RESULT_RETENTION)
+                        if to_state == "ended"
+                        else None
+                    ),
                 )
             return updated, updated
 
@@ -1321,13 +1427,14 @@ class _BatchStoreMixin:
         fencing_token: int,
         provider_batch_id: str | None = None,
         now: datetime | None = None,
+        lease_owner: str | None = None,
     ) -> AiBatchRecord:
         """Apply one owner-recorded resolution to ``submission_unknown``.
 
         This is deliberately the only recovery path for an ambiguous create.
         The conditional object-store write and local advisory lock both run
         through ``_atomic_update``; the fencing token is the operator's CAS
-        precondition.
+        precondition and an active lease can only be reconciled by its holder.
         """
 
         if resolution not in {"accepted", "never_submitted"}:
@@ -1351,6 +1458,14 @@ class _BatchStoreMixin:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
             _assert_fencing_token(current, fencing_token)
+            if (
+                current.lease is not None
+                and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > timestamp
+                and current.lease.owner != lease_owner
+            ):
+                raise AiBatchLeaseError(
+                    "batch recovery record is actively claimed by another process"
+                )
             if current.state != "submission_unknown":
                 raise AiBatchInvalidTransitionError(
                     "submission_unknown reconciliation is only valid for that state"
@@ -1392,13 +1507,18 @@ class _BatchStoreMixin:
         sync_name: str,
         *,
         config_fingerprint: str,
+        fencing_token: int,
         provider_batch_terminal: bool = False,
     ) -> AiBatchRecord:
-        """Scrub the recovery manifest after terminal application.
+        """Scrub the recovery manifest after application or explicit discard.
 
         The object-store primitive intentionally has no unconditional delete;
         replacing an applied record with this minimal tombstone gives the same
-        privacy guarantee without weakening its conditional-write contract.
+        privacy guarantee without weakening its conditional-write contract. An
+        ``ended`` record additionally requires an explicit confirmation that
+        the provider batch is terminal before permanently abandoning rows. The
+        expected fencing token and an inactive lease are checked in the same
+        compare-and-swap as the scrub.
         """
 
         timestamp = self._now()
@@ -1407,9 +1527,21 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
-            if current.state not in {"applied", "expired"}:
+            _assert_fencing_token(current, fencing_token)
+            if (
+                current.lease is not None
+                and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > timestamp
+            ):
+                raise AiBatchLeaseError(
+                    "batch recovery record is actively claimed by another process"
+                )
+            if current.state not in {"applied", "ended", "expired"}:
                 raise AiBatchInvalidTransitionError(
-                    "only an applied or expired batch can be cleaned up"
+                    "only an applied, ended, or expired batch can be cleaned up"
+                )
+            if current.state == "ended" and not provider_batch_terminal:
+                raise AiBatchInvalidTransitionError(
+                    "ended batch cleanup requires confirmation that the provider batch is terminal"
                 )
             if (
                 current.state == "expired"
@@ -1422,6 +1554,7 @@ class _BatchStoreMixin:
                 )
             updated = _replace_record(
                 current,
+                state="expired" if current.state == "ended" else None,
                 now=timestamp,
                 manifest={},
                 lease=None,
@@ -1433,7 +1566,8 @@ class _BatchStoreMixin:
                             timestamp,
                             reason=(
                                 "provider_batch_terminal=True"
-                                if current.state == "expired" and current.batch_id is not None
+                                if current.state in {"ended", "expired"}
+                                and current.batch_id is not None
                                 else None
                             ),
                         ),

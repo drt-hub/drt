@@ -8,9 +8,9 @@ through. This module prints nothing and never exits: a refusal is an
 Verify-by-replan: the plan is recomputed through the same code ``drt plan``
 uses and compared before anything is written. A plan can be applied once: a
 claim file under ``.drt/applied_plans/`` is created atomically (``O_EXCL``)
-before the write and updated with the outcome. The claim is local to the
-workspace, so it stops concurrent and repeated applies there; coordinating
-applies across machines needs a shared claim store (not built yet).
+before the write and updated with the outcome. GCS and S3 state backends use
+the equivalent conditional object under ``applied_plans/``; all other
+backends retain the local file.
 """
 
 from __future__ import annotations
@@ -28,12 +28,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from drt import __version__
 
 if TYPE_CHECKING:
     from drt.mcp._context import DescriptorSafeManifestPath
+    from drt.state.plan_claim import PlanClaimStore
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -72,6 +73,62 @@ class LoadedExactPayload:
     identity: tuple[int, int]
 
 
+def _validate_partial_review_option(
+    doc: dict[str, Any], *, exact: bool, accept_partial_review: bool
+) -> None:
+    """Refuse an unacknowledged incomplete generated-AI review.
+
+    The counts are part of the sealed plan document. Exact replay callers must
+    therefore use the recorded counts rather than trying to infer completeness
+    from the decrypted payload or from a newly rendered review.
+    """
+    if accept_partial_review and not exact:
+        raise ApplyRefused("--accept-partial-review is only valid with --exact.")
+
+    ai = doc.get("ai")
+    generated_ai = (
+        isinstance(ai, dict)
+        and isinstance(ai.get("realtime"), dict)
+        and ai["realtime"].get("status") == "generated"
+    )
+    if not generated_ai:
+        if accept_partial_review:
+            raise ApplyRefused(
+                "--accept-partial-review is only valid for an exact replay plan with "
+                "generated AI output."
+            )
+        return
+    if not exact:
+        return
+
+    review = ai.get("review") if isinstance(ai, dict) else None
+    if (
+        not isinstance(review, dict)
+        or not isinstance(review.get("hidden"), int)
+        or not isinstance(review.get("shortened"), int)
+    ):
+        raise ApplyRefused(
+            "The generated-AI plan has no authenticated AI review counts; re-run "
+            "`drt plan --generate-ai`."
+        )
+    hidden = review["hidden"]
+    shortened = review["shortened"]
+    if hidden < 0 or shortened < 0:
+        raise ApplyRefused(
+            "The generated-AI plan has invalid authenticated AI review counts; re-run "
+            "`drt plan --generate-ai`."
+        )
+    if hidden or shortened:
+        if accept_partial_review:
+            return
+        raise ApplyRefused(
+            "Exact apply refuses this incomplete AI review: "
+            f"{hidden} output(s) hidden beyond the review row limit and "
+            f"{shortened} value(s) shortened/bounded. Pass --accept-partial-review "
+            "to acknowledge these counts and apply."
+        )
+
+
 class _ExactReplaySource:
     """In-memory source whose rows already passed source-side transforms."""
 
@@ -106,6 +163,10 @@ def _exact_replay_sync(sync: Any) -> Any:
     replay.sync.computed_fields = None
     replay.sync.field_mappings = None
     replay.sync.mask = None
+    # A generated-AI payload is authoritative. Removing the config before the
+    # engine sees the replay makes exact verification and delivery incapable of
+    # consulting the cache, estimating tokens, or calling a provider.
+    replay.sync.ai = None
     if hasattr(replay.destination, "lookups"):
         replay.destination.lookups = None
     return replay
@@ -146,29 +207,53 @@ def _claim_path(project_dir: Path, plan_id: str) -> Path:
     return claims_dir(project_dir) / f"{plan_id}.json"
 
 
-def _read_claim(project_dir: Path, plan_id: str) -> dict[str, Any] | None:
+def _read_claim(
+    project_dir: Path, plan_id: str, claim_store: PlanClaimStore | None = None
+) -> dict[str, Any] | None:
+    if claim_store is not None:
+        return claim_store.read(plan_id)
     try:
         text = _claim_path(project_dir, plan_id).read_text(encoding="utf-8")
-        return json.loads(text)  # type: ignore[no-any-return]
+        value = json.loads(text)
+        return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
 
 
-def _refuse_if_claimed(project_dir: Path, plan_id: str) -> None:
+def _refuse_if_claimed(
+    project_dir: Path, plan_id: str, claim_store: PlanClaimStore | None = None
+) -> None:
     from drt.cli._plan_runner import PlanCliError
 
-    claim = _read_claim(project_dir, plan_id)
-    if claim is None and not _claim_path(project_dir, plan_id).exists():
+    try:
+        claim = _read_claim(project_dir, plan_id, claim_store)
+    except Exception as exc:  # noqa: BLE001 - shared claims must fail closed
+        location = (
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else str(_claim_path(project_dir, plan_id))
+        )
+        raise PlanCliError(
+            f"Cannot read the shared claim for plan {plan_id} at {location}; refusing to apply."
+        ) from exc
+    if claim is None and (
+        claim_store is not None or not _claim_path(project_dir, plan_id).exists()
+    ):
         return
     state = (claim or {}).get("state", "unknown")
     when = (claim or {}).get("claimed_at", "?")
     if state == "success":
         message = f"Plan {plan_id} was already applied ({when})."
     elif state == "pending":
+        claim_location: str = (
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else str(_claim_path(project_dir, plan_id))
+        )
         message = (
             f"Plan {plan_id} is being applied, or an earlier apply stopped part-way "
             f"(claimed {when}). Check the destination before doing anything else; "
-            f"{_claim_path(project_dir, plan_id)} records the attempt."
+            f"{claim_location} records the attempt."
         )
     else:
         message = f"Plan {plan_id} was already attempted (state: {state}, {when})."
@@ -182,30 +267,53 @@ def _claim(
     run_id: str,
     forced: list[str] | None = None,
     approved_by: str | None = None,
+    claim_store: PlanClaimStore | None = None,
 ) -> None:
     """Atomically take the plan. Raises ``FileExistsError`` if someone already did."""
+    record = {
+        "plan_id": plan_id,
+        "sync": sync_name,
+        "run_id": run_id,
+        "state": "pending",
+        "claimed_at": datetime.now(timezone.utc).isoformat(),
+        **({"guards_forced": forced} if forced else {}),
+        **({"approved_by": approved_by} if approved_by else {}),
+    }
+    if claim_store is not None:
+        from drt.state.plan_claim import PlanClaimAlreadyExists, PlanClaimError
+
+        try:
+            claim_store.create(record)
+        except PlanClaimAlreadyExists as exc:
+            raise FileExistsError from exc
+        except PlanClaimError as exc:
+            raise RuntimeError(
+                f"Cannot write the shared claim for plan {plan_id}; refusing to apply: {exc}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never fall back to local claims
+            raise RuntimeError(
+                f"Cannot write the shared claim for plan {plan_id}; refusing to apply."
+            ) from exc
+        return
     claims_dir(project_dir).mkdir(parents=True, exist_ok=True)
     fd = os.open(_claim_path(project_dir, plan_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "plan_id": plan_id,
-                "sync": sync_name,
-                "run_id": run_id,
-                "state": "pending",
-                "claimed_at": datetime.now(timezone.utc).isoformat(),
-                **({"guards_forced": forced} if forced else {}),
-                **({"approved_by": approved_by} if approved_by else {}),
-            },
-            handle,
-        )
+        json.dump(record, handle)
 
 
-def _finish_claim(project_dir: Path, plan_id: str, state: str) -> None:
+def _finish_claim(
+    project_dir: Path,
+    plan_id: str,
+    state: str,
+    claim_store: PlanClaimStore | None = None,
+) -> None:
     """Record the outcome. Never raises: by now the destination may already have
     been written, and a bookkeeping failure must not hide that (or an earlier error)."""
     log = logging.getLogger(__name__)
     try:
+        if claim_store is not None:
+            claim_store.finish(plan_id, state)
+            return
         claim = _read_claim(project_dir, plan_id) or {"plan_id": plan_id}
         claim.update(state=state, finished_at=datetime.now(timezone.utc).isoformat())
         # Private, exclusive temp file in the same directory (mkstemp is 0600 and
@@ -228,7 +336,9 @@ def _finish_claim(project_dir: Path, plan_id: str, state: str) -> None:
             "Could not record the outcome of plan %s (%s); %s still says 'pending'.",
             plan_id,
             e,
-            _claim_path(project_dir, plan_id),
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else _claim_path(project_dir, plan_id),
         )
 
 
@@ -282,6 +392,12 @@ def preflight_document(
         _refuse_if_claimed(project_dir, doc["plan_id"])
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e
+    ai = doc.get("ai")
+    if isinstance(ai, dict) and isinstance(ai.get("narrative"), dict):
+        raise ApplyRefused(
+            "Plans for sync.ai.narrative are not applicable: narrative execution is not "
+            "implemented, so this plan cannot be applied."
+        )
     return doc
 
 
@@ -291,9 +407,11 @@ def load_exact_payload(
     *,
     project_dir: Path = Path("."),
     max_age: timedelta = timedelta(hours=24),
+    accept_partial_review: bool = False,
 ) -> LoadedExactPayload:
     """Vetted, decrypted sidecar rows. Plaintext never leaves memory."""
     doc = preflight_document(plan_text, project_dir=project_dir, max_age=max_age)
+    _validate_partial_review_option(doc, exact=True, accept_partial_review=accept_partial_review)
     expected = doc.get("payload")
     if not isinstance(expected, dict):
         raise ApplyRefused(
@@ -339,8 +457,9 @@ def load_exact_payload(
     from drt.cli._plan_payload import PlanPayloadError, decrypt_rows
 
     try:
+        records = decrypt_rows(ciphertext, expected)
         return LoadedExactPayload(
-            records=decrypt_rows(ciphertext, expected),
+            records=records,
             identity=(file_stat.st_dev, file_stat.st_ino),
         )
     except PlanPayloadError as e:
@@ -432,6 +551,8 @@ def apply_plan(
     notify: Callable[[str], None] | None = None,
     expect_plan_id: str | None = None,
     exact_records: list[dict[str, Any]] | None = None,
+    allow_hooks: bool = False,
+    accept_partial_review: bool = False,
 ) -> ApplyOutcome:
     """Verify a plan against the live world and, only if it still matches, write it.
 
@@ -441,7 +562,11 @@ def apply_plan(
     """
     from drt._identifiers import new_run_id
     from drt.cli._helpers import get_source
-    from drt.cli._plan_runner import PlanCliError, compute_plan, compute_plan_from_records
+    from drt.cli._plan_runner import (
+        PlanCliError,
+        compute_plan,
+        compute_plan_from_records,
+    )
     from drt.cli.commands.run import (
         _run_one,
         _RunContext,
@@ -456,6 +581,8 @@ def apply_plan(
         raise ApplyRefused("allow_drift_pct must be between 0 and 100.")
 
     doc = preflight_document(plan_text, project_dir=project_dir, max_age=max_age)
+    exact = exact_records is not None
+    _validate_partial_review_option(doc, exact=exact, accept_partial_review=accept_partial_review)
     plan_id = doc["plan_id"]
     sync_name = doc["sync"]["name"]
     if expect_plan_id is not None and plan_id != expect_plan_id:
@@ -466,14 +593,41 @@ def apply_plan(
             f"The stored plan is {plan_id}, not the requested {expect_plan_id}; refusing it. "
             "Call drt_plan again."
         )
-    exact = exact_records is not None
+    ai = doc.get("ai")
+    generated_ai = (
+        isinstance(ai, dict)
+        and isinstance(ai.get("realtime"), dict)
+        and ai["realtime"].get("status") == "generated"
+    )
+    has_api_reads = isinstance(doc.get("api_reads"), dict)
+    if has_api_reads and not exact:
+        raise ApplyRefused(
+            "Plans that use API reads require --exact so the verified replay payload is the "
+            "only data written. Re-run apply with --exact and the plan payload."
+        )
+    if generated_ai and not exact:
+        raise ApplyRefused(
+            "This plan contains generated AI output and can only be applied with --exact; "
+            "refusing non-exact apply so it cannot call a model or regenerate row.ai."
+        )
     if exact and not isinstance(doc.get("payload"), dict):
         raise ApplyRefused(
             "The plan has no exact replay payload. Re-run `drt plan --include-values`."
         )
 
+    claimed_run_id: str | None = None
+
     def preflight(_project: Any, _state_bundle: Any, _sync: Any) -> None:
-        _refuse_if_claimed(project_dir, plan_id)
+        claim_store = getattr(_state_bundle, "plan_claim", None)
+        if claimed_run_id is not None:
+            claim = _read_claim(project_dir, plan_id, claim_store)
+            if (
+                isinstance(claim, dict)
+                and claim.get("state") == "pending"
+                and claim.get("run_id") == claimed_run_id
+            ):
+                return
+        _refuse_if_claimed(project_dir, plan_id, claim_store)
 
     # Only a plan that was built with API reads may spend quota again while being
     # verified; anything else is refused on its fingerprints without a vendor call.
@@ -486,12 +640,15 @@ def apply_plan(
                 sync_name,
                 exact_records,
                 redact_keys=bool(doc["options"]["redact_keys"]),
+                cursor_value=cursor_value,
                 cli_vars=cli_vars,
                 profile_name=profile_name,
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
                 allow_api_reads=spend_reads,
+                generated_ai=generated_ai,
+                expected_fingerprints=doc["fingerprints"],
             )
         else:
             ctx_plan = compute_plan(
@@ -504,6 +661,7 @@ def apply_plan(
                 project_dir=project_dir,
                 preflight=preflight,
                 allow_api_reads=spend_reads,
+                expected_fingerprints=doc["fingerprints"],
             )
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e
@@ -522,6 +680,11 @@ def apply_plan(
             "vars, environment variables or the resolved destination). Re-run `drt plan` "
             "here, or apply from the environment that made the plan."
         )
+    if current.to_dict().get("hooks") != doc.get("hooks"):
+        raise ApplyRefused(
+            "The hook configuration differs from the plan (only its keyed digest is stored). "
+            "Re-run `drt plan`."
+        )
     if not exact and current.cursor_hash != doc["fingerprints"]["cursor_hash"]:
         raise ApplyRefused(
             "The incremental watermark moved since the plan was made, so the plan covers a "
@@ -539,7 +702,6 @@ def apply_plan(
             "The destination schema changed since the plan was made, so the DDL preview no "
             "longer matches. Re-run `drt plan`."
         )
-
     planned_api_reads = doc.get("api_reads")
     current_api_reads = current.api_reads
     if planned_api_reads is not None and current_api_reads != {
@@ -569,8 +731,17 @@ def apply_plan(
     summary = current.summary
     parts = [f"{summary[a]} {a}" for a in summary if summary[a]]
     if not current.has_changes:
+        hook_note = " Configured hooks were not run." if current.hook_digest is not None else ""
         return ApplyOutcome(
-            plan_id, sync_name, applied=False, message="The plan has no changes; nothing to apply."
+            plan_id,
+            sync_name,
+            applied=False,
+            message=f"The plan has no changes; nothing to apply.{hook_note}",
+        )
+    if current.hook_digest is not None and not allow_hooks:
+        raise ApplyRefused(
+            "This apply contains SQL hooks, but hook execution is disabled by default; "
+            "pass --allow-hooks to execute them. Refusing to apply."
         )
 
     # Guards are judged on the freshly recomputed plan. A force can waive only
@@ -625,11 +796,17 @@ def apply_plan(
         if confirm is None:
             raise ApplyRefused("Approval is required to apply a plan.")
         question = f"Apply plan {plan_id} to {current.destination}: {', '.join(parts)}."
+        hook_phases = current.hook_phases
+        if exact:
+            hook_phases = tuple(phase for phase in hook_phases if phase == "post_load")
+        if hook_phases:
+            question += f" Hook phases to run: {', '.join(hook_phases)}."
         if not confirm(question):
             raise ApplyAborted("Aborted. Nothing was written.")
 
     project = ctx_plan.project
     state_bundle = ctx_plan.state_bundle
+    claim_store = getattr(state_bundle, "plan_claim", None)
     run_id = new_run_id()
     try:
         _claim(
@@ -639,33 +816,179 @@ def apply_plan(
             run_id,
             [str(t["guard"]) for t in tripped],
             approved_by,
+            claim_store,
         )
+    except RuntimeError as e:
+        raise ApplyRefused(str(e)) from e
     except FileExistsError as e:
         raise ApplyRefused(
             f"Plan {plan_id} was just taken by another apply. A plan is single-use; "
             "nothing was written by this command."
         ) from e
 
-    started_at = datetime.now(timezone.utc).isoformat()
-    t0 = time.monotonic()
+    claimed_run_id = run_id
     from drt.engine.contract import declared_destination_types
 
+    verified_sync = ctx_plan.sync
+    verified_project = project
     exact_column_types = declared_destination_types(
-        ctx_plan.sync.columns,
-        ctx_plan.sync.sync.field_mappings,
-        ctx_plan.sync.sync.mask,
+        verified_sync.columns,
+        verified_sync.sync.field_mappings,
+        verified_sync.sync.mask,
     )
-    replay_sync = _exact_replay_sync(ctx_plan.sync) if exact else ctx_plan.sync
+    apply_source = (
+        _ExactReplaySource(exact_records or [], exact_column_types)
+        if exact
+        else get_source(ctx_plan.profile)
+    )
+    hook_outcomes: list[Any] = []
+    source_hook_tags: dict[str, str] | None = None
+    if project.query_tagging.enabled:
+        from drt.config.query_tags import build_query_tags
+
+        source_hook_tags = build_query_tags(sync_name, run_id, project.query_tagging.extra)
+
+    # Source-side hooks are deliberately outside run_sync here. The claim is
+    # the once-only boundary; after execution, a hook-free replan proves that
+    # its source-side effects did not change the reviewed destination writes.
+    from drt.engine.run_hooks import run_project_hook
+    from drt.engine.sync import execute_pre_extract_hook
+
+    # Once on_run_start has completed, on_run_end is a lifecycle obligation even
+    # when a later source hook, re-verification, or sync fails. Keep the
+    # invocation's original failure authoritative if the end hook also fails.
+    project_hooks_started = False
+    project_end_hook_ran = False
+    source_hooks_ran = False
+    if not exact and project.on_run_start:
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                project.on_run_start,
+                phase="on_run_start",
+                run_id=run_id,
+                rows_synced=0,
+                status="running",
+                project_variables=project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+            project_hooks_started = True
+            source_hooks_ran = True
+        except Exception as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise
+    if not exact:
+        project_hooks_started = True
+
+    def run_end_after_failure() -> None:
+        """Run the end barrier once without replacing an earlier failure."""
+        nonlocal project_end_hook_ran
+        if exact or not project_hooks_started or project_end_hook_ran:
+            return
+        project_end_hook_ran = True
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                verified_project.on_run_end,
+                phase="on_run_end",
+                run_id=run_id,
+                rows_synced=0,
+                status="failed",
+                project_variables=verified_project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+        except BaseException:
+            # The error that caused apply to fail is more actionable and must
+            # remain the one reported to the operator.
+            return
+
+    if not exact and ctx_plan.sync.sync.hooks is not None and ctx_plan.sync.sync.hooks.pre_extract:
+        sync_run_id = new_run_id()
+        try:
+            hook_outcomes = execute_pre_extract_hook(
+                sync=ctx_plan.sync,
+                source=apply_source,
+                profile=ctx_plan.profile,
+                query_tags=source_hook_tags,
+                # Model SQL may use invocation vars, but hooks use the same
+                # owner-only context as `drt run`: project vars plus DRT_VAR_*.
+                project_vars=project.vars,
+                run_id=run_id,
+                sync_run_id=sync_run_id,
+            )
+            source_hooks_ran = True
+        except Exception as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise
+
+    if not exact and source_hooks_ran:
+        try:
+            after_hooks_context = compute_plan(
+                sync_name,
+                redact_keys=bool(doc["options"]["redact_keys"]),
+                cursor_value=cursor_value,
+                cli_vars=cli_vars,
+                profile_name=profile_name,
+                manifest_path=manifest_path,
+                project_dir=project_dir,
+                preflight=preflight,
+            )
+        except PlanCliError as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise ApplyRefused(
+                "Could not reverify the plan after source hooks: "
+                f"{exc} Those hooks already ran and will run again on a new apply."
+            ) from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise
+        after_hooks = after_hooks_context.plan
+        after_hooks_doc = after_hooks.to_dict()
+        if (
+            not after_hooks.available
+            or after_hooks.config_hash != current.config_hash
+            or after_hooks.environment_hash != current.environment_hash
+            or after_hooks.cursor_hash != current.cursor_hash
+            or after_hooks.digest != current.digest
+            or after_hooks.ddl != current.ddl
+            or after_hooks_doc.get("hooks") != doc.get("hooks")
+        ):
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise ApplyRefused(
+                "The plan changed after source hooks ran; refusing to write. "
+                "Those hooks already ran and will run again on a new apply. "
+                "Run `drt plan` again."
+            )
+        # Keep the exact in-memory definitions returned by the successful
+        # re-verification. Do not reload sync YAMLs between this digest check
+        # and the write.
+        verified_sync = after_hooks_context.sync
+        verified_project = after_hooks_context.project
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.monotonic()
+    replay_sync = _exact_replay_sync(verified_sync) if exact else verified_sync
     ctx = _RunContext(
-        source=(
-            _ExactReplaySource(exact_records or [], exact_column_types)
-            if exact
-            else get_source(ctx_plan.profile)
-        ),
+        source=apply_source,
         state_mgr=state_bundle.state,
         history_mgr=state_bundle.history,
         dlq_store=state_bundle.dlq,
-        history_retention_days=project.history.retention_days,
+        history_retention_days=verified_project.history.retention_days,
         json_mode=json_output,
         dry_run=False,
         verbose=False,
@@ -674,16 +997,25 @@ def apply_plan(
         # The window the plan was verified over, not whatever the watermark says now.
         cursor_value=ctx_plan.cursor_value_used,
         vars=ctx_plan.project_vars,
-        query_tagging=project.query_tagging,
+        # Invocation vars above are for model rendering only. Hook rendering
+        # receives the owner-only project mapping, with DRT_VAR_* added by the
+        # hook template environment.
+        project_vars=verified_project.vars,
+        query_tagging=verified_project.query_tagging,
         run_id=run_id,
+        sync_run_id=sync_run_id if not exact and hook_outcomes else None,
         hook_entry_point="drt apply",
+        allow_hooks=allow_hooks,
+        allow_project_run_hooks=True,
+        pre_extract_hook_already_run=bool(hook_outcomes),
+        pre_extract_hook_outcomes=hook_outcomes or None,
         # Verification already re-diffed these exact rows against the live
         # destination. Ledger filtering would make delivery disagree with the
         # verified plan and could turn a required write into a silent skip.
         idempotency_ledger=None if exact else state_bundle.ledger,
         audit_trail=state_bundle.audit_trail,
-        audit_fields=project.state.audit_trail.fields,
-        audit_retain_days=project.state.audit_trail.retain_days or 30,
+        audit_fields=verified_project.state.audit_trail.fields,
+        audit_retain_days=verified_project.state.audit_trail.retain_days or 30,
         force_guards=force_guards,
         reviewed_forced_guards=set(reviewed_trips) if force_guards else None,
         reviewed_guard_deletes=reviewed_deletes if force_guards else None,
@@ -692,14 +1024,44 @@ def apply_plan(
         approved_by=approved_by or None,
         exact=True if exact else None,
         project_dir=project_dir,
-        project=project,
+        project=verified_project,
     )
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)
     except BaseException:
-        _finish_claim(project_dir, plan_id, "failed")  # never raises: cannot mask this error
+        _finish_claim(
+            project_dir, plan_id, "failed", claim_store
+        )  # never raises: cannot mask this error
+        run_end_after_failure()
         raise
-    _finish_claim(project_dir, plan_id, "failed" if had_error else "success")
+    if project_hooks_started:
+        project_end_hook_ran = True
+        raw_rows_synced = entry.get("rows_synced", 0)
+        rows_synced = raw_rows_synced if isinstance(raw_rows_synced, int) else 0
+        run_status: Literal["success", "partial", "failed"] = (
+            "success" if not had_error else ("partial" if rows_synced else "failed")
+        )
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                verified_project.on_run_end,
+                phase="on_run_end",
+                run_id=run_id,
+                rows_synced=rows_synced,
+                status=run_status,
+                project_variables=verified_project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+        except Exception as exc:
+            had_error = True
+            entry["status"] = "failed"
+            entry["error"] = f"Apply source hook failed: {exc}"
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise
+    _finish_claim(project_dir, plan_id, "failed" if had_error else "success", claim_store)
     entry["plan_id"] = plan_id
     if approved_by:
         entry["approved_by"] = approved_by

@@ -37,6 +37,7 @@ no cloud account or cloud credential.
 | `entries[]` | `{key, action, value_hash, changed_columns, delete_reason}` per changed record. `value_hash` is a keyed hash of the row to be written, so a changed value is detected without the value being stored. |
 | `payload` | Present only with `--include-values`: the adjacent encrypted sidecar's `sha256`, row count and ciphertext byte count. The HMAC `seal` covers this metadata; values remain outside `plan.json`. |
 | `api_reads` | Present only for API-read plans: the vendor calls and destination rows read, plus conservative-fidelity metadata. Its presence selects schema version 3. |
+| `ai.review` | For a generated-AI plan, sealed counts of outputs hidden beyond the 50-row review limit and values shortened/bounded in the review. It contains counts only, never output values. |
 
 Entries are sorted, so the content of a plan is stable across runs. The JSON Schema is in
 [`docs/schemas/plan.schema.json`](../schemas/plan.schema.json).
@@ -404,11 +405,23 @@ override must be explicit (`drt run --force-guards`, or `--force-guards` on
 drt plan orders_to_pg --out plan.json      # review plan.json (or the markdown)
 drt apply plan.json                        # prompts; --auto-approve in CI
 drt apply plan.json --auto-approve --max-age 2h
+drt apply plan.json --allow-hooks          # explicitly permit configured SQL hooks
 ```
 
 `drt apply` **recomputes** the plan through the same code `drt plan` uses and
 only writes if the result matches (verify-by-replan). That keeps row values out
 of the plan file and reuses the exact comparison that produced it.
+
+SQL hooks are disabled for apply by default. If the plan contains configured
+hooks, pass `--allow-hooks`; without it, apply refuses before claiming the plan.
+Interactive confirmation names the hook phases that will run. `--allow-hooks`
+does not make planning or verification execute SQL: those phases remain
+hook-free.
+
+If the verified plan has no changes, apply exits successfully without claiming
+the plan or running any configured hooks. The CLI and `drt_apply` MCP response
+say this explicitly: `The plan has no changes; nothing to apply. Configured
+hooks were not run.` A no-op is therefore not a hook execution opportunity.
 
 Nothing is written, and the command exits 1, when:
 
@@ -482,6 +495,24 @@ the same unsupported-sync gates as an ordinary plan. It does not make a
 non-queryable destination plannable, and `incremental_strategy: diff` remains
 unavailable because its planning extraction is not read-only.
 
+For generated-AI plans, the human review is intentionally bounded: at most 50
+outputs are shown and values over 500 characters are shortened. The sealed
+`ai.review.hidden` and `ai.review.shortened` counts record what was not fully
+reviewed. `drt apply --exact` refuses before decrypting or writing when either
+count is non-zero and reports both counts without printing any output value.
+Pass `--accept-partial-review` only after the operator explicitly accepts those
+counts:
+
+```bash
+drt apply plan.json --exact --accept-partial-review --auto-approve --approved-by alice
+```
+
+The flag is an error without `--exact` and on a non-AI plan. Editing the counts
+cannot bypass the check because they are covered by the plan's authenticated
+seal. MCP has no exact-replay or payload-decryption path; `drt_apply` therefore
+cannot bypass this gate and continues to refuse generated-AI plans rather than
+re-running a model.
+
 This opt-in creates a sensitive artifact containing real rows at rest between
 plan and apply. Age encryption limits who can read it; it does not make weak key
 storage safe. Keep the identity in a secret manager, keep artifact retention
@@ -502,11 +533,29 @@ a filtered write.
 - In the default verify-by-replan mode, the source can still change between the
   verification extraction and the write. Verification narrows that window;
   `--exact` closes it by using the captured payload.
+- With source hooks, apply claims the plan, runs the source-side hooks, and
+  performs a hook-free re-verification before writing. The sync and hook
+  definition passed to the write is the same in-memory definition returned by
+  that successful re-verification; apply does not reload the YAML between the
+  digest check and the write. There is still an ordinary gap between
+  re-verification and the write, including for hook-free apply, so this is not a
+  lock or transaction and no extra machinery closes that gap.
+- Hook templates use the owner-only context used by `drt run`: the `vars:` block
+  from `drt_project.yml` plus `DRT_VAR_*` environment variables. Invocation
+  `--vars` / MCP `vars` remain available for model resolution and plan
+  verification, but cannot alter any hook phase.
 - For incremental syncs the write is pinned to the cursor the plan was verified
   over, not to whatever the watermark says by then.
 - `--exact` closes the source re-extraction window by replaying its encrypted
   snapshot, but it is still not a destination transaction or lock. A concurrent
   destination writer after verification remains possible.
+
+If a destination `post_load` hook fails during apply, destination rows are
+already committed but state and the watermark are not advanced. This is true for
+full and incremental syncs. A new plan may be a no-op, and a no-op apply does
+not rerun the hook or advance state. Fix the hook and run
+`drt run --select <sync-name>` for that sync; drt deliberately has no
+post-load recovery/replay path.
 
 ### Plans that cannot be applied
 
@@ -523,17 +572,24 @@ captured values instead of requiring a second source extraction to reproduce the
 
 ### Single use
 
-Before the write, `drt apply` creates `.drt/applied_plans/<plan_id>.json`
-atomically (`O_EXCL`) with state `pending`, then updates it to `success` or
-`failed`. A second apply of the same plan, concurrent or later, finds the file
-and refuses. A `pending` file means another apply is running or one stopped
-part-way: check the destination before doing anything else.
+By default, before the write `drt apply` creates
+`.drt/applied_plans/<plan_id>.json` atomically (`O_EXCL`) with state `pending`,
+then updates it to `success` or `failed`. A second apply of the same plan,
+concurrent or later, finds the claim and refuses. A `pending` claim means
+another apply is running or one stopped part-way: check the destination before
+doing anything else.
 
-This claim lives in the workspace. It stops repeated and concurrent applies
-there, but two machines with separate workspaces do not see each other's claims;
-coordinating those needs a shared claim store, which is not built yet. The apply
-run gets a normal `run_id`; the claim file and `run_results.json` link it to the
-`plan_id`.
+With `state.backend: gcs` or `state.backend: s3`, the claim is instead the
+conditional object `<state.prefix>/applied_plans/<plan_id>.json`, so runners
+sharing that bucket and prefix coordinate single-use applies. Claim reads and
+writes fail closed: drt refuses the apply if the shared claim store is
+unavailable or corrupt and never falls back to a local claim. `local`,
+`warehouse`, and any future backend without this optional capability keep the
+workspace-local file behavior. The cross-machine single-use guarantee applies
+only when every runner that can apply plans uses this release or a later one;
+older runners do not create shared claims and keep claims only in their local
+workspace. The apply run gets a normal `run_id`; the claim and `run_results.json`
+link it to the `plan_id`.
 
 ### Lineage: which plan produced which run
 

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import re
+from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any, cast
 
 from drt.config.models import (
+    BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DestinationConfig,
@@ -29,11 +34,44 @@ _KEYED_READBACK_CONFIG_TYPES = (
     DatabricksDestinationConfig,
     DuckDBDestinationConfig,
     SQLServerDestinationConfig,
+    BigQueryDestinationConfig,
 )
+
+_BIGQUERY_MAX_QUERY_PARAMETERS = 10_000
+# Fixed guard for the one BigQuery query used by merge plans. This is a
+# documented safety limit, not a user-configurable destination setting.
+_BIGQUERY_PLAN_MAX_BYTES_BILLED = 1_073_741_824  # 1 GiB
+# A plan must use one target-read query.  This is deliberately below the
+# parameter ceiling because a large OR predicate is still a potentially broad
+# table scan even when it fits within BigQuery's parameter limit.
+_BIGQUERY_MAX_PLAN_KEYS = 1_000
+_BIGQUERY_EXACT_KEY_TYPES: dict[str, type[Any] | tuple[type[Any], ...]] = {
+    "BOOL": bool,
+    "BOOLEAN": bool,
+    "BYTES": bytes,
+    "DATE": dt.date,
+    "DATETIME": dt.datetime,
+    "FLOAT64": float,
+    "FLOAT": float,
+    "INT64": int,
+    "INTEGER": int,
+    "NUMERIC": Decimal,
+    "BIGNUMERIC": Decimal,
+    "STRING": str,
+    "TIME": dt.time,
+    "TIMESTAMP": dt.datetime,
+}
+_BIGQUERY_CANONICAL_TYPES = {"BOOLEAN": "BOOL", "FLOAT": "FLOAT64", "INTEGER": "INT64"}
 
 
 def supports_keyed_readback(config: DestinationConfig) -> bool:
-    """Return whether the dry-run diff path can fetch rows by key."""
+    """Return whether the dry-run diff path can fetch rows by key.
+
+    This is deliberately independent of :class:`QueryableDestination`: keyed
+    plan reads are bounded, internally constructed SELECTs, while that
+    capability also exposes arbitrary validation-query execution to ``drt
+    test``.
+    """
     return isinstance(config, _KEYED_READBACK_CONFIG_TYPES)
 
 
@@ -122,6 +160,44 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
     )
 
 
+def _duckdb_varchar_key_has_binary_collation(conn: Any, schema: str, table: str) -> bool:
+    """Return whether a VARCHAR key is provably using DuckDB's binary collation.
+
+    DuckDB's column metadata exposes the logical VARCHAR type but not its
+    collation. The persisted CREATE TABLE SQL does expose explicit COLLATE
+    clauses. We fail closed for any such clause (even on a non-key column).
+    A non-empty connection default is also refused.
+    """
+    setting = conn.execute("SELECT current_setting('default_collation')").fetchone()
+    if setting and str(setting[0] or "").strip():
+        return False
+
+    result = conn.execute(
+        """SELECT sql
+        FROM duckdb_tables()
+        WHERE database_name = current_database()
+          AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+        [schema, table],
+    ).fetchone()
+    return (
+        result is not None and result[0] is not None and not _sql_has_collate_clause(str(result[0]))
+    )
+
+
+def _sql_has_collate_clause(sql: str) -> bool:
+    """Return whether DuckDB's own tokenizer sees a COLLATE keyword in *sql*."""
+    import duckdb
+
+    # Token offsets are byte offsets. Identifiers, literals and comments get
+    # their own token types, so only a real keyword can match.
+    data = sql.encode()
+    return any(
+        kind == duckdb.token_type.keyword
+        and re.match(rb"collate(?![A-Za-z0-9_$])", data[offset:], re.IGNORECASE) is not None
+        for offset, kind in duckdb.tokenize(sql)
+    )
+
+
 def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> list[str]:
     """Validate and resolve columns used to read destination keys.
 
@@ -138,6 +214,7 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
         _require_matching_merge_constraint,
         _table_parts,
     )
+    from drt.destinations.duckdb_types import duckdb_diff_kind
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
@@ -184,6 +261,14 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
             type_error = _duckdb_diff_key_type_error(actual, column_type)
             if type_error:
                 raise ValueError(type_error)
+            if duckdb_diff_kind(
+                column_type
+            ) == "varchar" and not _duckdb_varchar_key_has_binary_collation(conn, schema, table):
+                raise ValueError(
+                    f"DuckDB destination read-back key column {actual!r} has unsupported "
+                    f"{column_type} type; VARCHAR key columns are not supported by diff or "
+                    "plan when an explicit or non-binary collation is present."
+                )
             if column_type.split("(", 1)[0].strip() == "JSON":
                 raise ValueError(
                     f"DuckDB destination read-back key column {actual!r} has JSON type; "
@@ -617,7 +702,270 @@ def _flatten_key_params(key_tuples: list[tuple[Any, ...]]) -> list[Any]:
 
 
 def _chunks(seq: list[tuple[Any, ...]], size: int) -> list[list[tuple[Any, ...]]]:
+    if size <= 0:
+        raise ValueError("keyed read batch_size must be positive")
     return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def _bigquery_identifier(kind: str, value: str) -> str:
+    """Validate one identifier before putting it in a read-only query."""
+    if not value or any(char in {"`", "\\"} or ord(char) < 32 for char in value):
+        raise ValueError(f"Invalid BigQuery {kind} identifier: {value!r}")
+    return value
+
+
+def _bigquery_field_type(field: Any, column: str) -> str:
+    """Return the exact scalar type usable for a keyed BigQuery parameter."""
+    field_type = str(getattr(field, "field_type", "")).upper()
+    mode = str(getattr(field, "mode", "NULLABLE")).upper()
+    if mode == "REPEATED" or field_type in {"ARRAY", "RECORD", "STRUCT", "JSON", "GEOGRAPHY"}:
+        raise ValueError(
+            f"BigQuery destination read-back key column {column!r} has unsupported "
+            f"{field_type or 'unknown'} type; keyed diff requires an exact scalar type."
+        )
+    if field_type not in _BIGQUERY_EXACT_KEY_TYPES:
+        raise ValueError(
+            f"BigQuery destination read-back key column {column!r} has unsupported "
+            f"{field_type or 'unknown'} type; keyed diff requires an exact scalar type."
+        )
+    return _BIGQUERY_CANONICAL_TYPES.get(field_type, field_type)
+
+
+def _bigquery_value_matches_type(value: Any, field_type: str) -> bool:
+    """Reject Python values that BigQuery would coerce before comparison."""
+    if field_type in {"DATE"}:
+        return type(value) is dt.date
+    if field_type == "DATETIME":
+        return type(value) is dt.datetime and value.tzinfo is None
+    if field_type == "TIMESTAMP":
+        return type(value) is dt.datetime and value.tzinfo is not None
+    expected = _BIGQUERY_EXACT_KEY_TYPES[field_type]
+    return type(value) is expected if isinstance(expected, type) else type(value) in expected
+
+
+def _bigquery_key_schema(
+    client: Any,
+    config: BigQueryDestinationConfig,
+    key_cols: list[str],
+) -> tuple[list[str], list[str]]:
+    """Resolve key casing and prove each key has an exact scalar type."""
+    table_id = ".".join(
+        _bigquery_identifier(kind, value)
+        for kind, value in (
+            ("project", config.project),
+            ("dataset", config.dataset),
+            ("table", config.table),
+        )
+    )
+    table = client.get_table(table_id)
+    fields = list(table.schema)
+    resolved: list[str] = []
+    types: list[str] = []
+    for key in key_cols:
+        matches = [field for field in fields if str(field.name).lower() == key.lower()]
+        if len(matches) != 1:
+            detail = "not present" if not matches else "ambiguous"
+            raise ValueError(
+                f"BigQuery destination read-back key column {key!r} is {detail} in "
+                f"target table {config.table!r}."
+            )
+        actual = str(matches[0].name)
+        if actual.casefold() in {column.casefold() for column in resolved}:
+            raise ValueError(
+                f"BigQuery destination read-back upsert_key {key_cols!r} contains duplicate "
+                f"logical column {actual!r}."
+            )
+        resolved.append(actual)
+        field_type = _bigquery_field_type(matches[0], actual)
+        if field_type == "STRING":
+            _bigquery_validate_string_key_collation(table, matches[0], actual)
+        types.append(field_type)
+    return resolved, types
+
+
+def _bigquery_validate_string_key_collation(table: Any, field: Any, column: str) -> None:
+    """Require a provably binary/default BigQuery STRING key collation.
+
+    BigQuery represents the default collation as an absent/``None`` value and
+    the explicit default as an empty string.  The Python client versions in
+    use retain these API fields in ``_properties`` but do not all expose public
+    getters, so support both forms. A column collation overrides the table
+    default, so an explicit empty column collation is safe even when the table
+    has a non-default default. Missing metadata is unsafe: without both values
+    we cannot know the equality semantics used by the target read.
+    """
+    missing = object()
+
+    def metadata(obj: Any, public_name: str, api_name: str) -> Any:
+        value = getattr(obj, public_name, missing)
+        if value is not missing:
+            return value
+        properties = getattr(obj, "_properties", missing)
+        if isinstance(properties, Mapping):
+            return properties.get(api_name, missing)
+        return missing
+
+    try:
+        column_collation = metadata(field, "collation", "collation")
+        table_collation = metadata(table, "default_collation", "defaultCollation")
+    except Exception as exc:
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}."
+        ) from exc
+    if column_collation is missing or table_collation is missing:
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}; diff and plan are unavailable."
+        )
+    effective = table_collation if column_collation is None else column_collation
+    if not isinstance(effective, str):
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}; diff and plan are unavailable."
+        )
+    if effective:
+        raise ValueError(
+            f"BigQuery destination read-back STRING key column {column!r} uses "
+            f"non-default collation {effective!r}; diff and plan are unavailable."
+        )
+
+
+def _bigquery_rows(result: Any, columns: list[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in result:
+        if isinstance(row, Mapping):
+            rows.append({column: row[column] for column in columns})
+            continue
+        items = getattr(row, "items", None)
+        if callable(items):
+            values = dict(items())
+            rows.append({column: values[column] for column in columns})
+            continue
+        rows.append(dict(zip(columns, row)))
+    return rows
+
+
+def _bigquery_plan_bytes_limit_error(error: Exception) -> ValueError | None:
+    """Turn BigQuery's bytes-billed rejection into an unavailable-plan reason."""
+    message = str(error).casefold()
+    if "bytes billed" not in message or not ("exceed" in message or "limit" in message):
+        return None
+    return ValueError(
+        "BigQuery plan is unavailable because the target read exceeded the fixed "
+        "maximum_bytes_billed limit of 1 GiB (1,073,741,824 bytes)."
+    )
+
+
+def _fetch_rows_by_keys_bigquery(
+    config: BigQueryDestinationConfig,
+    key_cols: list[str],
+    key_tuples: list[tuple[Any, ...]],
+    columns: list[str],
+) -> list[dict[str, Any]]:
+    """Read matching BigQuery rows with one bounded, named-parameter query.
+
+    Plans allow at most 1,000 distinct source keys in this one query, with
+    BigQuery's 10,000 total-parameter limit additionally bounding composite
+    keys. Larger plans are unavailable before a target read is issued. This
+    path emits one SELECT job only; it never creates a staging table or issues
+    DML.
+    """
+    from google.cloud import bigquery  # type: ignore[import-untyped]
+
+    from drt.destinations.bigquery import BigQueryDestination
+
+    if not columns:
+        raise ValueError("BigQuery keyed read requires at least one projected column")
+    if not key_cols:
+        raise ValueError("BigQuery keyed read requires at least one key column")
+    if any(len(key) != len(key_cols) for key in key_tuples):
+        raise ValueError("BigQuery keyed read received a key with the wrong number of columns")
+    if len(key_tuples) > _BIGQUERY_MAX_PLAN_KEYS:
+        raise ValueError(
+            "BigQuery target read-back is unavailable for plans with more than "
+            f"{_BIGQUERY_MAX_PLAN_KEYS} distinct keys; refusing to issue multiple target reads."
+        )
+    if len(key_cols) > _BIGQUERY_MAX_QUERY_PARAMETERS:
+        raise ValueError("BigQuery keyed read has too many key columns for query parameters")
+    if len(key_tuples) * len(key_cols) > _BIGQUERY_MAX_QUERY_PARAMETERS:
+        raise ValueError(
+            "BigQuery target read-back is unavailable because the key set exceeds "
+            "the single-query parameter limit."
+        )
+
+    client = BigQueryDestination()._build_client(config)
+    resolved_keys, key_types = _bigquery_key_schema(client, config, key_cols)
+    for key in key_tuples:
+        for value, field_type, column in zip(key, key_types, resolved_keys):
+            if value is None:
+                raise ValueError(
+                    f"BigQuery destination read-back key column {column!r} is NULL; "
+                    "key comparison is ambiguous."
+                )
+            if not _bigquery_value_matches_type(value, field_type):
+                raise ValueError(
+                    f"BigQuery destination read-back key column {column!r} received "
+                    f"{type(value).__name__}, not an exact {field_type} value."
+                )
+
+    quoted_columns = ", ".join(
+        f"{BigQueryDestination()._quote_column(column)} AS "
+        f"{BigQueryDestination()._quote_column(column)}"
+        for column in columns
+    )
+    table_id = ".".join(
+        _bigquery_identifier(kind, value)
+        for kind, value in (
+            ("project", config.project),
+            ("dataset", config.dataset),
+            ("table", config.table),
+        )
+    )
+    predicates: list[str] = []
+    parameters: list[Any] = []
+    for row_index, key in enumerate(key_tuples):
+        terms: list[str] = []
+        for column_index, (column, field_type, value) in enumerate(
+            zip(resolved_keys, key_types, key)
+        ):
+            name = f"drt_key_{row_index}_{column_index}"
+            terms.append(f"{BigQueryDestination()._quote_column(column)} = @{name}")
+            parameters.append(bigquery.ScalarQueryParameter(name, field_type, value))
+        predicates.append(" AND ".join(terms))
+    query = f"SELECT {quoted_columns} FROM `{table_id}` WHERE ({' OR '.join(predicates)})"
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=parameters,
+        maximum_bytes_billed=_BIGQUERY_PLAN_MAX_BYTES_BILLED,
+        use_legacy_sql=False,
+    )
+    try:
+        job = client.query(query, job_config=job_config)
+        result = _bigquery_rows(job.result(), columns)
+    except Exception as error:
+        bytes_limit_error = _bigquery_plan_bytes_limit_error(error)
+        if bytes_limit_error is not None:
+            raise bytes_limit_error from error
+        raise
+
+    for row in result:
+        for column, field_type in zip(resolved_keys, key_types):
+            value = row.get(column)
+            if value is None or not _bigquery_value_matches_type(value, field_type):
+                raise ValueError(
+                    f"BigQuery destination read-back returned an ambiguous key in column "
+                    f"{column!r}; NULL and non-exact key values are not comparable."
+                )
+    seen: set[tuple[Any, ...]] = set()
+    for row in result:
+        key = tuple(row[column] for column in resolved_keys)
+        if key in seen:
+            raise ValueError(
+                "BigQuery destination read-back returned multiple rows for one key; "
+                "merge planning is ambiguous."
+            )
+        seen.add(key)
+    return result
 
 
 def fetch_rows_by_keys(
@@ -635,7 +983,8 @@ def fetch_rows_by_keys(
     the same ``list[dict]`` shape as :func:`fetch_rows`, keyed by the explicit
     ``columns``.
 
-    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server.
+    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server /
+    BigQuery.
     ClickHouse uses a
     different paramstyle (``client.query`` in ``_fetch_rows_clickhouse``) and is
     unsupported here — a :class:`NotImplementedError` is raised so the caller
@@ -655,6 +1004,10 @@ def fetch_rows_by_keys(
         return _fetch_rows_by_keys_duckdb(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_rows_by_keys_sqlserver(config, key_cols, key_tuples, columns, batch_size)
+    if isinstance(config, BigQueryDestinationConfig):
+        if batch_size <= 0:
+            raise ValueError("keyed read batch_size must be positive")
+        return _fetch_rows_by_keys_bigquery(config, key_cols, key_tuples, columns)
     if isinstance(config, ClickHouseDestinationConfig):
         raise NotImplementedError(
             "fetch_rows_by_keys does not support ClickHouse "

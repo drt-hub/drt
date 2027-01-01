@@ -6,7 +6,7 @@ the three ``destinations_*`` modules and consumed by :class:`SyncConfig`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from difflib import get_close_matches
 from typing import Annotated, Any, Literal, get_args
 
@@ -74,6 +74,7 @@ from drt.config.destinations_sql import (
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     SnowflakeDestinationConfig,
     SQLServerDestinationConfig,
 )
@@ -88,6 +89,21 @@ from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.config.hooks import SyncHooksConfig
 
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
+
+# Anthropic batch results can be replayed after a process crash or an expired
+# delivery lease. Keep this an explicit allowlist: only destinations whose
+# normal write statement converges on the configured key may receive replayed
+# rows. PostgreSQL and DuckDB use keyed ON CONFLICT (DuckDB also requires the
+# exact target constraint); Snowflake, BigQuery and Databricks use keyed MERGE;
+# SQL Server uses key-matching UPDATE/INSERT and requires the exact constraint.
+# MySQL is intentionally excluded: ON DUPLICATE KEY UPDATE uses whichever
+# unique key happens to fire, not the configured upsert_key.
+_AI_BATCH_REPLAY_SAFE_DESTINATIONS = frozenset(
+    {"postgres", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
+_AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS = frozenset(
+    {"duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
 
 
 def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
@@ -501,6 +517,9 @@ class MetadataColumnsConfig(BaseModel):
     - ``sync_name`` — the sync's own name, off by default; useful once
       multiple syncs write into a shared table and rows need to name their
       owner.
+    - ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /
+      ``ai_generated_at`` — per-row provenance for ``sync.ai`` output. These
+      are null for legacy cache entries whose sidecar predates provenance.
 
     Requires the target column to already exist on the destination — this
     is dict enrichment, not DDL. A destination without that column fails the
@@ -510,6 +529,10 @@ class MetadataColumnsConfig(BaseModel):
     synced_at: str | None = None
     run_id: str | None = None
     sync_name: str | None = None
+    ai_provider: str | None = None
+    ai_model: str | None = None
+    ai_template_hash: str | None = None
+    ai_generated_at: str | None = None
 
     @model_validator(mode="after")
     def _check_no_blank_or_duplicate_targets(self) -> MetadataColumnsConfig:
@@ -519,6 +542,10 @@ class MetadataColumnsConfig(BaseModel):
                 ("synced_at", self.synced_at),
                 ("run_id", self.run_id),
                 ("sync_name", self.sync_name),
+                ("ai_provider", self.ai_provider),
+                ("ai_model", self.ai_model),
+                ("ai_template_hash", self.ai_template_hash),
+                ("ai_generated_at", self.ai_generated_at),
             )
             if v is not None
         ]
@@ -690,6 +717,13 @@ class SyncOptions(BaseModel):
     # snapshot (including metadata_columns) in memory so it can be encrypted
     # directly into an exact-replay sidecar (#1221).
     _capture_plan_payload: bool = PrivateAttr(default=False)
+    # Planner-only exact-payload preflight controls. The CLI supplies these
+    # through private attributes so the frozen engine call surface stays put.
+    _plan_payload_max_rows: int | None = PrivateAttr(default=None)
+    _plan_payload_max_bytes: int | None = PrivateAttr(default=None)
+    _plan_payload_serializer: Callable[[list[dict[str, Any]]], bytes] | None = PrivateAttr(
+        default=None
+    )
     # Managed destination table preview/execution state (#760). These are
     # per-run signals shared with the diff/plan path without widening the
     # frozen Destination Protocol.
@@ -890,6 +924,64 @@ class SyncOptions(BaseModel):
                 "path (mode: full / upsert / incremental)."
             )
         return self
+
+
+def ensure_ai_review_write_policy(sync_options: Any) -> None:
+    """Refuse reviewed AI output when the destination may keep its old value."""
+    ai_config = getattr(sync_options, "ai", None)
+    output_columns = set(getattr(ai_config, "output_columns", {}).values())
+    if ai_config is None or getattr(ai_config, "include_ai", True):
+        output_columns.add("ai")
+    non_overwriting = sync_options.fill_empty_columns(output_columns, case_insensitive=True)
+    if not non_overwriting:
+        return
+    if non_overwriting == {"ai"}:
+        columns = "the ai column"
+    else:
+        columns = "these AI output columns: " + ", ".join(sorted(non_overwriting))
+    raise ValueError(
+        "sync.ai reviewed output requires plain overwrite for "
+        f"{columns}; "
+        "sync.write_policy or sync.write_policy_overrides would allow the destination "
+        "to keep an existing value. Remove fill_empty before using --generate-ai or "
+        "apply --exact."
+    )
+
+
+def ensure_ai_exact_replay_policy(sync_options: Any) -> None:
+    """Reject AI settings that exact replay cannot reproduce faithfully.
+
+    Exact replay disables the AI step and reuses the sealed destination-facing
+    rows. Row-degraded delivery and engine-generated AI provenance would either
+    require making a new policy decision or overwrite a reviewed value during
+    replay, so both are refused before planning or delivery work begins.
+    """
+    ai_config = getattr(sync_options, "ai", None)
+    if ai_config is None:
+        return
+    if getattr(ai_config, "on_failure", "error") == "deliver_without_ai":
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai cannot be used with reviewed AI "
+            "output and apply --exact; exact replay cannot reproduce degraded-row policy."
+        )
+    metadata_columns = getattr(sync_options, "metadata_columns", None)
+    provenance_fields = [
+        name
+        for name in (
+            "ai_provider",
+            "ai_model",
+            "ai_template_hash",
+            "ai_generated_at",
+        )
+        if getattr(metadata_columns, name, None) is not None
+    ]
+    if provenance_fields:
+        raise ValueError(
+            "sync.metadata_columns cannot use AI provenance fields with reviewed AI "
+            "output and apply --exact ("
+            + ", ".join(provenance_fields)
+            + "); exact replay cannot reproduce engine-generated provenance values."
+        )
 
 
 class RowCountTest(BaseModel):
@@ -1204,6 +1296,7 @@ DestinationConfig = Annotated[
     | Annotated[LinearDestinationConfig, Tag("linear")]
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
+    | Annotated[RedshiftDestinationConfig, Tag("redshift")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
     | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
@@ -1251,8 +1344,57 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 # Keep the destination-mode compatibility rule here, where both halves of the
 # config are visible, so validation, plan, dry-run, and a real run all agree.
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
-    {"postgres", "mysql", "snowflake", "databricks", "bigquery"}
+    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
+
+# ``load()`` for these destinations builds the outgoing payload entirely from
+# user-authored templates. SendGrid is intentionally excluded: it copies the
+# configured recipient field directly from each raw record.
+_AI_DEGRADED_TEMPLATE_DESTINATIONS = frozenset(
+    {"slack", "discord", "teams", "email_smtp", "twilio"}
+)
+_AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS = frozenset({"slack", "discord", "teams"})
+
+
+def validate_ai_compatibility(
+    ai: AiConfig | None, sync_mode: str, destination: DestinationConfig
+) -> None:
+    """Validate the destination/write shape required by AI enrichment."""
+    if ai is None:
+        return
+    if sync_mode in ("replace", "mirror"):
+        raise ValueError(
+            f"sync.ai cannot be combined with sync.mode: {sync_mode}; "
+            "replace/mirror can change the destination before an AI row failure "
+            "can be detected."
+        )
+    if sync_mode == "incremental" and getattr(destination, "mode", None) == "insert":
+        raise ValueError(
+            "sync.ai cannot be combined with mode: incremental and destination.mode: "
+            "insert; append-only AI replay is not idempotent. Use destination.mode: "
+            "merge with destination.upsert_key."
+        )
+
+
+def validate_ai_degraded_destination(ai: AiConfig | None, destination: DestinationConfig) -> None:
+    """Require template-only destinations for ``deliver_without_ai``."""
+    if ai is None or ai.on_failure != "deliver_without_ai":
+        return
+    destination_type = destination.type
+    if destination_type not in _AI_DEGRADED_TEMPLATE_DESTINATIONS:
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai is supported only for destination "
+            "types whose outgoing payload is entirely produced by user templates; "
+            f"destination type {destination_type!r} is not supported."
+        )
+    if (
+        destination_type in _AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS
+        and "message_template" not in destination.model_fields_set
+    ):
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai requires an explicit "
+            f"destination.message_template for destination type {destination_type!r}."
+        )
 
 
 class SyncMetaConfig(BaseModel):
@@ -1417,29 +1559,88 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_databricks_post_load_cardinality(self) -> SyncConfig:
+        """Keep Databricks hooks to the one statement its contract can prove."""
+        hooks = self.sync.hooks
+        if self.destination.type == "databricks" and hooks is not None and hooks.post_load:
+            if len(hooks.post_load) != 1:
+                raise ValueError("Databricks post_load requires exactly one hook item.")
+        return self
+
+    @model_validator(mode="after")
     def _check_ai_namespace_and_identity(self) -> SyncConfig:
         """Reserve the nested ``row.ai`` output namespace before extraction."""
         ai = self.sync.ai
         if ai is None:
+            metadata_columns = self.sync.metadata_columns
+            if metadata_columns is not None and any(
+                getattr(metadata_columns, name) is not None
+                for name in (
+                    "ai_provider",
+                    "ai_model",
+                    "ai_template_hash",
+                    "ai_generated_at",
+                )
+            ):
+                raise ValueError(
+                    "sync.metadata_columns ai_* fields require sync.ai; "
+                    "configure sync.ai or remove the AI provenance columns."
+                )
             return self
-        if self.sync.mode in ("replace", "mirror"):
+        if ai.mode == "batch" and self.sync.hooks is not None:
             raise ValueError(
-                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
-                "replace/mirror can change the destination before an AI row failure "
-                "can be detected."
+                "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
+                "before extraction or provider calls."
             )
-        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
+        if ai.on_failure == "deliver_without_ai" and ai.mode != "realtime":
             raise ValueError(
-                "sync.ai cannot be combined with mode: incremental and destination.mode: "
-                "insert; append-only AI replay is not idempotent. Use destination.mode: "
-                "merge with destination.upsert_key."
+                "sync.ai.on_failure: deliver_without_ai is supported only with "
+                "sync.ai.mode: realtime."
             )
+        if ai.on_failure == "deliver_without_ai" and ai.narrative is not None:
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
+            )
+        if ai.on_failure == "deliver_without_ai" and ai.provider == "claude_code":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for provider "
+                "'claude_code'; Claude Code process, login, and workspace failures cannot "
+                "be distinguished safely from row-level delivery failures."
+            )
+        validate_ai_degraded_destination(ai, self.destination)
+        validate_ai_compatibility(ai, self.sync.mode, self.destination)
         if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
             raise ValueError(
                 "sync.ai mode: batch cannot be combined with append-only "
                 "destination.mode: insert; batch recovery requires a keyed/replay-safe "
                 "destination."
             )
+        if ai.mode == "batch" and self.sync.match_policy != "upsert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with sync.match_policy: "
+                f"{self.sync.match_policy}; a skipped row would discard its paid result."
+            )
+        if ai.mode == "batch":
+            destination_type = self.destination.type
+            if destination_type not in _AI_BATCH_REPLAY_SAFE_DESTINATIONS:
+                raise ValueError(
+                    "sync.ai mode: batch requires an explicitly allowlisted SQL destination "
+                    "with keyed upsert/merge replay safety; "
+                    f"destination type {destination_type!r} is not supported."
+                )
+            if not getattr(self.destination, "upsert_key", None):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.upsert_key so replayed rows "
+                    "converge instead of duplicating."
+                )
+            if (
+                destination_type in _AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS
+                and getattr(self.destination, "mode", None) != "merge"
+            ):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.mode: merge with "
+                    "destination.upsert_key."
+                )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
@@ -1458,6 +1659,8 @@ class SyncConfig(BaseModel):
             *(self.sync.field_mappings or {}).values(),
             *(getattr(self.destination, "upsert_key", None) or []),
         }
+        if ai.key is not None:
+            declared_names.add(ai.key)
         metadata_columns = self.sync.metadata_columns
         if metadata_columns is not None:
             declared_names.update(
@@ -1466,14 +1669,43 @@ class SyncConfig(BaseModel):
                     metadata_columns.synced_at,
                     metadata_columns.run_id,
                     metadata_columns.sync_name,
+                    metadata_columns.ai_provider,
+                    metadata_columns.ai_model,
+                    metadata_columns.ai_template_hash,
+                    metadata_columns.ai_generated_at,
                 )
                 if value is not None
             )
-        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
-        if reserved_names or ai.key == "ai":
+        reserved_names = {
+            name
+            for name in declared_names
+            if name == "ai"
+            or name.startswith("ai.")
+            or (ai.on_failure == "deliver_without_ai" and name == "ai_failed")
+        }
+        if (
+            reserved_names
+            or ai.key == "ai"
+            or (ai.on_failure == "deliver_without_ai" and ai.key == "ai_failed")
+        ):
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
+            )
+        declared_names_casefolded = {name.casefold() for name in declared_names}
+        collisions = sorted(
+            column
+            for column in ai.output_columns.values()
+            if (
+                column.casefold() == "ai"
+                or column.casefold().startswith("ai.")
+                or column.casefold() in declared_names_casefolded
+            )
+        )
+        if collisions:
+            raise ValueError(
+                "sync.ai.output_columns destination columns collide with source, mapped, key, "
+                f"or reserved columns: {collisions}."
             )
         return self
 
@@ -1523,10 +1755,6 @@ class SyncConfig(BaseModel):
             return self
 
         destination_type = destination_type_of(self.destination)
-        if destination_type == "duckdb":
-            raise ValueError(
-                "sync.write_policy: fill_empty is not supported by the duckdb destination yet."
-            )
         if destination_type not in _WRITE_POLICY_SQL_DESTINATION_TYPES:
             return self
 
@@ -1543,39 +1771,116 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _check_duckdb_supported_shape(self) -> SyncConfig:
-        """Keep DuckDB's first advanced-mode slice explicit and fail-closed."""
+    def _check_duckdb_match_policy(self) -> SyncConfig:
+        return self._validate_duckdb_shape()
+
+    def _validate_duckdb_shape(self) -> SyncConfig:
+        """Keep DuckDB's supported write and mirror shapes explicit."""
         if not isinstance(self.destination, DuckDBDestinationConfig):
             return self
 
+        if self.sync.mode not in {"mirror", "replace"}:
+            if self.sync.backfill is not None:
+                if self.destination.mode != "merge":
+                    raise ValueError(
+                        "DuckDB sync.backfill requires destination.mode: merge; "
+                        "destination.mode: insert is append-only."
+                    )
+                if self.destination.manage_table:
+                    raise ValueError(
+                        "DuckDB sync.backfill requires a pre-existing keyed target; "
+                        "destination.manage_table is not supported with windowed backfill."
+                    )
         if self.sync.mode == "replace":
-            raise ValueError(
-                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
-                "for the DuckDB replace implementation."
-            )
-        if self.sync.mode != "mirror":
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: replace."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB "
+                    "sync.mode: replace."
+                )
             return self
 
-        if not self.destination.upsert_key:
+        if self.sync.mode == "mirror":
+            if not self.destination.upsert_key:
+                raise ValueError(
+                    "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
+                    "identify which rows to DELETE)."
+                )
+            mirror = self.sync.mirror
+            if mirror is not None and mirror.strategy != "destination":
+                raise ValueError(
+                    "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
+                    "tracked and diff strategies are not supported yet."
+                )
+            if mirror is not None and mirror.scope:
+                raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
+            if self.sync.incremental_strategy == "diff":
+                raise ValueError(
+                    "DuckDB sync.mode: mirror cannot be combined with "
+                    "sync.incremental_strategy: diff yet."
+                )
+            if self.sync.backfill is not None:
+                raise ValueError(
+                    "DuckDB sync.mode: mirror cannot be combined with sync.backfill yet."
+                )
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: mirror."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB sync.mode: mirror."
+                )
+            return self
+
+        if (
+            self.sync.match_policy != "upsert"
+            and getattr(self.destination, "mode", None) != "merge"
+        ):
             raise ValueError(
-                "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
-                "identify which rows to DELETE)."
+                f"sync.match_policy: {self.sync.match_policy} needs destination.mode: merge; "
+                "destination.mode: insert appends rows and cannot classify existing keys."
             )
-        mirror = self.sync.mirror
-        if mirror is not None and mirror.strategy != "destination":
+        if self.sync.match_policy != "upsert" and not getattr(self.destination, "upsert_key", None):
             raise ValueError(
-                "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
-                "tracked and diff strategies are not supported yet."
+                f"sync.match_policy: {self.sync.match_policy} requires destination.upsert_key."
             )
-        if mirror is not None and mirror.scope:
-            raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
-        if self.sync.incremental_strategy == "diff":
+        return self
+
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        """Compatibility entry point for direct validation tests and callers."""
+        return self._validate_duckdb_shape()
+
+    @model_validator(mode="after")
+    def _check_redshift_supported_shape(self) -> SyncConfig:
+        """Admit only the append-only Redshift slice before extraction."""
+        if not isinstance(self.destination, RedshiftDestinationConfig):
+            return self
+        if self.destination.mode != "insert":
             raise ValueError(
-                "DuckDB sync.mode: mirror cannot be combined with "
-                "sync.incremental_strategy: diff yet."
+                "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
+                "only destination.mode: insert."
+            )
+        if self.sync.mode not in {"full", "incremental"}:
+            raise ValueError(
+                f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
+                "PR slice 2 appends rows and supports only full and incremental syncs."
             )
         if self.sync.backfill is not None:
-            raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
+            raise ValueError(
+                "Redshift sync.backfill is not supported yet; windowed backfill requires "
+                "a Redshift-specific replay design."
+            )
+        if self.sync.hooks is not None:
+            raise ValueError(
+                "Redshift sync.hooks are not supported yet; destination hooks are deferred "
+                "to a later Redshift slice."
+            )
         return self
 
     @model_validator(mode="after")
@@ -1598,14 +1903,30 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_clickhouse_match_policy(self) -> SyncConfig:
+        """Reject ClickHouse policies whose insert semantics cannot be safe."""
+        if not isinstance(self.destination, ClickHouseDestinationConfig):
+            return self
+        policy = self.sync.match_policy
+        if policy == "upsert":
+            return self
+        if not self.destination.upsert_key:
+            raise ValueError(
+                f"ClickHouse sync.match_policy: {policy} requires destination.upsert_key."
+            )
+        if policy == "create_only":
+            raise ValueError(
+                "ClickHouse sync.match_policy: create_only is not supported: ClickHouse has "
+                "no atomic keyed insert/uniqueness primitive, and ReplacingMergeTree resolves "
+                "duplicate keys only during eventual merges; an existing logical row could "
+                "therefore be replaced."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
-        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
-            raise ValueError(
-                "SQL Server replace_strategy: swap is not supported yet; use "
-                "replace_strategy: truncate."
-            )
         if self.sync.mode == "replace" and (
             self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
         ):
@@ -1634,6 +1955,24 @@ class SyncConfig(BaseModel):
                     "SQL Server sync.write_policy: fill_empty is not supported with "
                     "sync.mode: mirror yet."
                 )
+        if self.sync.match_policy != "upsert" and self.destination.mode != "merge":
+            raise ValueError(
+                f"SQL Server sync.match_policy: {self.sync.match_policy} requires "
+                "destination.mode: merge; mode: insert cannot narrow keyed writes."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_replace_strategy(self) -> SyncConfig:
+        if (
+            isinstance(self.destination, DuckDBDestinationConfig)
+            and self.sync.mode == "replace"
+            and self.sync.replace_strategy != "truncate"
+        ):
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only. It already "
+                "keeps the old rows until the whole run has succeeded."
+            )
         return self
 
     @model_validator(mode="after")

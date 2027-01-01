@@ -65,6 +65,10 @@ class OtelConfig(BaseModel):
     endpoint: str | None = None
     service_name: str = "drt"
     headers: dict[str, str] = Field(default_factory=dict)
+    # An omitted profiles.yml value preserves the gRPC default. The standard
+    # OTEL_EXPORTER_OTLP_* protocol environment variables are resolved only
+    # when no observability block is present (see observability.otel).
+    protocol: str | None = None
     span_processor: Literal["batch", "simple"] = "batch"
 
 
