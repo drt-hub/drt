@@ -857,7 +857,7 @@ _MARKDOWN_REASON_LIMIT = 500
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
-def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
+def _code(text: str, limit: int | None = _MARKDOWN_CELL_LIMIT) -> str:
     """Render untrusted text as one inline code span that cannot escape itself.
 
     Keys and column names are user data. Inside a code span HTML, links and
@@ -867,7 +867,7 @@ def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
     and a ``|`` is escaped so it cannot split a table cell.
     """
     shown = _CONTROL_CHARS.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
-    if len(shown) > limit:
+    if limit is not None and len(shown) > limit:
         shown = f"{shown[:limit]}... (+{len(shown) - limit} chars)"
     longest = max((len(run) for run in re.findall(r"`+", shown)), default=0)
     fence = "`" * (longest + 1)
@@ -930,9 +930,13 @@ def render_markdown(plan: Plan) -> str:
     if plan.ai_review:
         lines += ["", "AI output review (sensitive):", "", "| Key | output |", "|---|---|"]
         for item in plan.ai_review:
+            # AI review values are bounded by _bounded_ai_review_value before
+            # they enter the plan. Do not bound again after Markdown escaping:
+            # escaped pipes add characters and would create a visible
+            # truncation without increasing the sealed shortened count.
             rendered_value = _code(
                 json.dumps(_ai_review_value(item), sort_keys=True, default=str),
-                AI_REVIEW_VALUE_LIMIT,
+                limit=None,
             )
             lines.append(
                 f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "

@@ -299,6 +299,39 @@ def test_realtime_ai_review_renders_mapped_output_columns() -> None:
     assert "safe" in render_markdown(plan)
 
 
+def test_realtime_ai_review_pipe_heavy_values_are_not_truncated_twice() -> None:
+    value = "|" * 488
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": value}}],
+    )
+
+    assert plan.ai_review_shortened == 0
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 0, "shortened": 0}
+    assert value in render_text(plan)
+    assert (r"\|" * len(value)) in render_markdown(plan)
+    assert "SHORTENED:" not in render_markdown(plan)
+
+
+def test_realtime_ai_review_pipe_heavy_mapped_values_are_not_truncated_twice() -> None:
+    value = "|" * 450
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": "safe"}, "ai_label": value}],
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    assert plan.ai_review_shortened == 0
+    assert plan.to_dict()["ai"]["review"] == {"hidden": 0, "shortened": 0}
+    assert value in render_text(plan)
+    assert (r"\|" * len(value)) in render_markdown(plan)
+    assert "SHORTENED:" not in render_markdown(plan)
+
+
 def test_realtime_ai_review_bounds_mapped_output_columns_in_all_renders() -> None:
     secret = "x" * 600
     plan = build_plan(
