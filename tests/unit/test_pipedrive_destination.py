@@ -460,6 +460,109 @@ def test_delivery_unknown_key_blocks_a_later_duplicate_without_researching(
 
 
 @pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_reconciliation_failure_latches_key_without_a_second_post(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    searches = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        requests.append(request)
+        if request.method == "GET":
+            searches += 1
+            if searches == 1:
+                return httpx.Response(200, json=_search_result(), request=request)
+            raise httpx.ReadError("reconciliation GET failed", request=request)
+        if request.method == "POST":
+            raise httpx.ReadError("response dropped after remote commit", request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (0, 2)
+    assert "delivery is unknown" in result.row_errors[0].error_message
+    assert "unknown delivery" in result.row_errors[1].error_message
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_non_retryable_create_4xx_clears_key_for_a_later_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    creates = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal creates
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        if request.method == "POST":
+            creates += 1
+            if creates == 1:
+                return httpx.Response(400, json={"error": "invalid field"}, request=request)
+            return httpx.Response(201, json={"success": True, "data": {"id": 7}}, request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].http_status == 400
+    assert creates == 2
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+    ]
+
+
+@pytest.mark.parametrize(
     ("on_error", "expected_failed", "expected_calls"),
     [("skip", 2, 6), ("fail", 1, 3)],
 )
@@ -681,7 +784,7 @@ def test_create_response_without_an_id_blocks_a_repeat_row(
     result = PipedriveDestination().load(records, _config(), _options())
 
     assert (result.success, result.failed) == (1, 1)
-    assert "had no id" in result.row_errors[0].error_message
+    assert "unknown delivery" in result.row_errors[0].error_message
     assert _calls(httpserver) == [("GET", _SEARCH), ("POST", _PERSONS)]  # no duplicate create
 
 
@@ -1430,7 +1533,7 @@ def test_non_person_missing_create_id_blocks_a_repeat_row(
     )
 
     assert (result.success, result.failed) == (1, 1)
-    assert "response had no id" in result.row_errors[0].error_message
+    assert "unknown delivery" in result.row_errors[0].error_message
     assert [request.method for request in requests] == ["GET", "POST"]
 
 

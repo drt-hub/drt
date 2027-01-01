@@ -286,7 +286,16 @@ class _PipedriveApi:
             )
 
         def reconcile(error: Exception, attempt: int) -> _CreateOutcome | RetryDirective:
-            matches = self.search(match_term, match_field, object_type)
+            try:
+                matches = self.search(match_term, match_field, object_type)
+            except Exception as reconciliation_error:
+                raise DeliveryUnknownError(
+                    f"Pipedrive create delivery is unknown: reconciliation failed while "
+                    f"searching for the {label} by {match_field}; drt refused a second POST. "
+                    "Verify Pipedrive before manual replay.",
+                    cause=reconciliation_error,
+                    attempt=attempt,
+                ) from reconciliation_error
             if len(matches) > 1:
                 if object_type == "person":
                     raise ValueError(
@@ -340,6 +349,13 @@ class _PipedriveApi:
         path = _OBJECT_PATHS[object_type]
         self._request("PATCH", f"/{path}/{entity_id}", json=payload)
 
+    def is_definitive_rejection(self, error: Exception) -> bool:
+        """Whether a failed create was rejected before it could create an object."""
+        if not isinstance(error, httpx.HTTPStatusError):
+            return False
+        status = error.response.status_code
+        return 400 <= status < 500 and status not in self._retry.retryable_status_codes
+
 
 class PipedriveDestination:
     """Create or update Pipedrive persons, matched by an exact search."""
@@ -349,10 +365,10 @@ class PipedriveDestination:
         # Lives on the instance, i.e. for the whole sync (one instance serves one sync with one
         # token, and reset_write_state clears it): the engine calls load() once per batch, and
         # Pipedrive's search index may not show a person created in an earlier batch yet.
-        # None means "created in this sync, but the response had no id"; the parallel
-        # delivery-unknown cache blocks another search/create for an ambiguous key.
-        self._known_ids: dict[_PipedriveScope, dict[str, int | None]] = {}
-        self._delivery_unknown_keys: dict[_PipedriveScope, set[str]] = {}
+        # The unresolved-key cache blocks another search/create after anything other than
+        # an ID-bearing success or a definitive (non-retryable 4xx) rejection.
+        self._known_ids: dict[_PipedriveScope, dict[str, int]] = {}
+        self._unresolved_keys: dict[_PipedriveScope, set[str]] = {}
 
     def load(
         self,
@@ -376,7 +392,7 @@ class PipedriveDestination:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         scope = (base_url, config.object, config.match_field, token_hash)
         known_ids = self._known_ids.setdefault(scope, {})
-        delivery_unknown_keys = self._delivery_unknown_keys.setdefault(scope, set())
+        unresolved_keys = self._unresolved_keys.setdefault(scope, set())
         with httpx.Client(timeout=30.0) as client:
             api = _PipedriveApi(
                 client,
@@ -403,7 +419,7 @@ class PipedriveDestination:
                         sync_options.match_policy,
                         record,
                         known_ids,
-                        delivery_unknown_keys,
+                        unresolved_keys,
                         result,
                     )
                 except DeliveryUnknownError as exc:
@@ -439,7 +455,7 @@ class PipedriveDestination:
     ) -> None:
         """The engine calls this after every run, including raised exits."""
         self._known_ids.clear()
-        self._delivery_unknown_keys.clear()
+        self._unresolved_keys.clear()
 
     @staticmethod
     def _load_one(
@@ -447,13 +463,13 @@ class PipedriveDestination:
         config: PipedriveDestinationConfig,
         policy: str,
         record: dict[str, Any],
-        known_ids: dict[str, int | None],
-        delivery_unknown_keys: set[str],
+        known_ids: dict[str, int],
+        unresolved_keys: set[str],
         result: SyncResult,
     ) -> None:
         if config.object != "person":
             PipedriveDestination._load_non_person(
-                api, config, policy, record, known_ids, delivery_unknown_keys, result
+                api, config, policy, record, known_ids, unresolved_keys, result
             )
             return
 
@@ -463,7 +479,7 @@ class PipedriveDestination:
                 f"Pipedrive: record has no value for match_field {config.match_field!r}."
             )
         cache_key = term.casefold()
-        if cache_key in delivery_unknown_keys:
+        if cache_key in unresolved_keys:
             raise ValueError(
                 "Pipedrive: an earlier create for this person has unknown delivery; "
                 "not searching or creating again. Reset the destination before retrying."
@@ -472,11 +488,6 @@ class PipedriveDestination:
         person_id: int | None = None
         if cache_key in known_ids:
             person_id = known_ids[cache_key]
-            if person_id is None:
-                raise ValueError(
-                    "Pipedrive: an earlier row in this sync created this person but the "
-                    "response had no id; not writing, to avoid creating a duplicate."
-                )
         else:
             matches = api.search(term, config.match_field)
             if len(matches) > 1:
@@ -494,18 +505,15 @@ class PipedriveDestination:
                 result.skipped_no_match += 1
                 return
             create_record = {**record, config.match_field: term}
-            try:
-                create_outcome = api.create(
-                    _build_payload(create_record, creating=True),
-                    match_term=term,
-                    match_field=config.match_field,
-                    retry_creates=config.retry_creates,
-                )
-            except DeliveryUnknownError:
-                delivery_unknown_keys.add(cache_key)
-                raise
-            # Cache only after the create response or a reconciliation search returned.
-            known_ids[cache_key] = create_outcome.person_id
+            create_outcome = PipedriveDestination._create_and_cache(
+                api,
+                config,
+                _build_payload(create_record, creating=True),
+                term,
+                cache_key,
+                known_ids,
+                unresolved_keys,
+            )
             if (
                 create_outcome.reconciled
                 and create_outcome.person_id is not None
@@ -532,8 +540,8 @@ class PipedriveDestination:
         config: PipedriveDestinationConfig,
         policy: str,
         record: dict[str, Any],
-        known_ids: dict[str, int | None],
-        delivery_unknown_keys: set[str],
+        known_ids: dict[str, int],
+        unresolved_keys: set[str],
         result: SyncResult,
     ) -> None:
         """Load organizations and deals using their documented entity fields."""
@@ -544,7 +552,7 @@ class PipedriveDestination:
                 f"Pipedrive: record has no value for match_field {config.match_field!r}."
             )
         cache_key = term.casefold()
-        if cache_key in delivery_unknown_keys:
+        if cache_key in unresolved_keys:
             raise ValueError(
                 f"Pipedrive: an earlier create for this {label} has unknown delivery; "
                 "not searching or creating again. Reset the destination before retrying."
@@ -560,12 +568,6 @@ class PipedriveDestination:
             if matches:
                 entity_id = matches[0]
                 known_ids[cache_key] = entity_id
-        elif entity_id is None:
-            raise ValueError(
-                f"Pipedrive: an earlier row in this sync created this {label} but the "
-                "response had no id; not writing, to avoid creating a duplicate."
-            )
-
         if entity_id is None:
             if policy == "update_only":
                 result.skipped += 1
@@ -573,18 +575,15 @@ class PipedriveDestination:
                 return
             create_record = {**record, config.match_field: term}
             payload = _build_non_person_payload(create_record, config.object, creating=True)
-            try:
-                outcome = api.create(
-                    payload,
-                    match_term=term,
-                    match_field=config.match_field,
-                    retry_creates=config.retry_creates,
-                    object_type=config.object,
-                )
-            except DeliveryUnknownError:
-                delivery_unknown_keys.add(cache_key)
-                raise
-            known_ids[cache_key] = outcome.person_id
+            outcome = PipedriveDestination._create_and_cache(
+                api,
+                config,
+                payload,
+                term,
+                cache_key,
+                known_ids,
+                unresolved_keys,
+            )
             if outcome.reconciled and outcome.person_id is not None and policy != "create_only":
                 update_payload = _build_non_person_payload(
                     record, config.object, creating=False, skip_field=config.match_field
@@ -604,6 +603,36 @@ class PipedriveDestination:
                 return
             api.update(entity_id, payload, config.object)
         result.success += 1
+
+    @staticmethod
+    def _create_and_cache(
+        api: _PipedriveApi,
+        config: PipedriveDestinationConfig,
+        payload: dict[str, Any],
+        term: str,
+        cache_key: str,
+        known_ids: dict[str, int],
+        unresolved_keys: set[str],
+    ) -> _CreateOutcome:
+        """Create once and resolve the key only when the outcome is safe to replay."""
+        unresolved_keys.add(cache_key)
+        try:
+            outcome = api.create(
+                payload,
+                match_term=term,
+                match_field=config.match_field,
+                retry_creates=config.retry_creates,
+                object_type=config.object,
+            )
+        except httpx.HTTPStatusError as exc:
+            if api.is_definitive_rejection(exc):
+                unresolved_keys.discard(cache_key)
+            raise
+
+        if outcome.person_id is not None:
+            known_ids[cache_key] = outcome.person_id
+            unresolved_keys.discard(cache_key)
+        return outcome
 
     def supported_match_policies(self) -> frozenset[str]:
         """Search-first design: all three ``match_policy`` values are natural (#757)."""
