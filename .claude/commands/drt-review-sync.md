@@ -56,6 +56,10 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
   `drt ai-preview <name> --rows 5` (default 5, maximum 20); it renders the
   real post-mask rows, never writes a destination, and does not retry. It is
   not an MCP operation.
+- `drt ai-compare <name> --examples examples.yml --version baseline=prompt.j2`
+  compares prompt versions against labelled examples without reading the sync
+  source or writing destination/state surfaces. It is CLI-only and spends
+  provider quota, so review the example set and output-token limits first.
 - Read `sync.ai.output_columns`, `include_ai`, and `deliver_if` together:
   mapped properties must be declared in `output_schema`, `deliver_if` is an
   exact match on one required top-level property, and filtered rows are

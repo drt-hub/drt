@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +15,7 @@ from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.salesforce_bulk import SalesforceBulkDestination
+from drt.destinations.sqlserver import SQLServerBatchError
 from drt.engine.observer import StatePersistingObserver, SyncObserver
 from drt.engine.sync import batch, run_sync
 
@@ -56,6 +58,43 @@ class FakeDestination:
             else:
                 result.success += 1
         return result
+
+
+class _CommittedPrefixSource:
+    def __init__(self, rows: list[dict], state_manager: Any) -> None:
+        self._rows = rows
+        self._state_manager = state_manager
+
+    def extract(
+        self, query: str, config: ProfileConfig, *, query_tags: dict[str, str] | None = None
+    ) -> Iterator[dict]:
+        del query, config, query_tags
+        state = self._state_manager.get_last_sync("insert_sync")
+        floor = int(state.last_cursor_value) if state and state.last_cursor_value else 0
+        yield from (row for row in self._rows if row["id"] > floor)
+
+    def test_connection(self, config: ProfileConfig) -> bool:
+        return True
+
+
+class _CommittedPrefixDestination:
+    def __init__(self) -> None:
+        self.calls: list[list[dict]] = []
+        self.committed: list[dict] = []
+        self._raise_batch_error = True
+
+    def load(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        if self._raise_batch_error and len(self.calls) == 2:
+            raise SQLServerBatchError("deadlock")
+        self.committed.extend(records)
+        return SyncResult(success=len(records))
 
 
 def _make_profile() -> BigQueryProfile:
@@ -326,6 +365,74 @@ def test_run_sync_on_error_skip_continues(tmp_path: Path) -> None:
     assert len(dest.calls) == 2  # both batches processed
     assert result.success == 5
     assert result.failed == 1
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="A safe prefix checkpoint needs an explicit source-ordering guarantee (#1439)",
+)
+def test_insert_batch_error_persists_only_committed_prefix_before_rerun(
+    tmp_path: Path,
+) -> None:
+    """A non-row batch error must not replay an already committed prefix (#1439)."""
+    from drt.state.manager import StateManager
+
+    state_manager = StateManager(tmp_path)
+    source = _CommittedPrefixSource([{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}], state_manager)
+    destination = _CommittedPrefixDestination()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "insert_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "sqlserver",
+                "host": "localhost",
+                "database": "app",
+                "user": "drt",
+                "password": "secret",
+                "table": "dbo.users",
+                "mode": "insert",
+            },
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "batch_size": 2,
+                "on_error": "skip",
+            },
+        }
+    )
+    observer = StatePersistingObserver(state_manager, None)
+
+    with pytest.raises(SQLServerBatchError, match="deadlock"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state_manager,
+            observer=observer,
+        )
+
+    first_state = state_manager.get_last_sync("insert_sync")
+    assert first_state is not None
+    assert first_state.last_cursor_value == "2"
+    assert first_state.status == "partial"
+    assert [row["id"] for row in destination.committed] == [1, 2]
+
+    destination._raise_batch_error = False
+    result = run_sync(
+        sync,
+        source,
+        destination,
+        _make_profile(),
+        tmp_path,
+        state_manager=state_manager,
+        observer=observer,
+    )
+
+    assert result.success == 2
+    assert [row["id"] for row in destination.committed] == [1, 2, 3, 4]
 
 
 def test_run_sync_saves_state(tmp_path: Path) -> None:
