@@ -150,6 +150,10 @@ drt plan --all --out-dir plans --include-values --recipient age1...
 drt apply plans --exact
 ```
 
+As with every exact replay, `drt apply --exact` sends all captured rows, including rows the
+plan counted as unchanged. HubSpot receives an upsert for those too, with the values that were
+verified, so they can appear in property history or start workflows.
+
 `plan.api_reads` is rejected at validation for destinations that do not implement it, so it
 cannot be silently ignored.
 
