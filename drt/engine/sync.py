@@ -5699,8 +5699,19 @@ def _run_sync_body(
     mirror_finalize_safe = sync.sync.mode != "mirror" or (
         extract_limit is None and total_result.failed == 0 and not total_result.interrupted
     )
-    destructive_finalize_safe = sync.sync.mode not in {"replace", "mirror"} or (
-        extract_limit is None and total_result.failed == 0 and not total_result.interrupted
+    # DuckDB replace stages only rows accepted under ``on_error: skip`` and
+    # its finalizer deliberately keeps the live table unchanged when the
+    # staged snapshot is empty. Preserve that established compatibility path
+    # for the legacy hook; other failed legacy replace runs stay behind the
+    # ADR 0030 gate. ``stream_consumed`` below still blocks every incomplete
+    # source run, including an interruption before the final batch.
+    replace_finalize_safe = sync.sync.mode != "replace" or (
+        total_result.failed == 0
+        or (
+            sync.destination.type == "duckdb"
+            and sync.sync.on_error == "skip"
+            and bool(total_result.row_errors)
+        )
     )
     if not is_staged and not dry_run and sync.sync.mode == "mirror" and not mirror_finalize_safe:
         if callable(abort_mirror):
@@ -5713,7 +5724,7 @@ def _run_sync_body(
         and stream_consumed
         and not contract_failed
         and mirror_finalize_safe
-        and destructive_finalize_safe
+        and replace_finalize_safe
     ):
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
