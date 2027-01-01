@@ -6,7 +6,7 @@ the three ``destinations_*`` modules and consumed by :class:`SyncConfig`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from difflib import get_close_matches
 from typing import Annotated, Any, Literal, get_args
 
@@ -718,6 +718,13 @@ class SyncOptions(BaseModel):
     # snapshot (including metadata_columns) in memory so it can be encrypted
     # directly into an exact-replay sidecar (#1221).
     _capture_plan_payload: bool = PrivateAttr(default=False)
+    # Planner-only exact-payload preflight controls. The CLI supplies these
+    # through private attributes so the frozen engine call surface stays put.
+    _plan_payload_max_rows: int | None = PrivateAttr(default=None)
+    _plan_payload_max_bytes: int | None = PrivateAttr(default=None)
+    _plan_payload_serializer: Callable[[list[dict[str, Any]]], bytes] | None = PrivateAttr(
+        default=None
+    )
     # Managed destination table preview/execution state (#760). These are
     # per-run signals shared with the diff/plan path without widening the
     # frozen Destination Protocol.
@@ -918,6 +925,64 @@ class SyncOptions(BaseModel):
                 "path (mode: full / upsert / incremental)."
             )
         return self
+
+
+def ensure_ai_review_write_policy(sync_options: Any) -> None:
+    """Refuse reviewed AI output when the destination may keep its old value."""
+    ai_config = getattr(sync_options, "ai", None)
+    output_columns = set(getattr(ai_config, "output_columns", {}).values())
+    if ai_config is None or getattr(ai_config, "include_ai", True):
+        output_columns.add("ai")
+    non_overwriting = sync_options.fill_empty_columns(output_columns, case_insensitive=True)
+    if not non_overwriting:
+        return
+    if non_overwriting == {"ai"}:
+        columns = "the ai column"
+    else:
+        columns = "these AI output columns: " + ", ".join(sorted(non_overwriting))
+    raise ValueError(
+        "sync.ai reviewed output requires plain overwrite for "
+        f"{columns}; "
+        "sync.write_policy or sync.write_policy_overrides would allow the destination "
+        "to keep an existing value. Remove fill_empty before using --generate-ai or "
+        "apply --exact."
+    )
+
+
+def ensure_ai_exact_replay_policy(sync_options: Any) -> None:
+    """Reject AI settings that exact replay cannot reproduce faithfully.
+
+    Exact replay disables the AI step and reuses the sealed destination-facing
+    rows. Row-degraded delivery and engine-generated AI provenance would either
+    require making a new policy decision or overwrite a reviewed value during
+    replay, so both are refused before planning or delivery work begins.
+    """
+    ai_config = getattr(sync_options, "ai", None)
+    if ai_config is None:
+        return
+    if getattr(ai_config, "on_failure", "error") == "deliver_without_ai":
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai cannot be used with reviewed AI "
+            "output and apply --exact; exact replay cannot reproduce degraded-row policy."
+        )
+    metadata_columns = getattr(sync_options, "metadata_columns", None)
+    provenance_fields = [
+        name
+        for name in (
+            "ai_provider",
+            "ai_model",
+            "ai_template_hash",
+            "ai_generated_at",
+        )
+        if getattr(metadata_columns, name, None) is not None
+    ]
+    if provenance_fields:
+        raise ValueError(
+            "sync.metadata_columns cannot use AI provenance fields with reviewed AI "
+            "output and apply --exact ("
+            + ", ".join(provenance_fields)
+            + "); exact replay cannot reproduce engine-generated provenance values."
+        )
 
 
 class RowCountTest(BaseModel):
