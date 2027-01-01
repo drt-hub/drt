@@ -664,11 +664,8 @@
           "type": "string"
         },
         "on_error": {
+          "const": "skip",
           "default": "skip",
-          "enum": [
-            "skip",
-            "fail"
-          ],
           "title": "On Error",
           "type": "string"
         },

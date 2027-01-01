@@ -300,7 +300,7 @@ class AiNarrativeConfig(BaseModel):
     max_total_output_tokens: StrictInt = Field(default=25_600, gt=0)
     skip_unchanged: bool = False
     key: StrictStr = Field(min_length=1)
-    on_error: Literal["skip", "fail"] = "skip"
+    on_error: Literal["skip"] = "skip"
     delivery: NarrativeDeliveryConfig | None = None
     _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
 
@@ -309,6 +309,10 @@ class AiNarrativeConfig(BaseModel):
     def _require_one_prompt_source(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        if value.get("on_error") == "fail":
+            raise ValueError(
+                "sync.ai.narrative.on_error: fail is not supported yet; only skip is supported."
+            )
         if value.get("input") not in (None, "prepared_rows"):
             raise ValueError(
                 "sync.ai.narrative.input is not supported yet; only prepared_rows is available."

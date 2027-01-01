@@ -1374,18 +1374,6 @@ def validate_ai_compatibility(
             "insert; append-only AI replay is not idempotent. Use destination.mode: "
             "merge with destination.upsert_key."
         )
-    narrative = getattr(ai, "narrative", None)
-    if (
-        narrative is not None
-        and getattr(narrative, "on_error", None) == "fail"
-        and getattr(destination, "mode", None) == "insert"
-    ):
-        raise ValueError(
-            "sync.ai.narrative.on_error: fail is not supported yet with append-only/non-"
-            "idempotent destination.mode: insert; a narrative failure after destination "
-            "writes would duplicate rows on rerun. Use destination.mode: merge with "
-            "destination.upsert_key, or set narrative.on_error: skip."
-        )
 
 
 def validate_ai_degraded_destination(ai: AiConfig | None, destination: DestinationConfig) -> None:

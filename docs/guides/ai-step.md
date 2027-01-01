@@ -479,21 +479,23 @@ generation happens only after the destination has finalized a complete,
 failure-free run. The only supported delivery is an explicit `run_artifact`
 path such as `narratives/{sync_name}/{sync_run_id}.json`; the artifact contains
 the validated output and bounded metadata, never the prompt, input rows, chunk
-summaries, credentials or raw provider errors. `on_error: skip` leaves the
-table run successful and records a bounded warning; `on_error: fail` records a
-partial/failed run and does not advance its watermark. `skip_unchanged`,
+summaries, credentials or raw provider errors. `on_error: skip` is the only
+supported narrative policy: a budget, provider, validation or artifact error
+leaves the table run successful and records a bounded warning. Narrative
+capture stops at the first narrative limit, while normal extraction and
+destination delivery continue for every row. A skipped narrative is not
+retried automatically, even when the normal watermark advances. `skip_unchanged`,
 destination-row delivery, Slack/alert delivery, Claude Code, and batch mode are
 not supported yet. Narrative does not support Gemini or OpenAI-compatible
 providers yet: Gemini rejects the bounded chunk schema, and compatible
 endpoints do not provide the verified token estimate required by preflight.
-Required narratives (`on_error: fail`) are also rejected for append-only
-`destination.mode: insert`, including full syncs, because a failed narrative
-would otherwise make a rerun duplicate destination rows. Before any provider
-generation, `drt run` requires the artifact writer and reuses an existing
-matching run-scoped artifact without calling the provider again. A crash after
-generation but before the atomic artifact write can still regenerate the
-narrative; no separate durable generation ledger is used. A delivery-unknown
-provider outcome is not retried.
+`on_error: fail` is rejected during configuration validation as not supported
+yet. Before any provider generation, `drt run` requires the artifact writer and
+reuses an existing matching run-scoped artifact without calling the provider
+again. Concurrent runs with the same `sync_run_id`, or a crash after
+generation but before the atomic artifact write, can both pay for generation
+twice; no separate durable generation ledger is used. A delivery-unknown or
+otherwise skipped narrative is not retried automatically.
 
 ### Repository prompt files
 

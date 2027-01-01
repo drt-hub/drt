@@ -401,7 +401,7 @@ sync:                       # optional: all fields have defaults
       max_total_output_tokens: 25600
       skip_unchanged: false    # true is not supported yet
       key: weekly-summary       # required narrative product identity
-      on_error: skip            # skip | fail
+      on_error: skip            # only supported narrative policy; fail is not supported yet
       delivery:                 # optional explicit delivery
         type: run_artifact      # only supported target in this slice
         path: narratives/{sync_name}/{sync_run_id}.json

@@ -126,6 +126,7 @@ from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
 from drt.engine.narrative import (
     MAX_NARRATIVE_SNAPSHOT_BYTES,
     NarrativeEngineError,
+    NarrativeSnapshotError,
     build_narrative_request_plan,
     canonical_narrative_row_bytes,
     execute_narrative_request_plan,
@@ -1047,6 +1048,25 @@ class _AiCacheWarningReporter:
         self.result.warnings.append(message)
         with contextlib.suppress(Exception):
             self.observer.on_warning(self.sync_name, message)
+
+
+def _record_narrative_skip(
+    result: SyncResult,
+    observer: SyncObserver,
+    sync_name: str,
+    reason: str,
+) -> None:
+    """Record a bounded narrative skip without changing sync outcome state."""
+    result.ai_narrative = {
+        "status": "skipped",
+        "delivery": "run_artifact",
+        "provider_calls": 0,
+        "generation": "unavailable",
+    }
+    message = f"sync.ai.narrative skipped: {reason}"
+    result.warnings.append(message)
+    with contextlib.suppress(Exception):
+        observer.on_warning(sync_name, message)
 
 
 def _ai_cache_get(
@@ -4096,6 +4116,7 @@ def _run_sync_body(
     dry_run_records: list[dict[str, Any]] = []
     narrative_snapshot_records: list[dict[str, Any]] = []
     narrative_snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
+    narrative_capture_skip_reason: str | None = None
     # Exact replay (#1221) needs the full destination-facing snapshot. It is captured only
     # when the CLI planner opts in through this private in-memory signal.
     plan_payload_records: list[dict[str, Any]] | None = (
@@ -4319,14 +4340,9 @@ def _run_sync_body(
             else:
                 total_result.ai_prompt_source = ai_prompt_metadata
 
-        # Narrative execution is dry-run only and its snapshot budget is
-        # checked after the post-mask transforms below. Keep extraction
-        # one-record-at-a-time in that mode so a large source batch cannot be
-        # materialized before the next row trips the narrative guard.
-        narrative_batch_size = (
-            1 if ai_config is not None and ai_config.narrative is not None else sync.sync.batch_size
-        )
-        for record_batch in batch(records_iter, narrative_batch_size):
+        # Narrative capture is best effort. Its limits must not change normal
+        # extraction or destination delivery.
+        for record_batch in batch(records_iter, sync.sync.batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_cursor_values: list[Any | None] = [
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
@@ -4576,27 +4592,33 @@ def _run_sync_body(
             batch_ai_failed_flags: list[bool] = [False] * len(record_batch)
 
             if ai_config is not None and ai_config.narrative is not None:
-                for record in record_batch:
-                    if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
-                        raise ValueError(
-                            "sync.ai.narrative.max_rows guard tripped before any provider call: "
-                            f"more than {ai_config.narrative.max_rows} post-mask rows were "
-                            "extracted."
-                        )
-                    row_bytes = canonical_narrative_row_bytes(record)
-                    next_bytes = (
-                        narrative_snapshot_bytes
-                        + row_bytes
-                        + (1 if narrative_snapshot_records else 0)
-                    )
-                    if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
-                        raise ValueError(
-                            "sync.ai.narrative snapshot byte budget tripped before retaining "
-                            "the post-mask row: canonical rows would exceed the "
-                            f"{MAX_NARRATIVE_SNAPSHOT_BYTES}-byte limit."
-                        )
-                    narrative_snapshot_records.append(dict(record))
-                    narrative_snapshot_bytes = next_bytes
+                if narrative_capture_skip_reason is None:
+                    for record in record_batch:
+                        try:
+                            if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
+                                raise NarrativeSnapshotError(
+                                    "max_rows budget exceeded; narrative capture stopped."
+                                )
+                            row_bytes = canonical_narrative_row_bytes(record)
+                            next_bytes = (
+                                narrative_snapshot_bytes
+                                + row_bytes
+                                + (1 if narrative_snapshot_records else 0)
+                            )
+                            if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
+                                raise NarrativeSnapshotError(
+                                    "snapshot byte budget exceeded; narrative capture stopped."
+                                )
+                            narrative_snapshot_records.append(dict(record))
+                            narrative_snapshot_bytes = next_bytes
+                        except NarrativeSnapshotError as exc:
+                            narrative_capture_skip_reason = str(exc)
+                            break
+                        except Exception:  # noqa: BLE001 - narrative capture is best effort
+                            narrative_capture_skip_reason = (
+                                "unexpected bounded capture failure; narrative capture stopped."
+                            )
+                            break
 
             # AI prompt rendering and guard evaluation happen in one complete
             # preflight before this loop, so no batch can spend past a limit.
@@ -5548,13 +5570,45 @@ def _run_sync_body(
         and not contract_failed
         and not total_result.interrupted
     ):
-        snapshot = materialize_narrative_snapshot(narrative_snapshot_records, ai_config.narrative)
-        total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
+        if narrative_capture_skip_reason is not None:
+            _record_narrative_skip(
+                total_result,
+                observer,
+                sync.name,
+                narrative_capture_skip_reason,
+            )
+        else:
+            try:
+                snapshot = materialize_narrative_snapshot(
+                    narrative_snapshot_records, ai_config.narrative
+                )
+                total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
+            except NarrativeSnapshotError as exc:
+                _record_narrative_skip(total_result, observer, sync.name, str(exc))
+            except Exception:  # noqa: BLE001 - narrative is best effort
+                _record_narrative_skip(
+                    total_result,
+                    observer,
+                    sync.name,
+                    "unexpected bounded failure; narrative capture was skipped.",
+                )
 
     # Run-level narrative generation is deliberately after every destination
     # finalization and post-load hook. The in-process snapshot is the same
     # post-mask data that was loaded; no second source extraction is allowed.
     if (
+        ai_config is not None
+        and ai_config.narrative is not None
+        and not dry_run
+        and narrative_capture_skip_reason is not None
+    ):
+        _record_narrative_skip(
+            total_result,
+            observer,
+            sync.name,
+            narrative_capture_skip_reason,
+        )
+    elif (
         ai_config is not None
         and ai_config.narrative is not None
         and not dry_run
@@ -5632,34 +5686,16 @@ def _run_sync_body(
                         "output_tokens": plan.reservation.output_tokens,
                     },
                 }
-        except NarrativeEngineError as exc:
+        except (NarrativeEngineError, NarrativeSnapshotError) as exc:
             reason = str(exc)
-            total_result.ai_narrative = {
-                "status": "failed" if narrative_config.on_error == "fail" else "skipped",
-                "delivery": "run_artifact",
-                "provider_calls": 0,
-                "generation": "unavailable",
-            }
-            if narrative_config.on_error == "fail":
-                total_result.failed += 1
-                total_result.errors.append(f"sync.ai.narrative failed: {reason}")
-                new_cursor_value = durable_cursor_value
-            else:
-                total_result.warnings.append(f"sync.ai.narrative skipped: {reason}")
+            _record_narrative_skip(total_result, observer, sync.name, reason)
         except Exception:  # noqa: BLE001 - never expose provider or filesystem text
-            total_result.ai_narrative = {
-                "status": "failed" if narrative_config.on_error == "fail" else "skipped",
-                "delivery": "run_artifact",
-                "provider_calls": 0,
-                "generation": "unavailable",
-            }
-            safe_message = "sync.ai.narrative encountered an unexpected bounded failure."
-            if narrative_config.on_error == "fail":
-                total_result.failed += 1
-                total_result.errors.append(safe_message)
-                new_cursor_value = durable_cursor_value
-            else:
-                total_result.warnings.append(safe_message)
+            _record_narrative_skip(
+                total_result,
+                observer,
+                sync.name,
+                "unexpected bounded failure; narrative was skipped.",
+            )
     elif ai_config is not None and ai_config.narrative is not None and not dry_run:
         total_result.ai_narrative = {
             "status": "skipped",

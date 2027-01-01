@@ -288,29 +288,9 @@ def test_narrative_rejects_providers_without_the_required_schema_or_token_contra
         SyncConfig.model_validate(config)
 
 
-def test_required_narrative_rejects_append_only_full_insert_sync() -> None:
-    config: dict[str, Any] = {
-        "name": "narrative",
-        "model": "SELECT 1",
-        "destination": {
-            "type": "duckdb",
-            "database": "data.db",
-            "table": "main.rows",
-            "mode": "insert",
-        },
-        "sync": {
-            "mode": "full",
-            "ai": {
-                "provider": "anthropic",
-                "model": "model",
-                "prompt": "unused",
-                "output_schema": {"type": "object"},
-                "narrative": _narrative(on_error="fail"),
-            },
-        },
-    }
-    with pytest.raises(ValueError, match=r"narrative\.on_error: fail.*destination\.mode: insert"):
-        SyncConfig.model_validate(config)
+def test_narrative_rejects_fail_policy_as_not_supported_yet() -> None:
+    with pytest.raises(ValueError, match=r"narrative\.on_error: fail is not supported yet"):
+        _sync(on_error="fail")
 
 
 @pytest.mark.parametrize(
@@ -797,20 +777,11 @@ def test_narrative_delivery_unknown_is_not_retried(tmp_path: Path) -> None:
     ],
     ids=["refusal", "truncated", "invalid-output"],
 )
-@pytest.mark.parametrize(
-    ("on_error", "status", "failed", "expected_watermark"),
-    [("skip", "skipped", 0, "1"), ("fail", "failed", 1, "0")],
-)
-def test_narrative_provider_failure_obeys_policy_and_watermark(
+def test_narrative_provider_failure_skips_and_advances_watermark(
     tmp_path: Path,
     outcome: AiOutcome,
-    on_error: str,
-    status: str,
-    failed: int,
-    expected_watermark: str,
 ) -> None:
     sync = _incremental_sync(
-        on_error=on_error,
         delivery={
             "type": "run_artifact",
             "path": "narratives/{sync_name}/{sync_run_id}.json",
@@ -830,26 +801,53 @@ def test_narrative_provider_failure_obeys_policy_and_watermark(
         observer=StatePersistingObserver(None, watermark),
         ai_client=client,
         allow_ai_execution=True,
-        sync_run_id=f"sync-{on_error}",
+        sync_run_id="sync-provider-failure",
         narrative_artifact_writer=write_narrative_artifact,
     )
 
-    assert result.failed == failed
+    assert result.failed == 0
     assert result.ai_narrative is not None
-    assert result.ai_narrative["status"] == status
-    assert any("narrative" in message for message in (result.errors + result.warnings))
-    assert watermark.get("narrative") == expected_watermark
+    assert result.ai_narrative["status"] == "skipped"
+    assert any("narrative" in message for message in result.warnings)
+    assert watermark.get("narrative") == "1"
     assert client.generated == 1
     assert not (tmp_path / "narratives").exists()
 
 
-@pytest.mark.parametrize("on_error", ["skip", "fail"])
-def test_narrative_budget_failure_is_reported_without_provider_spend(
-    tmp_path: Path, on_error: str
-) -> None:
+def test_narrative_provider_error_leaves_sync_successful(tmp_path: Path) -> None:
+    sync = _incremental_sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    watermark = LocalWatermarkStorage(tmp_path)
+    watermark.save("narrative", "0")
+
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        watermark_storage=watermark,
+        observer=StatePersistingObserver(None, watermark),
+        ai_client=_RaisingNarrativeClient(error_category="refusal"),
+        allow_ai_execution=True,
+        sync_run_id="provider-error",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.failed == 0
+    assert result.success == 1
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
+    assert watermark.get("narrative") == "1"
+
+
+def test_narrative_budget_failure_is_reported_without_provider_spend(tmp_path: Path) -> None:
     sync = _incremental_sync(
         max_input_tokens=1,
-        on_error=on_error,
         delivery={
             "type": "run_artifact",
             "path": "narratives/{sync_name}/{sync_run_id}.json",
@@ -869,20 +867,19 @@ def test_narrative_budget_failure_is_reported_without_provider_spend(
         observer=StatePersistingObserver(None, watermark),
         ai_client=client,
         allow_ai_execution=True,
-        sync_run_id=f"budget-{on_error}",
+        sync_run_id="budget-skip",
         narrative_artifact_writer=write_narrative_artifact,
     )
 
     assert result.ai_narrative is not None
-    assert result.ai_narrative["status"] == ("failed" if on_error == "fail" else "skipped")
-    assert result.failed == (1 if on_error == "fail" else 0)
+    assert result.ai_narrative["status"] == "skipped"
+    assert result.failed == 0
     assert client.generated == 0
-    assert watermark.get("narrative") == ("0" if on_error == "fail" else "1")
+    assert watermark.get("narrative") == "1"
 
 
-def test_narrative_artifact_failure_is_safe_and_required(tmp_path: Path) -> None:
+def test_narrative_artifact_failure_is_safe_and_skipped(tmp_path: Path) -> None:
     sync = _incremental_sync(
-        on_error="fail",
         delivery={
             "type": "run_artifact",
             "path": "narratives/{sync_name}/{sync_run_id}.json",
@@ -910,15 +907,18 @@ def test_narrative_artifact_failure_is_safe_and_required(tmp_path: Path) -> None
         narrative_artifact_writer=failing_writer,
     )
 
-    assert result.failed == 1
+    assert result.failed == 0
     assert result.ai_narrative == {
-        "status": "failed",
+        "status": "skipped",
         "delivery": "run_artifact",
         "provider_calls": 0,
         "generation": "unavailable",
     }
-    assert result.errors == ["sync.ai.narrative encountered an unexpected bounded failure."]
-    assert watermark.get("narrative") == "0"
+    assert result.errors == []
+    assert result.warnings == [
+        "sync.ai.narrative skipped: unexpected bounded failure; narrative was skipped."
+    ]
+    assert watermark.get("narrative") == "1"
     assert client.generated == 1
 
 
@@ -1440,7 +1440,7 @@ def test_narrative_prompt_file_is_reloaded_at_execution_boundary(tmp_path: Path)
     }
 
 
-def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> None:
+def test_narrative_stream_guard_stops_capture_but_keeps_extracting(tmp_path: Path) -> None:
     source = _RowsSource(
         [
             {"report_week": "2026-12-29"},
@@ -1449,17 +1449,66 @@ def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> 
         ]
     )
     sync = _sync(max_rows=1)
-    with pytest.raises(ValueError, match="more than 1 post-mask rows"):
-        run_sync(
-            sync,
-            source,
-            _Destination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            dry_run=True,
-        )
+    result = run_sync(
+        sync,
+        source,
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+    )
     assert source.extract_calls == 1
-    assert source.rows_consumed == 2
+    assert source.rows_consumed == 3
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
+
+
+def test_narrative_max_rows_does_not_drop_rows_from_destination(tmp_path: Path) -> None:
+    class _CollectingDestination(_Destination):
+        def __init__(self) -> None:
+            self.records: list[dict[str, Any]] = []
+
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del config, sync_options
+            self.records.extend(records)
+            return SyncResult(success=len(records))
+
+    sync = _sync(
+        max_rows=1,
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        },
+    )
+    source = _RowsSource(
+        [
+            {"report_week": "2026-12-29"},
+            {"report_week": "2026-12-30"},
+        ]
+    )
+    destination = _CollectingDestination()
+    result = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_NarrativeSequenceClient([]),
+        allow_ai_execution=True,
+        sync_run_id="max-rows",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert result.failed == 0
+    assert result.success == 2
+    assert len(destination.records) == 2
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
 
 
 def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
@@ -1475,17 +1524,18 @@ def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
     )
     destination = _Destination()
 
-    with pytest.raises(ValueError, match="byte budget.*before retaining"):
-        run_sync(
-            _sync(),
-            source,
-            destination,
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            dry_run=True,
-        )
+    result = run_sync(
+        _sync(),
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+    )
     assert source.extract_calls == 1
-    assert source.rows_consumed == 2
+    assert source.rows_consumed == 3
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
 
 
 def test_sync_result_keeps_ai_narrative_after_warnings() -> None:
