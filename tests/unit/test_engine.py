@@ -195,7 +195,7 @@ def test_exact_plan_payload_capture_includes_metadata_columns(tmp_path: Path) ->
 
 
 def _ai_plan_sync() -> SyncConfig:
-    return SyncConfig.model_validate(
+    sync = SyncConfig.model_validate(
         {
             "name": "ai_plan",
             "model": "SELECT 1",
@@ -216,6 +216,8 @@ def _ai_plan_sync() -> SyncConfig:
             },
         }
     )
+    sync.sync._capture_plan_payload = True
+    return sync
 
 
 def test_generated_ai_destination_probe_uses_the_complete_snapshot(
@@ -245,7 +247,7 @@ def test_generated_ai_destination_probe_uses_the_complete_snapshot(
             compute_diff=True,
             ai_client=client,
             allow_ai_execution=True,
-            ai_entry_point="run",
+            ai_entry_point="plan",
             generate_ai=True,
         )
 
@@ -269,7 +271,7 @@ def test_generated_ai_payload_row_cap_runs_before_model_calls(tmp_path: Path) ->
             compute_diff=True,
             ai_client=client,
             allow_ai_execution=True,
-            ai_entry_point="run",
+            ai_entry_point="plan",
             generate_ai=True,
         )
 
@@ -294,7 +296,7 @@ def test_generated_ai_snapshot_byte_cap_runs_before_model_calls(tmp_path: Path) 
             compute_diff=True,
             ai_client=client,
             allow_ai_execution=True,
-            ai_entry_point="run",
+            ai_entry_point="plan",
             generate_ai=True,
         )
 

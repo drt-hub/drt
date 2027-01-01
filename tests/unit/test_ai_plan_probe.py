@@ -44,6 +44,7 @@ def test_unplannable_destination_stops_before_the_model(
             "sync": {"ai": _ai(prompt="classify {{ row.id }}")},
         }
     )
+    sync.sync._capture_plan_payload = True
     client = FakeAiClient(estimated_tokens=1)
 
     with pytest.raises(ValueError, match=reason) as exc_info:
@@ -57,6 +58,7 @@ def test_unplannable_destination_stops_before_the_model(
             compute_diff=True,
             generate_ai=True,
             allow_ai_execution=True,
+            ai_entry_point="plan",
             ai_client=client,
         )
 
@@ -79,15 +81,17 @@ def test_model_only_sees_the_rows_that_were_checked(
     monkeypatch.setattr("drt.engine.sync._probe_plan_destination", lambda *_: None)
     client = FakeAiClient(estimated_tokens=1)
 
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {"ai": _ai(prompt="classify {{ row.id }}")},
+        }
+    )
+    sync.sync._capture_plan_payload = True
     run_sync(
-        SyncConfig.model_validate(
-            {
-                "name": "enrich",
-                "model": "SELECT 1",
-                "destination": {"type": "rest_api", "url": "https://example.invalid"},
-                "sync": {"ai": _ai(prompt="classify {{ row.id }}")},
-            }
-        ),
+        sync,
         _ChangingSource([]),
         _Destination(),
         BigQueryProfile(type="bigquery", project="p", dataset="d"),
@@ -96,6 +100,7 @@ def test_model_only_sees_the_rows_that_were_checked(
         compute_diff=True,
         generate_ai=True,
         allow_ai_execution=True,
+        ai_entry_point="plan",
         ai_client=client,
     )
 
@@ -123,6 +128,7 @@ def test_managed_table_destination_is_refused_before_the_model(
             "sync": {"ai": _ai(prompt="classify {{ row.id }}")},
         }
     )
+    sync.sync._capture_plan_payload = True
 
     with pytest.raises(ValueError, match="manage_table"):
         run_sync(
@@ -135,6 +141,7 @@ def test_managed_table_destination_is_refused_before_the_model(
             compute_diff=True,
             generate_ai=True,
             allow_ai_execution=True,
+            ai_entry_point="plan",
             ai_client=client,
         )
 

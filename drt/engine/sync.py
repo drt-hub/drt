@@ -2141,6 +2141,14 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    if generate_ai and not (
+        ai_entry_point == "plan" and dry_run and compute_diff and sync.sync._capture_plan_payload
+    ):
+        raise ValueError(
+            "generate_ai requires ai_entry_point='plan', dry_run=True, compute_diff=True, "
+            "and exact payload capture; no source extraction, provider call, or "
+            "destination write was made."
+        )
     _ensure_ai_deliver_if_supported(
         sync,
         destination,
@@ -2219,8 +2227,6 @@ def run_sync(
             entrypoint=effective_ai_entry_point,
             execution_enabled=allow_ai_execution,
             allow_plan_generation=generate_ai,
-            compute_diff=compute_diff,
-            capture_plan_payload=sync.sync._capture_plan_payload,
         )
         if extract_limit is not None:
             raise ValueError(
@@ -2287,8 +2293,6 @@ def run_sync(
         entrypoint=effective_ai_entry_point,
         execution_enabled=allow_ai_execution,
         allow_plan_generation=generate_ai,
-        compute_diff=compute_diff,
-        capture_plan_payload=sync.sync._capture_plan_payload,
     )
     if ai_config is not None and ai_config.mode == "batch":
         if ai_batch is None and (

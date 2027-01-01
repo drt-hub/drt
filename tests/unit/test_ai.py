@@ -1616,6 +1616,7 @@ def test_ai_plan_rejects_mapped_fill_empty_before_provider_call_with_duckdb(
         }
     )
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync.sync._capture_plan_payload = True
 
     with pytest.raises(ValueError, match="ai_label"):
         run_sync(
@@ -1625,6 +1626,7 @@ def test_ai_plan_rejects_mapped_fill_empty_before_provider_call_with_duckdb(
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
             dry_run=True,
+            compute_diff=True,
             ai_client=client,
             allow_ai_execution=True,
             ai_entry_point="plan",
@@ -1783,28 +1785,44 @@ def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(
     assert client.generated == 1
 
 
-def test_ai_plan_generation_refuses_writes_before_source_or_provider_calls(
+@pytest.mark.parametrize(
+    ("overrides", "capture_plan_payload"),
+    [
+        ({"ai_entry_point": "run", "allow_ai_execution": True}, True),
+        ({"dry_run": False}, True),
+        ({"compute_diff": False}, True),
+        ({}, False),
+    ],
+    ids=["wrong-entry-point", "not-dry-run", "no-diff", "no-payload-capture"],
+)
+def test_ai_plan_generation_requires_all_planner_invariants_before_any_work(
     tmp_path: Path,
+    overrides: dict[str, object],
+    capture_plan_payload: bool,
 ) -> None:
     source = _Source([{"id": 1, "name": "Ada"}])
     destination = _Destination()
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
     sync = _sync(**_ai(batch_size=1))
-    sync.sync._capture_plan_payload = True
+    sync.sync._capture_plan_payload = capture_plan_payload
+    run_kwargs: dict[str, Any] = {
+        "dry_run": True,
+        "compute_diff": True,
+        "ai_client": client,
+        "allow_ai_execution": True,
+        "ai_entry_point": "plan",
+        "generate_ai": True,
+    }
+    run_kwargs.update(overrides)
 
-    with pytest.raises(ValueError, match="dry_run=True.*compute_diff=True"):
+    with pytest.raises(ValueError, match="generate_ai requires"):
         run_sync(
             sync,
             source,
             destination,
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
-            dry_run=False,
-            compute_diff=True,
-            ai_client=client,
-            allow_ai_execution=True,
-            ai_entry_point="plan",
-            generate_ai=True,
+            **run_kwargs,
         )
 
     assert source.extract_calls == 0
