@@ -303,8 +303,11 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
         "rows_skipped_ai_filter": result.skipped_ai_filter,
+        "ai_rows_delivered_without_ai": result.ai_rows_delivered_without_ai,
         "sync_run_id": result.sync_run_id,
     }
+    if result.warnings:
+        metadata["warnings"] = list(result.warnings)
     if result.hook_outcomes:
         metadata["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
     try:
@@ -4631,8 +4634,9 @@ def _run_sync_body(
                 if filtered_cache_entries and ai_config.skip_unchanged and ai_cache is not None:
                     try:
                         ai_cache.put_many(sync.name, filtered_cache_entries)
-                    except Exception:  # noqa: BLE001 - cache is best effort
-                        pass
+                    except Exception as exc:  # noqa: BLE001 - cache is best effort
+                        if cache_warning_reporter is not None:
+                            cache_warning_reporter.report("write", exc)
                 record_batch = matched_successes
                 batch_ai_failed_flags = [bool(record.get("ai_failed")) for record in record_batch]
                 batch_ai_cache_entries = [

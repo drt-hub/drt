@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **CLI-only labelled AI prompt comparison** ([#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.
+
+- **AI cache warning coverage:** `sync.ai.deliver_if` now reports a content-safe
+  warning when caching filtered rows fails, matching the other AI cache paths;
+  delivery remains unchanged and cache failures remain non-fatal.
+
 - **Per-row AI provenance metadata** ([#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
 
 ### Documentation
