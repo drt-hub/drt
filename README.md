@@ -139,6 +139,7 @@ Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 
 - `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the configured provider credentials.
 - **Start with the [AI step quickstart](docs/guides/ai-step-quickstart.md)** for a local DuckDB source and destination.
+- **Read the [DuckDB Parquet guide](docs/guides/duckdb-parquet.md)** for an offline `read_parquet` example and the current S3 boundary.
 - `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
 - Project `on_run_start` / `on_run_end` hooks run once around a normal `drt run` invocation; dry-runs skip them, and apply runs supported phases only when the entry point owner opts in. Hook templates use project vars and `DRT_VAR_*`, never per-invocation `--vars` / MCP vars.
 - DuckDB is available as a local keyed-merge destination.

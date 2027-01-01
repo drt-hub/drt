@@ -1,0 +1,16 @@
+name: export_events
+description: Read synthetic Parquet rows with DuckDB and write local JSONL
+model: |
+  SELECT event_id, customer_email, event_name, revenue
+  FROM read_parquet('{{ var("parquet_path") }}')
+  ORDER BY event_id
+
+destination:
+  type: file
+  path: ./output/events.jsonl
+  format: jsonl
+
+sync:
+  mode: full
+  batch_size: 2
+  on_error: fail
