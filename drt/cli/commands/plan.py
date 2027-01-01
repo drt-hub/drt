@@ -169,6 +169,7 @@ def plan(
             profile_name=profile_name,
             manifest_path=manifest_path,
             include_values=include_values,
+            allow_api_reads=True,
             generate_ai=generate_ai,
             max_payload_rows=max_payload_rows,
         )
@@ -384,6 +385,7 @@ def _plan_all(
                 profile_name=profile_name,
                 manifest_path=manifest_path,
                 include_values=include_values,
+                allow_api_reads=True,
                 generate_ai=generate_ai,
                 max_payload_rows=max_payload_rows,
             )

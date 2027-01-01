@@ -2046,6 +2046,7 @@ def run_sync(
     ai_entry_point: str = "library",
     generate_ai: bool = False,
     diff_fields: list[str] | None = None,
+    allow_api_reads: bool = False,
     sync_run_id: str | None = None,
     pre_extract_hook_already_run: bool = False,
     pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
@@ -2080,6 +2081,8 @@ def run_sync(
             (added / updated / deleted / sample). Default 20.
         diff_fields: Optional positive display-only field list for the diff
             preview. Comparison still uses every column.
+        allow_api_reads: Internal plan/apply-verification gate for destination
+            API reads. Ordinary dry-run previews must leave this disabled.
         observer: Event sink for logging, state persistence, OTel spans,
             etc. Defaults to ``NullObserver`` — the engine becomes silent
             and does not persist state unless a real observer is passed.
@@ -2592,6 +2595,7 @@ def run_sync(
                     ai_batch_sleep=ai_batch_sleep,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    allow_api_reads=allow_api_reads,
                     generate_ai=generate_ai,
                     ai_entry_point=ai_entry_point,
                     ai_parent_context=run_ai_parent_context,
@@ -3028,6 +3032,7 @@ def _run_backfill_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    allow_api_reads: bool = False,
     generate_ai: bool = False,
     ai_entry_point: str = "library",
     ai_parent_context: Any = None,
@@ -3037,7 +3042,7 @@ def _run_backfill_body(
     pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
-    del cursor_value_override, compute_diff, extract_limit, exact
+    del cursor_value_override, compute_diff, extract_limit, exact, allow_api_reads
     config = sync.sync.backfill
     assert config is not None
     cursor_field = sync.sync.cursor_field
@@ -3709,6 +3714,7 @@ def _run_sync_body(
     ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    allow_api_reads: bool = False,
     generate_ai: bool = False,
     ai_entry_point: str = "library",
     ai_parent_context: Any = None,
@@ -4922,8 +4928,8 @@ def _run_sync_body(
                 # Exact verification re-diffs these rows directly. Capturing
                 # after metadata injection preserves the original diff's row
                 # classification when a matching destination row already
-                # exists. The delivery run replaces these run-specific values
-                # through the same metadata step before writing.
+                # exists. Exact delivery keeps these captured values verbatim;
+                # reinjecting metadata would write rows verification never saw.
                 plan_payload_records.extend(dict(record) for record in record_batch)
 
             if dry_run:
@@ -5592,6 +5598,7 @@ def _run_sync_body(
             sync.destination,
             sync.sync,
             limit=diff_limit,
+            api_reads=(sync.plan.api_reads if allow_api_reads and sync.plan is not None else None),
             diff_fields=diff_fields,
         )
         # Deliberately not a SyncResult field: row values must never leak into

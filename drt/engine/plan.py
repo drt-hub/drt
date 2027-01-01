@@ -34,6 +34,8 @@ from drt.engine.guards import GuardTrip, evaluate_guards
 from drt.engine.key_safety import destination_key_overlaps
 
 PLAN_SCHEMA_VERSION = 2
+API_READS_PLAN_SCHEMA_VERSION = 3
+_SUPPORTED_PLAN_SCHEMA_VERSIONS = {PLAN_SCHEMA_VERSION, API_READS_PLAN_SCHEMA_VERSION}
 
 # Review order: destructive actions last, so a reader meets them at the end of
 # a long list rather than buried in the middle.
@@ -80,6 +82,8 @@ class Plan:
     total_destination_rows: int | None = None
     delete_baseline: int | None = None
     kept_values: int = 0
+    # Vendor read calls this plan spent (#472): ``{"calls", "rows"}``; absent otherwise.
+    api_reads: dict[str, int] | None = None
     guards_configured: dict[str, Any] | None = None
     guard_trips: list[GuardTrip] = field(default_factory=list)
     entries: list[PlanEntry] = field(default_factory=list)
@@ -118,12 +122,17 @@ class Plan:
     @property
     def digest(self) -> str:
         """Hash of the action set (what would change), not of the metadata."""
+        entries = [e.to_dict() for e in self.entries]
+        if self.api_reads is None and self.ai is None:
+            # Keep the pre-api_reads digest input and ordering byte-for-byte stable.
+            return digest_of(self.sync_name, self.config_hash, self.environment_hash, entries)
         return digest_of(
             self.sync_name,
             self.config_hash,
             self.environment_hash,
-            [e.to_dict() for e in self.entries],
+            entries,
             self.ai,
+            api_reads=self.api_reads,
         )
 
     @property
@@ -139,7 +148,9 @@ class Plan:
 
     def _body(self) -> dict[str, Any]:
         body = {
-            "schema_version": PLAN_SCHEMA_VERSION,
+            "schema_version": (
+                API_READS_PLAN_SCHEMA_VERSION if self.api_reads is not None else PLAN_SCHEMA_VERSION
+            ),
             "plan_id": self.plan_id,
             "created_at": self.created_at,
             "drt_version": self.drt_version,
@@ -175,6 +186,10 @@ class Plan:
         }
         if self.payload is not None:
             body["payload"] = self.payload
+        if self.api_reads is not None:
+            # Additive and sealed. Comparison is conservative by design (ADR 0018): a vendor
+            # normalises values, so an "update" can be a formatting difference.
+            body["api_reads"] = {**self.api_reads, "fidelity": "conservative"}
         if self.ai is not None:
             body["ai"] = self.ai
         if self.ddl:
@@ -196,6 +211,8 @@ def digest_of(
     environment_fingerprint: str,
     entries: list[dict[str, Any]],
     ai: dict[str, Any] | None = None,
+    *,
+    api_reads: dict[str, int] | None = None,
 ) -> str:
     body: dict[str, Any] = {
         "sync": sync_name,
@@ -203,6 +220,8 @@ def digest_of(
         "environment_hash": environment_fingerprint,
         "entries": entries,
     }
+    if api_reads is not None:
+        body["api_reads"] = {"calls": api_reads["calls"], "rows": api_reads["rows"]}
     if ai is not None:
         body["ai"] = ai
     return "sha256:" + _sha256(_canonical(body))
@@ -262,8 +281,9 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
     ``SyncOptions.hooks`` was added after plans were already persisted.  A
     default ``None`` must therefore not become a new serialized key: doing so
     would reject every pre-hooks plan for an otherwise unchanged sync. The same
-    compatibility rule applies to the additive phase-one ``ai`` block; a
-    configured AI block remains in the dump and therefore changes its hash.
+    compatibility rule applies to the additive phase-one ``ai`` block and the
+    top-level ``plan`` block; configured values remain in the dump and therefore
+    change its hash.
     """
     dumped = cast(dict[str, Any], sync_config.model_dump(mode="json"))
     options = dumped.get("sync")
@@ -277,6 +297,9 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
             options["ai"]["prompt_source"] = prompt_file_info.descriptor
         if ai is not None and getattr(ai, "context", None) and isinstance(options.get("ai"), dict):
             options["ai"]["context"] = context_descriptors(ai)
+    plan = dumped.get("plan")
+    if plan is None or (isinstance(plan, dict) and plan.get("api_reads") is None):
+        dumped.pop("plan", None)
     return dumped
 
 
@@ -383,6 +406,7 @@ def build_plan(
         total_destination_rows=diff.total_destination_rows,
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
+        api_reads=diff.api_reads,
         ddl=list(ddl or []),
         ai=ai_metadata or None,
     )
@@ -528,10 +552,15 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         raise PlanDocumentError("plan file must contain a JSON object")
     try:
         version = doc["schema_version"]
-        if version != PLAN_SCHEMA_VERSION:
+        if version not in _SUPPORTED_PLAN_SCHEMA_VERSIONS:
             raise PlanDocumentError(
                 f"unsupported plan schema_version {version!r} "
-                f"(this drt reads {PLAN_SCHEMA_VERSION})"
+                f"(this drt reads {sorted(_SUPPORTED_PLAN_SCHEMA_VERSIONS)})"
+            )
+        has_api_reads = "api_reads" in doc
+        if has_api_reads != (version == API_READS_PLAN_SCHEMA_VERSION):
+            raise PlanDocumentError(
+                "plan schema_version 3 is required exactly when api_reads is present"
             )
         if not doc["status"]["available"]:
             raise PlanDocumentError("the plan is marked unavailable and cannot be applied")
@@ -542,13 +571,27 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         if not hmac.compare_digest(seal_of(doc, plan_key), str(doc["seal"])):
             raise PlanDocumentError("plan seal does not match its contents (file was modified)")
         fingerprints = doc["fingerprints"]
-        digest = digest_of(
-            doc["sync"]["name"],
-            fingerprints["config_hash"],
-            fingerprints["environment_hash"],
-            doc["entries"],
-            doc.get("ai"),
-        )
+        if has_api_reads:
+            digest = digest_of(
+                doc["sync"]["name"],
+                fingerprints["config_hash"],
+                fingerprints["environment_hash"],
+                doc["entries"],
+                doc.get("ai"),
+                api_reads={
+                    "calls": doc["api_reads"]["calls"],
+                    "rows": doc["api_reads"]["rows"],
+                },
+            )
+        else:
+            # Main-era plans have no api_reads input at all; preserve that digest exactly.
+            digest = digest_of(
+                doc["sync"]["name"],
+                fingerprints["config_hash"],
+                fingerprints["environment_hash"],
+                doc["entries"],
+                ai=doc.get("ai"),
+            )
         if digest != doc["digest"]:
             raise PlanDocumentError("plan digest does not match its entries (file was modified)")
         if plan_id_of(digest, fingerprints["cursor_hash"], doc["created_at"]) != doc["plan_id"]:
@@ -697,7 +740,7 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         "entries",
     ],
     "properties": {
-        "schema_version": {"const": PLAN_SCHEMA_VERSION},
+        "schema_version": {"enum": sorted(_SUPPORTED_PLAN_SCHEMA_VERSIONS)},
         "plan_id": {"type": "string", "pattern": "^plan-[0-9a-f]{16}$"},
         "created_at": {"type": "string"},
         "drt_version": {"type": "string"},
@@ -832,6 +875,16 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
             },
             "additionalProperties": False,
         },
+        "api_reads": {
+            "type": "object",
+            "required": ["calls", "rows", "fidelity"],
+            "properties": {
+                "calls": {"type": "integer", "minimum": 0},
+                "rows": {"type": "integer", "minimum": 0},
+                "fidelity": {"const": "conservative"},
+            },
+            "additionalProperties": False,
+        },
         "ddl": {"type": "array", "items": {"type": "string"}},
         "entries": {
             "type": "array",
@@ -849,6 +902,13 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
             },
         },
     },
+    "allOf": [
+        {
+            "if": {"required": ["api_reads"]},
+            "then": {"properties": {"schema_version": {"const": API_READS_PLAN_SCHEMA_VERSION}}},
+            "else": {"properties": {"schema_version": {"const": PLAN_SCHEMA_VERSION}}},
+        }
+    ],
 }
 
 _MARKDOWN_ENTRY_LIMIT = 50
@@ -965,6 +1025,11 @@ def render_text(plan: Plan) -> str:
     lines.append(f"  Source rows: {plan.total_source_rows}")
     if plan.total_destination_rows is not None:
         lines.append(f"  Destination rows read: {plan.total_destination_rows}")
+    if plan.api_reads is not None:
+        lines.append(
+            f"  Vendor API read calls: {plan.api_reads['calls']} "
+            "(an update may be a formatting difference; comparison is conservative)"
+        )
     for trip in plan.guard_trips:
         lines.append(f"  GUARD TRIPPED: {trip.message}")
     if plan.ai_review:

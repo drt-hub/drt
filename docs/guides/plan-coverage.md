@@ -22,9 +22,11 @@
 | `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, `upsert`, `replace`, and destination-strategy `mirror`); managed CREATE/ALTER DDL is previewed without execution. Replace previews show the full rebuild's physical delete set; a plan without destination.upsert_key is unavailable rather than guessed. |
 | `sqlserver` | Append-only insert and merge can be planned; managed-table CREATE/ALTER statements are previewed without execution. Truncate replace, plain-table swap, and runtime mirror are supported, but mirror is not a target-read planning capability and swap staging is not represented by target read-back. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
 
-## Planned through bounded API reads
+## Planned through bounded vendor API reads (opt-in, #472)
 
-_None._
+| Destination | Why |
+|---|---|
+| `hubspot` | Opt in with `plan.api_reads` in the sync: the plan reads the rows it would write through HubSpot's batch read (100 per call, within a call budget). Create/update only (no mirror/replace), `write_policy: fill_empty` not yet, and an update can be a formatting difference. Not exposed through MCP. |
 
 ## Not planned yet — could be (API-based diff, #472)
 
@@ -33,7 +35,6 @@ _None._
 | `airtable` | Records live behind an API that could be read back by key (API-based diff, #472). |
 | `elasticsearch` | Records live behind an API that could be read back by key (API-based diff, #472). |
 | `google_sheets` | Records live behind an API that could be read back by key (API-based diff, #472). |
-| `hubspot` | Records live behind an API that could be read back by key (API-based diff, #472). |
 | `intercom` | Records live behind an API that could be read back by key (API-based diff, #472). |
 | `jira` | Records live behind an API that could be read back by key (API-based diff, #472). |
 | `linear` | Records live behind an API that could be read back by key (API-based diff, #472). |
@@ -69,4 +70,4 @@ _None._
 | `teams` | Event/message sink: there is no stored target state to diff. |
 | `twilio` | Event/message sink: there is no stored target state to diff. |
 
-Every plan also needs `destination.upsert_key` and a sync a plan can represent; see [When a plan is unavailable](plan.md#when-a-plan-is-unavailable). A third-party (plugin) destination needs no entry and is not listed here; whether it can be planned depends on what it implements.
+Every plan also needs a destination row-identity key (`upsert_key` for SQL; HubSpot `id_property` for API reads) and a sync a plan can represent; see [When a plan is unavailable](plan.md#when-a-plan-is-unavailable). A third-party (plugin) destination needs no entry and is not listed here; whether it can be planned depends on what it implements.

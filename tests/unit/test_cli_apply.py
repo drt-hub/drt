@@ -44,6 +44,7 @@ class _World:
         self.fail_writes = False
         self.deleted: list[dict[str, Any]] = []
         self.baseline: int | None = None
+        self.api_reads: dict[str, int] | None = None
         self.ddl: list[str] = []
         self.real_run_sync: Any = None
 
@@ -55,6 +56,7 @@ class _World:
             delete_baseline=self.baseline,
             total_source_rows=len(self.added),
             total_destination_rows=0,
+            api_reads=self.api_reads,
         )
 
 
@@ -2014,6 +2016,86 @@ def test_allow_drift_pct_permits_small_drift(project: Path, world: _World) -> No
     assert len(_writes(world)) == 1
 
 
+def test_changed_api_read_cost_is_refused_even_when_entries_match(
+    project: Path, world: _World
+) -> None:
+    world.api_reads = {"calls": 1, "rows": 2}
+    _plan(project)
+    world.api_reads = {"calls": 2, "rows": 2}
+
+    result = runner.invoke(
+        app, ["apply", "plan.json", "--auto-approve", "--allow-drift-pct", "100"]
+    )
+
+    assert result.exit_code == 1
+    assert "require --exact" in result.output
+    assert _writes(world) == []
+
+
+@pytest.mark.parametrize("api_reads", [None])
+def test_apply_spends_api_reads_only_for_a_plan_that_recorded_them(
+    project: Path, world: _World, api_reads: dict[str, int] | None
+) -> None:
+    world.api_reads = api_reads
+    _plan(project)
+    world.calls.clear()
+
+    runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    verification = [c for c in world.calls if c["dry_run"]]
+    assert verification
+    assert all(c["allow_api_reads"] is (api_reads is not None) for c in verification)
+
+
+def test_api_read_plan_requires_exact_replay_before_verification(
+    project: Path, world: _World
+) -> None:
+    world.api_reads = {"calls": 1, "rows": 2}
+    _plan(project)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "require --exact" in result.output
+    assert _writes(world) == []
+
+
+def test_api_read_apply_checks_fingerprints_before_destination_verification(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.plan import digest_of
+
+    _exact_plan(project, monkeypatch)
+
+    def add_api_read_metadata(document: dict[str, Any]) -> None:
+        document["schema_version"] = 3
+        document["api_reads"] = {"calls": 1, "rows": 2, "fidelity": "conservative"}
+        document["digest"] = digest_of(
+            document["sync"]["name"],
+            document["fingerprints"]["config_hash"],
+            document["fingerprints"]["environment_hash"],
+            document["entries"],
+            api_reads={"calls": 1, "rows": 2},
+        )
+
+    _forge(project, add_api_read_metadata)
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "destination": {**SYNC_YML["destination"], "table": "changed"}})
+    )
+    monkeypatch.setattr(
+        "drt.engine.diff.compute_diff",
+        lambda *_a, **_k: pytest.fail(
+            "destination verification must not run after fingerprint drift"
+        ),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "sync definition" in result.output
+    assert _writes(world) == []
+
+
 def _claim_file(project: Path, plan_id: str, state: str) -> None:
     folder = project / ".drt" / "applied_plans"
     folder.mkdir(parents=True, exist_ok=True)
@@ -2571,6 +2653,7 @@ def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
     legacy_sync = context.sync.model_dump(mode="json")
     legacy_sync["sync"].pop("hooks", None)
     legacy_sync["sync"].pop("ai", None)
+    legacy_sync.pop("plan", None)
     legacy_environment_hash = hash_value(
         {
             "sync": legacy_sync,
@@ -2583,6 +2666,28 @@ def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
     _forge(
         project,
         lambda document: document["fingerprints"].update(environment_hash=legacy_environment_hash),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(_writes(world)) == 1
+
+
+def test_apply_accepts_a_plan_json_with_origin_main_digest_and_schema(
+    project: Path, world: _World
+) -> None:
+    from drt.engine.plan import PLAN_SCHEMA_VERSION, digest_of
+
+    document = _plan(project)
+
+    assert document["schema_version"] == PLAN_SCHEMA_VERSION
+    assert "api_reads" not in document
+    assert document["digest"] == digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
     )
 
     result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])

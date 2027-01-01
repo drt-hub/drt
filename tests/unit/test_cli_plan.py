@@ -31,6 +31,18 @@ SYNC_YML: dict[str, Any] = {
 }
 
 
+def _api_read_sync() -> dict[str, Any]:
+    return {
+        **SYNC_YML,
+        "destination": {
+            "type": "hubspot",
+            "id_property": "email",
+            "auth": {"type": "bearer", "token": "test-token"},
+        },
+        "plan": {"api_reads": {}},
+    }
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
@@ -114,7 +126,58 @@ def test_plan_writes_a_complete_unsampled_plan_file(
     assert args[5] is True  # dry_run: a plan never writes
     assert kwargs["compute_diff"] is True
     assert kwargs["diff_limit"] > 10**9  # not a sample
+    assert kwargs["allow_api_reads"] is True
     assert "plan_id" in result.output
+
+
+def test_api_read_plan_requires_exact_payload_before_source_extraction(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(_api_read_sync()))
+    calls: list[Any] = []
+    _patch_engine(monkeypatch, _changes(), calls)
+
+    result = runner.invoke(app, ["plan", "orders_to_pg", "--out", "plan.json"])
+
+    assert result.exit_code == 1, result.output
+    assert "plan.api_reads" in result.output
+    assert "--include-values --recipient <age X25519 recipient>" in result.output
+    assert calls == []
+    assert not (project / "plan.json").exists()
+
+
+def test_api_read_plan_with_exact_payload_capture_is_allowed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyrage import x25519
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(_api_read_sync()))
+    calls: list[Any] = []
+    diff = _changes()
+    diff.api_reads = {"calls": 1, "rows": 2}
+    _patch_engine(monkeypatch, diff, calls)
+    from drt.cli import _plan_runner as plan_runner
+    from drt.destinations.hubspot import HubSpotDestination
+
+    monkeypatch.setattr(plan_runner, "get_destination", lambda *_a, **_k: HubSpotDestination())
+    identity = x25519.Identity.generate()
+
+    result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--include-values",
+            "--recipient",
+            str(identity.to_public()),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 1
+    assert json.loads((project / "plan.json").read_text())["payload"]["rows"] == 2
 
 
 def test_generate_ai_is_refused_before_the_plan_runner_is_called(

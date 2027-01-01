@@ -599,6 +599,12 @@ def apply_plan(
         and isinstance(ai.get("realtime"), dict)
         and ai["realtime"].get("status") == "generated"
     )
+    has_api_reads = isinstance(doc.get("api_reads"), dict)
+    if has_api_reads and not exact:
+        raise ApplyRefused(
+            "Plans that use API reads require --exact so the verified replay payload is the "
+            "only data written. Re-run apply with --exact and the plan payload."
+        )
     if generated_ai and not exact:
         raise ApplyRefused(
             "This plan contains generated AI output and can only be applied with --exact; "
@@ -623,6 +629,10 @@ def apply_plan(
                 return
         _refuse_if_claimed(project_dir, plan_id, claim_store)
 
+    # Only a plan that was built with API reads may spend quota again while being
+    # verified; anything else is refused on its fingerprints without a vendor call.
+    spend_reads = doc.get("api_reads") is not None
+
     try:
         if exact:
             assert exact_records is not None
@@ -630,12 +640,15 @@ def apply_plan(
                 sync_name,
                 exact_records,
                 redact_keys=bool(doc["options"]["redact_keys"]),
+                cursor_value=cursor_value,
                 cli_vars=cli_vars,
                 profile_name=profile_name,
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                allow_api_reads=spend_reads,
                 generated_ai=generated_ai,
+                expected_fingerprints=doc["fingerprints"],
             )
         else:
             ctx_plan = compute_plan(
@@ -647,6 +660,8 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                allow_api_reads=spend_reads,
+                expected_fingerprints=doc["fingerprints"],
             )
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e
@@ -687,6 +702,16 @@ def apply_plan(
             "The destination schema changed since the plan was made, so the DDL preview no "
             "longer matches. Re-run `drt plan`."
         )
+    planned_api_reads = doc.get("api_reads")
+    current_api_reads = current.api_reads
+    if planned_api_reads is not None and current_api_reads != {
+        "calls": planned_api_reads["calls"],
+        "rows": planned_api_reads["rows"],
+    }:
+        raise ApplyRefused(
+            "The vendor API read cost changed since the plan was made. Re-run `drt plan`."
+        )
+
     drifted = 0
     if current.digest != doc["digest"]:
         report = drift_report(doc["entries"], [e.to_dict() for e in current.entries])

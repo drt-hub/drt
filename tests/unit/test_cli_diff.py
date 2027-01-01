@@ -108,6 +108,73 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
     assert calls["diff_fields"] == ["id", "name"]
 
 
+def test_dry_run_diff_does_not_enable_plan_api_reads(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run preview must not spend an opted-in destination API-read budget."""
+    from drt.cli import main as cli_main
+    from drt.config import credentials as creds
+    from drt.engine import diff as diff_mod
+    from drt.engine import sync as sync_module
+
+    (project / "syncs" / "sync_a.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {
+                    "type": "hubspot",
+                    "id_property": "email",
+                    "auth": {"type": "bearer", "token": "test-token"},
+                },
+                "plan": {"api_reads": {}},
+            }
+        )
+    )
+    calls: dict[str, Any] = {}
+
+    class _FakeResult:
+        success = 1
+        failed = 0
+        skipped = 0
+        skipped_no_match = 0
+        rows_extracted = 1
+        row_errors: list[Any] = []
+        errors: list[str] = []
+        watermark_source: str | None = None
+        cursor_value_used: str | None = None
+        watermark_lag: str | None = None
+        limit_applied: int | None = None
+        duration_seconds = 0.01
+        interrupted = False
+        run_id: str | None = None
+        sync_run_id: str | None = "fake-sync-run-id"
+        diff: Any = diff_mod.DiffResult(
+            sample=[{"email": "a@example.com"}],
+            total_source_rows=1,
+            supported=False,
+            fallback_reason="API reads disabled for run previews",
+        )
+
+    def fake_run_sync(*_args: Any, **kwargs: Any) -> _FakeResult:
+        calls.update(kwargs)
+        return _FakeResult()
+
+    monkeypatch.setattr(sync_module, "run_sync", fake_run_sync, raising=False)
+    monkeypatch.setattr(
+        creds,
+        "load_profile",
+        lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"),
+        raising=False,
+    )
+    monkeypatch.setattr(cli_main, "_get_source", lambda *_a, **_k: object(), raising=False)
+    monkeypatch.setattr(cli_main, "_get_destination", lambda *_a, **_k: object(), raising=False)
+
+    result = runner.invoke(app, ["run", "--dry-run", "--diff"])
+
+    assert result.exit_code == 0, result.output
+    assert calls["allow_api_reads"] is False
+
+
 def test_diff_fields_requires_diff(project: Path) -> None:
     result = runner.invoke(app, ["run", "--dry-run", "--diff-fields", "id"])
     assert result.exit_code == 1

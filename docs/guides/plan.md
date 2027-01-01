@@ -25,7 +25,8 @@ no cloud account or cloud credential.
 
 | Field | Meaning |
 |---|---|
-| `digest` | Derived from content only: the sync name, the config and environment fingerprints, and the entries. The same sync, environment and changes give the same digest. |
+| `schema_version` | `2` for ordinary plans; `3` when `api_reads` is present. Apply accepts both versions. |
+| `digest` | Derived from content only: the sync name, the config and environment fingerprints, the entries, and `api_reads: {calls, rows}` when present. The same sync, environment, changes and vendor-read cost give the same digest. |
 | `plan_id` | Unique per plan file (digest + cursor hash + `created_at`), so a plan made later over the same changes is a new plan. |
 | `seal` | HMAC of the whole document under the plan key. Without the key nobody can edit the file (including `created_at`, `drt_version` or `plan_id`) and still produce a valid seal, so a plan cannot be refreshed to dodge `--max-age` or single use. |
 | `created_at` | The one wall-clock field; part of `plan_id` and `seal`, not of `digest`. |
@@ -35,6 +36,7 @@ no cloud account or cloud credential.
 | `summary` | Counts of `create`, `insert`, `update`, `replace`, `delete`. |
 | `entries[]` | `{key, action, value_hash, changed_columns, delete_reason}` per changed record. `value_hash` is a keyed hash of the row to be written, so a changed value is detected without the value being stored. |
 | `payload` | Present only with `--include-values`: the adjacent encrypted sidecar's `sha256`, row count and ciphertext byte count. The HMAC `seal` covers this metadata; values remain outside `plan.json`. |
+| `api_reads` | Present only for API-read plans: the vendor calls and destination rows read, plus conservative-fidelity metadata. Its presence selects schema version 3. |
 | `ai.review` | For a generated-AI plan, sealed counts of outputs hidden beyond the 50-row review limit and values shortened/bounded in the review. It contains counts only, never output values. |
 
 Entries are sorted, so the content of a plan is stable across runs. The JSON Schema is in
@@ -78,7 +80,8 @@ reason when:
 - the destination cannot report what it currently contains (most SaaS
   destinations), or the set of rows a mirror would delete could not be read;
 - the extraction did not complete (failed rows, interruption);
-- `destination.upsert_key` is missing;
+- the destination cannot provide a row-identity key (`destination.upsert_key` for SQL
+  destinations; HubSpot `id_property` for API reads);
 - the sync uses something a plan cannot represent yet: `match_policy:
   update_only` / `create_only`, `incremental_strategy: diff` (snapshot
   extraction writes scratch tables, so it is not read-only), or an engine
@@ -88,6 +91,71 @@ reason when:
 
 See [plan coverage by destination](plan-coverage.md) for which destinations can be
 planned today.
+
+## Planning a SaaS destination with API reads (HubSpot)
+
+A SaaS destination cannot be read back like a table, so by default `drt plan` reports it
+as unavailable. HubSpot can answer "what exists today" for a list of keys, so a sync can opt
+in to a plan made from bounded vendor reads ([ADR 0018](../adr/0018-api-based-plan-reads.md),
+[#472](https://github.com/drt-hub/drt/issues/472)):
+
+```yaml
+destination:
+  type: hubspot
+  id_property: email
+plan:
+  api_reads:
+    max_calls: 200   # default; the plan is unavailable beyond it
+```
+
+- **What is read.** The properties the sync writes, for exactly the keys in the source, through
+  HubSpot's batch read (100 keys per call). Only exact-key reads are used, never search: a
+  search index lags, and would plan a *create* for a contact that exists. An ambiguous or
+  incomplete answer makes the plan unavailable, with the reason.
+- **Cost.** At least `ceil(rows / 100)` read calls per plan, and `drt apply` plans again before it
+  writes. Every physical retry attempt is rate-limited and counts against `max_calls`; the plan
+  becomes unavailable before an attempt beyond that budget. Actual attempts are recorded in
+  `plan.json` as `api_reads: {calls, rows, fidelity: conservative}`.
+- **Comparison is conservative.** Values are compared exactly after string normalisation:
+  `None` and `""` are equal, booleans become `"true"` / `"false"`, and numbers become strings.
+  Email and domain values are not case-folded, so a case-only difference is an update. Matching
+  an existing contact by an email/domain key remains case-insensitive; that case-folding is used
+  only to locate the current row. Anything else is an *update*, which can occasionally be a
+  formatting difference. An update is never hidden.
+- **Source keys must be unique.** A source with duplicate destination keys makes the plan
+  unavailable because sorted plan entries cannot preserve sequential write order. Deduplicate
+  the model query first, for example with `QUALIFY` / `ROW_NUMBER()`.
+- **No `metadata_columns`.** A properties template can render the engine-written values (run id, `synced_at`), which differ between a plan and its apply by construction, so `plan.api_reads` is rejected together with `sync.metadata_columns`.
+- **Creates and updates only.** `sync.mode: mirror` and `replace` are rejected with
+  `plan.api_reads` (a vendor API has no safe way to list the rows a delete would remove), and
+  `write_policy: fill_empty` is not planned yet.
+- **Not over MCP.** `drt_plan` refuses a sync with `plan.api_reads` and `drt_apply` refuses a
+  plan that carries `api_reads`: an agent should not spend vendor quota unprompted. Plan and
+  apply it with the CLI.
+
+The CLI requires an exact replay payload for an API-read plan. Without it, planning is refused
+before source extraction or vendor reads. Pass an age X25519 recipient when creating the plan,
+then apply the captured rows exactly:
+
+```bash
+drt plan contacts_to_hubspot --out plan.json \
+  --include-values --recipient age1...
+drt apply plan.json --exact
+```
+
+The same requirement applies to every sync in `--all`:
+
+```bash
+drt plan --all --out-dir plans --include-values --recipient age1...
+drt apply plans --exact
+```
+
+As with every exact replay, `drt apply --exact` sends all captured rows, including rows the
+plan counted as unchanged. HubSpot receives an upsert for those too, with the values that were
+verified, so they can appear in property history or start workflows.
+
+`plan.api_reads` is rejected at validation for destinations that do not implement it, so it
+cannot be silently ignored.
 
 ## Review loop in CI (GitHub Actions)
 

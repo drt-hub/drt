@@ -171,6 +171,96 @@ def _engine_written_columns(sync: SyncConfig) -> set[str]:
     }
 
 
+def _plan_key_columns(sync: SyncConfig) -> list[str]:
+    """The columns that identify a planned row at the destination.
+
+    ``destination.upsert_key`` for SQL destinations; a SaaS destination planned through
+    API reads (#472) names its own (HubSpot: ``id_property``).
+    """
+    destination = sync.destination
+    if sync.plan is not None and sync.plan.api_reads is not None:
+        from drt.destinations.base import KeyedReadDestination
+
+        implementation = get_destination(sync)
+        if isinstance(implementation, KeyedReadDestination):
+            return implementation.plan_key_columns(destination)
+    return list(getattr(destination, "upsert_key", None) or [])
+
+
+def _cursor_value_for_fingerprint(
+    sync: SyncConfig,
+    state_bundle: Any,
+    project_dir: Path,
+    cursor_value_override: str | None,
+) -> str | None:
+    """Resolve the cursor without extracting rows or reading a destination."""
+    if sync.sync.mode != "incremental":
+        return None
+    if cursor_value_override is not None:
+        return cursor_value_override
+
+    watermark_storage = get_watermark_storage(sync, project_dir)
+    value: str | None = None
+    from_storage = False
+    if watermark_storage is not None:
+        value = watermark_storage.get(sync.name)
+        from_storage = value is not None
+    else:
+        previous = state_bundle.state.get_last_sync(sync.name)
+        if previous is not None:
+            value = previous.last_cursor_value
+            from_storage = value is not None
+    if value is None and sync.sync.watermark is not None:
+        default = sync.sync.watermark.default_value
+        if default is not None:
+            value = str(default)
+
+    watermark = sync.sync.watermark
+    if from_storage and value is not None and watermark is not None and watermark.lag is not None:
+        from drt.engine.sync import _apply_watermark_lag
+
+        value = _apply_watermark_lag(value, watermark.lag)
+    return value
+
+
+def _verify_expected_fingerprints(
+    sync: SyncConfig,
+    project: Any,
+    project_vars: dict[str, Any] | None,
+    profile: Any,
+    state_bundle: Any,
+    project_dir: Path,
+    plan_key: bytes,
+    expected: dict[str, Any] | None,
+    cursor_value_override: str | None,
+) -> None:
+    """Fail before extraction or keyed destination reads when a plan is stale."""
+    if expected is None:
+        return
+    current_config = sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key)
+    current_environment = environment_fingerprint(sync, project_vars, profile, plan_key)
+    cursor_value = _cursor_value_for_fingerprint(
+        sync, state_bundle, project_dir, cursor_value_override
+    )
+    current_cursor = hash_value(cursor_value, plan_key) if cursor_value is not None else None
+    if current_config != expected.get("config_hash"):
+        raise PlanCliError(
+            "The sync definition (or the model SQL it references) changed since the plan "
+            "was made. Re-run `drt plan`."
+        )
+    if current_environment != expected.get("environment_hash"):
+        raise PlanCliError(
+            "The environment differs from the one the plan was made in (profile, project "
+            "vars, environment variables or the resolved destination). Re-run `drt plan` "
+            "here, or apply from the environment that made the plan."
+        )
+    if current_cursor != expected.get("cursor_hash"):
+        raise PlanCliError(
+            "The incremental watermark moved since the plan was made, so the plan covers a "
+            "different window. Re-run `drt plan`."
+        )
+
+
 def compute_plan(
     sync_name: str,
     *,
@@ -182,8 +272,10 @@ def compute_plan(
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
+    allow_api_reads: bool = False,
     generate_ai: bool = False,
     max_payload_rows: int = 10_000,
+    expected_fingerprints: dict[str, Any] | None = None,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -235,6 +327,14 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    plan_key = load_plan_key(project_dir)
+    if sync.plan is not None and sync.plan.api_reads is not None and not include_values:
+        raise PlanCliError(
+            f"Sync '{sync_name}' enables plan.api_reads, which spends vendor API quota. "
+            "Exact payload capture is required; re-run with "
+            "`--include-values --recipient <age X25519 recipient>` "
+            "(and `--out plan.json`, or `--all --out-dir plans`)."
+        )
     if generate_ai and not include_values:
         raise PlanCliError("--generate-ai requires --include-values and an age recipient.")
     if generate_ai and (sync.sync.ai is None or sync.sync.ai.narrative is not None):
@@ -284,6 +384,17 @@ def compute_plan(
 
     blocker = writes_disabled_reason(destination, sync.destination.type) or unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
+    _verify_expected_fingerprints(
+        sync,
+        project,
+        project_vars,
+        profile,
+        state_bundle,
+        project_dir,
+        plan_key,
+        expected_fingerprints,
+        cursor_value,
+    )
     result: Any | None = None
     if blocker is not None:
         # Known-unplannable is a result, not an error: `plan --all` records it as
@@ -318,6 +429,7 @@ def compute_plan(
                     project=project,
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
+                    allow_api_reads=allow_api_reads,
                     allow_ai_execution=generate_ai,
                     ai_entry_point="plan",
                     generate_ai=generate_ai,
@@ -364,7 +476,6 @@ def compute_plan(
         else None
     )
 
-    plan_key = load_plan_key(project_dir)
     destination_config = sync.destination
     hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
@@ -379,7 +490,7 @@ def compute_plan(
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
-        key_columns=list(getattr(destination_config, "upsert_key", None) or []),
+        key_columns=_plan_key_columns(sync),
         mask_columns=set(sync.sync.mask or {}),
         redact_keys=redact_keys,
         exclude_columns=_engine_written_columns(sync),
@@ -416,12 +527,15 @@ def compute_plan_from_records(
     records: list[dict[str, Any]],
     *,
     redact_keys: bool = False,
+    cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
     manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
+    allow_api_reads: bool = False,
     generated_ai: bool = False,
+    expected_fingerprints: dict[str, Any] | None = None,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
@@ -463,6 +577,7 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    plan_key = load_plan_key(project_dir)
     if generated_ai:
         ai_config = sync.sync.ai
         if ai_config is None:
@@ -517,6 +632,17 @@ def compute_plan_from_records(
         sync.columns, sync.sync.field_mappings, sync.sync.mask
     )
     state_bundle = build_state_bundle(project, project_dir)
+    _verify_expected_fingerprints(
+        sync,
+        project,
+        project_vars,
+        profile,
+        state_bundle,
+        project_dir,
+        plan_key,
+        expected_fingerprints,
+        cursor_value,
+    )
     blocker = writes_disabled_reason(destination_impl, sync.destination.type) or unsupported_reason(
         sync
     )
@@ -542,7 +668,15 @@ def compute_plan_from_records(
                     prepared_records.extend(preparation.records)
                     planned_ddl.extend(preparation.ddl)
                 records = prepared_records
-            diff = compute_diff(records, sync.destination, sync.sync, limit=sys.maxsize)
+            diff = compute_diff(
+                records,
+                sync.destination,
+                sync.sync,
+                limit=sys.maxsize,
+                api_reads=(
+                    sync.plan.api_reads if allow_api_reads and sync.plan is not None else None
+                ),
+            )
         except Exception as e:
             raise PlanCliError(f"Could not verify exact replay for '{sync_name}': {e}") from e
         finally:
@@ -550,7 +684,6 @@ def compute_plan_from_records(
                 destination_impl.reset_write_state(sync.destination, sync.sync)
             sync.sync._planning = False
 
-    plan_key = load_plan_key(project_dir)
     destination_config = sync.destination
     hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
@@ -565,7 +698,7 @@ def compute_plan_from_records(
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
-        key_columns=list(getattr(destination_config, "upsert_key", None) or []),
+        key_columns=_plan_key_columns(sync),
         mask_columns=set(sync.sync.mask or {}),
         redact_keys=redact_keys,
         exclude_columns=_engine_written_columns(sync),

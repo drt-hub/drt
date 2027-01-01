@@ -10,6 +10,7 @@ the CLI's partial-review acknowledgment gate.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from drt.mcp._untrusted import DATA_NOTICE, message
@@ -47,7 +48,7 @@ def apply(
     from drt.cli._apply_flow import PLAN_ID_PATTERN, ApplyRefused, apply_plan, parse_duration
     from drt.cli._plan_runner import load_plan_key
     from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
-    from drt.mcp.tools.plan import load_stored_plan
+    from drt.mcp.tools.plan import API_READS_REFUSAL, load_stored_plan
 
     who = (approved_by or "").strip()
     if not who or len(who) > _MAX_APPROVER:
@@ -77,6 +78,17 @@ def apply(
                     "Call drt_plan first."
                 ),
             }
+
+        try:
+            stored_document = json.loads(text)
+        except json.JSONDecodeError:
+            stored_document = None
+        if isinstance(stored_document, dict) and "api_reads" in stored_document:
+            return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
+        if isinstance(stored_document, dict) and _current_sync_uses_api_reads(
+            ctx, stored_document, vars
+        ):
+            return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
 
         notes: list[str] = []
         try:
@@ -125,6 +137,25 @@ def apply(
         "notes": [message(n, load_plan_key(ctx.project_dir), 400) for n in notes],
         "data_notice": DATA_NOTICE,
     }
+
+
+def _current_sync_uses_api_reads(
+    ctx: McpContext, stored_document: dict[str, Any], cli_vars: dict[str, Any] | None
+) -> bool:
+    sync_document = stored_document.get("sync")
+    if not isinstance(sync_document, dict) or not isinstance(sync_document.get("name"), str):
+        return False
+    try:
+        from drt.config.vars import resolve_vars
+
+        project = ctx.load_project()
+        project_vars = resolve_vars(project.vars, cli_vars)
+        sync = ctx.find_sync(sync_document["name"], vars=project_vars)
+    except (FileNotFoundError, ValueError):
+        # The normal apply validation reports malformed/missing config without
+        # reading a destination, so leave its existing error path intact.
+        return False
+    return sync is not None and sync.plan is not None and sync.plan.api_reads is not None
 
 
 def _result(entry: dict[str, Any], plan_key: bytes) -> dict[str, Any]:

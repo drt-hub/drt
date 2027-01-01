@@ -9,6 +9,7 @@ import pytest
 
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
+    API_READS_PLAN_SCHEMA_VERSION,
     PLAN_JSON_SCHEMA,
     PLAN_SCHEMA_VERSION,
     build_plan,
@@ -95,6 +96,15 @@ def test_digest_changes_with_the_action_set_and_with_config() -> None:
 
     assert base.digest != fewer.digest
     assert base.digest != other_cfg.digest
+
+
+def test_api_read_cost_is_in_the_digest_and_uses_schema_version_3() -> None:
+    one_call = build_plan(_diff(api_reads={"calls": 1, "rows": 3}), **_BASE)
+    two_calls = build_plan(_diff(api_reads={"calls": 2, "rows": 3}), **_BASE)
+
+    assert one_call.digest != two_calls.digest
+    assert one_call.to_dict()["schema_version"] == API_READS_PLAN_SCHEMA_VERSION
+    assert build_plan(_diff(), **_BASE).to_dict()["schema_version"] == PLAN_SCHEMA_VERSION
 
 
 def test_masked_and_redacted_keys_are_hashed() -> None:
@@ -227,7 +237,12 @@ def test_plan_conforms_to_its_published_json_schema() -> None:
     import jsonschema
 
     validator = jsonschema.Draft202012Validator(PLAN_JSON_SCHEMA)
-    for diff in (_diff(), DiffResult(total_source_rows=0), DiffResult(supported=False)):
+    for diff in (
+        _diff(),
+        _diff(api_reads={"calls": 1, "rows": 3}),
+        DiffResult(total_source_rows=0),
+        DiffResult(supported=False),
+    ):
         validator.validate(build_plan(diff, **_BASE).to_dict())
 
 
@@ -435,6 +450,15 @@ def test_plan_document_round_trips_and_detects_tampering() -> None:
     plan = build_plan(_diff(), **_BASE)
     doc = load_plan_document(plan.to_json(), _KEY)
     assert doc["plan_id"] == plan.plan_id
+
+    api_plan = build_plan(_diff(api_reads={"calls": 1, "rows": 3}), **_BASE)
+    api_doc = load_plan_document(api_plan.to_json(), _KEY)
+    assert api_doc["schema_version"] == API_READS_PLAN_SCHEMA_VERSION
+
+    mismatched_version = json.loads(api_plan.to_json())
+    mismatched_version["schema_version"] = PLAN_SCHEMA_VERSION
+    with pytest.raises(PlanDocumentError, match="required exactly when api_reads is present"):
+        load_plan_document(json.dumps(mismatched_version), _KEY)
 
     tampered = json.loads(plan.to_json())
     tampered["entries"].pop()

@@ -1,42 +1,150 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "else": {
+        "properties": {
+          "schema_version": {
+            "const": 2
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "api_reads"
+        ]
+      },
+      "then": {
+        "properties": {
+          "schema_version": {
+            "const": 3
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "ai": {
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "narrative"
+          ]
+        },
+        {
+          "required": [
+            "realtime"
+          ]
+        }
+      ],
       "properties": {
         "narrative": {
           "additionalProperties": false,
           "properties": {
-            "digest": {"pattern": "^sha256:[0-9a-f]{64}$", "type": "string"},
-            "generation": {"type": "string"},
-            "input": {"type": "string"},
-            "materialized": {"type": "boolean"},
-            "order_by": {"items": {"type": "string"}, "type": "array"},
-            "provider_calls": {"minimum": 0, "type": "integer"},
-            "row_count": {"minimum": 0, "type": "integer"},
-            "snapshot_key": {"type": ["string", "null"]},
-            "status": {"type": "string"}
+            "digest": {
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "generation": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "materialized": {
+              "type": "boolean"
+            },
+            "order_by": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "provider_calls": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "row_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "snapshot_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string"
+            }
           },
-          "required": ["status", "input", "row_count", "digest", "order_by", "snapshot_key", "materialized", "provider_calls", "generation"],
+          "required": [
+            "status",
+            "input",
+            "row_count",
+            "digest",
+            "order_by",
+            "snapshot_key",
+            "materialized",
+            "provider_calls",
+            "generation"
+          ],
           "type": "object"
         },
         "realtime": {
           "additionalProperties": false,
-          "properties": {"status": {"const": "generated"}},
-          "required": ["status"],
+          "properties": {
+            "status": {
+              "const": "generated"
+            }
+          },
+          "required": [
+            "status"
+          ],
           "type": "object"
         },
         "review": {
           "additionalProperties": false,
           "properties": {
-            "hidden": {"minimum": 0, "type": "integer"},
-            "shortened": {"minimum": 0, "type": "integer"}
+            "hidden": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "shortened": {
+              "minimum": 0,
+              "type": "integer"
+            }
           },
-          "required": ["hidden", "shortened"],
+          "required": [
+            "hidden",
+            "shortened"
+          ],
           "type": "object"
         }
       },
-      "anyOf": [{"required": ["narrative"]}, {"required": ["realtime"]}],
+      "type": "object"
+    },
+    "api_reads": {
+      "additionalProperties": false,
+      "properties": {
+        "calls": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fidelity": {
+          "const": "conservative"
+        },
+        "rows": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "rows",
+        "fidelity"
+      ],
       "type": "object"
     },
     "created_at": {
@@ -194,10 +302,6 @@
       ],
       "type": "object"
     },
-    "plan_id": {
-      "pattern": "^plan-[0-9a-f]{16}$",
-      "type": "string"
-    },
     "payload": {
       "additionalProperties": false,
       "properties": {
@@ -221,8 +325,15 @@
       ],
       "type": "object"
     },
+    "plan_id": {
+      "pattern": "^plan-[0-9a-f]{16}$",
+      "type": "string"
+    },
     "schema_version": {
-      "const": 2
+      "enum": [
+        2,
+        3
+      ]
     },
     "seal": {
       "pattern": "^hmac-sha256:[0-9a-f]{64}$",
