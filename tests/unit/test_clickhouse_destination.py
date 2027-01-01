@@ -125,6 +125,101 @@ class TestClickHouseDestinationConfig:
 
 
 class TestClickHouseDestinationLoad:
+    @pytest.mark.parametrize(
+        ("on_error", "expected_command_calls", "expected_success"),
+        [("skip", 2, 1), ("fail", 1, 0)],
+    )
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_records_mutation_failures(
+        self,
+        mock_connect: MagicMock,
+        on_error: str,
+        expected_command_calls: int,
+        expected_success: int,
+    ) -> None:
+        client = _fake_client()
+        client.query.return_value.result_rows = [("1",), ("2",)]
+        client.command.side_effect = [RuntimeError("mutation failed"), None]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.80}],
+            _config(upsert_key=["id"]),
+            _options(match_policy="update_only", on_error=on_error),
+        )
+
+        assert result.success == expected_success
+        assert result.failed == 1
+        assert result.row_errors[0].batch_index == 0
+        assert result.row_errors[0].record_preview == '{"id": 1, "score": 0.95}'
+        assert result.row_errors[0].error_message == "mutation failed"
+        assert client.command.call_count == expected_command_calls
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_uses_composite_keys_and_skips_missing_rows(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.return_value.result_rows = [("1", "us")]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [
+                {"account_id": 1, "region": "us", "score": 0.95},
+                {"account_id": 2, "region": "us", "score": 0.80},
+            ],
+            _config(upsert_key=["account_id", "region"]),
+            _options(match_policy="update_only"),
+        )
+
+        assert result.success == 1
+        assert result.skipped == 1
+        assert result.skipped_no_match == 1
+        query = client.query.call_args
+        assert "Array(Tuple(String, String))" in query.args[0]
+        assert set(query.kwargs["parameters"]["keys"]) == {("1", "us"), ("2", "us")}
+        command = client.command.call_args
+        assert "WHERE `account_id` = %(key_0)s AND `region` = %(key_1)s" in command.args[0]
+        assert command.kwargs["parameters"] == {
+            "value_0": 0.95,
+            "key_0": 1,
+            "key_1": "us",
+        }
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_missing_upsert_key_at_load(self, mock_connect: MagicMock) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(ValueError, match="update_only requires destination.upsert_key"):
+            ClickHouseDestination().load(
+                [{"id": 1, "score": 0.95}],
+                _config(),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_not_called()
+        client.command.assert_not_called()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_rejects_key_only_records(self, mock_connect: MagicMock) -> None:
+        client = _fake_client()
+        client.query.return_value.result_rows = [("1",)]
+        mock_connect.return_value = client
+
+        with pytest.raises(
+            ValueError,
+            match="update_only needs at least one non-key column to update",
+        ):
+            ClickHouseDestination().load(
+                [{"id": 1}],
+                _config(upsert_key=["id"]),
+                _options(match_policy="update_only"),
+            )
+
+        client.query.assert_called_once()
+        client.command.assert_not_called()
+
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_update_only_declares_capability_and_mutates_existing_keys(
         self, mock_connect: MagicMock
