@@ -41,6 +41,7 @@ class _World:
         }
         self.unsupported: set[str] = set()
         self.writes: list[str] = []
+        self.extractions: list[str] = []
         self.fail_write_for: str | None = None
 
     def diff(self, name: str) -> DiffResult:
@@ -95,6 +96,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: _World) -> P
 
     def fake_run_sync(*args: Any, **kwargs: Any) -> _Result:
         sync, dry_run = args[0], args[5]
+        if dry_run:
+            world.extractions.append(sync.name)
         if not dry_run:
             world.writes.append(sync.name)
         return _Result(world, sync.name, bool(dry_run))
@@ -122,6 +125,27 @@ def test_plan_all_writes_one_plan_per_sync_and_one_markdown_report(project: Path
     assert result.output.startswith("<!-- drt-plan -->")
     assert "2 sync(s); 2 with changes." in result.output
     assert "a_orders" in result.output and "b_users" in result.output
+
+
+def test_plan_all_api_read_sync_requires_exact_payload_before_extraction(
+    project: Path, world: _World
+) -> None:
+    api_sync = _sync("b_users", "users")
+    api_sync["destination"] = {
+        "type": "hubspot",
+        "id_property": "email",
+        "auth": {"type": "bearer", "token": "test-token"},
+    }
+    api_sync["plan"] = {"api_reads": {}}
+    (project / "syncs" / "b_users.yml").write_text(yaml.dump(api_sync))
+
+    result = runner.invoke(app, ["plan", "--all", "--out-dir", "plans"])
+
+    assert result.exit_code == 1, result.output
+    assert "b_users" in result.output
+    assert "--include-values --recipient <age X25519 recipient>" in result.output
+    assert world.extractions == ["a_orders"]
+    assert not (project / "plans" / "002-b_users.json").exists()
 
 
 def test_exact_directory_apply_decrypts_one_payload_at_a_time(

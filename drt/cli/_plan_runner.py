@@ -328,6 +328,13 @@ def compute_plan(
         )
     sync = matches[0]
     plan_key = load_plan_key(project_dir)
+    if sync.plan is not None and sync.plan.api_reads is not None and not include_values:
+        raise PlanCliError(
+            f"Sync '{sync_name}' enables plan.api_reads, which spends vendor API quota. "
+            "Exact payload capture is required; re-run with "
+            "`--include-values --recipient <age X25519 recipient>` "
+            "(and `--out plan.json`, or `--all --out-dir plans`)."
+        )
     if generate_ai and not include_values:
         raise PlanCliError("--generate-ai requires --include-values and an age recipient.")
     if generate_ai and (sync.sync.ai is None or sync.sync.ai.narrative is not None):

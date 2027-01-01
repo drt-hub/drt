@@ -133,6 +133,23 @@ plan:
   plan that carries `api_reads`: an agent should not spend vendor quota unprompted. Plan and
   apply it with the CLI.
 
+The CLI requires an exact replay payload for an API-read plan. Without it, planning is refused
+before source extraction or vendor reads. Pass an age X25519 recipient when creating the plan,
+then apply the captured rows exactly:
+
+```bash
+drt plan contacts_to_hubspot --out plan.json \
+  --include-values --recipient age1...
+drt apply plan.json --exact
+```
+
+The same requirement applies to every sync in `--all`:
+
+```bash
+drt plan --all --out-dir plans --include-values --recipient age1...
+drt apply plans --exact
+```
+
 `plan.api_reads` is rejected at validation for destinations that do not implement it, so it
 cannot be silently ignored.
 
