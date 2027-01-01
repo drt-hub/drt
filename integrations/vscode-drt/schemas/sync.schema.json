@@ -127,6 +127,16 @@
           "title": "Mode",
           "type": "string"
         },
+        "on_failure": {
+          "default": "error",
+          "description": "Row failure policy. deliver_without_ai is limited to slack, discord, teams, email_smtp, and twilio destinations with template-produced payloads.",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {
@@ -206,6 +216,29 @@
           "additionalProperties": true,
           "title": "Output Schema",
           "type": "object"
+        },
+        "deliver_if": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDeliverIfConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "output_columns": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Output Columns",
+          "type": "object"
+        },
+        "include_ai": {
+          "default": true,
+          "title": "Include Ai",
+          "type": "boolean"
         },
         "narrative": {
           "anyOf": [
@@ -458,6 +491,26 @@
         "name"
       ],
       "title": "AiContextBlock",
+      "type": "object"
+    },
+    "AiDeliverIfConfig": {
+      "additionalProperties": false,
+      "description": "Exact match against one required top-level per-row AI output property.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "equals": {
+          "title": "Equals"
+        }
+      },
+      "required": [
+        "path",
+        "equals"
+      ],
+      "title": "AiDeliverIfConfig",
       "type": "object"
     },
     "AiNarrativeConfig": {
@@ -3821,7 +3874,7 @@
       "type": "object"
     },
     "MetadataColumnsConfig": {
-      "description": "``sync.metadata_columns`` \u2014 opt-in engine-injected bookkeeping columns (#762).\n\nEach field is ``None`` (not added) or the destination column name to add\nit as. Unlike ``computed_fields``, values here are never user templates \u2014\nthey're engine-owned facts about the run itself (dlt's ``_dlt_load_id``\nis the ecosystem-familiar precedent):\n\n- ``synced_at`` \u2014 the run's UTC start timestamp (one value per\n  ``run_sync()`` call, not per-record or per-batch, so every row a run\n  writes shares it \u2014 matching a load-id's \"one per load\" semantics).\n- ``run_id`` \u2014 the CLI-invocation-level id, ``None`` for library callers\n  that don't pass one to ``run_sync()`` (same nullability as\n  ``SyncResult.run_id``).\n- ``sync_name`` \u2014 the sync's own name, off by default; useful once\n  multiple syncs write into a shared table and rows need to name their\n  owner.\n\nRequires the target column to already exist on the destination \u2014 this\nis dict enrichment, not DDL. A destination without that column fails the\nwrite normally (governed by ``on_error``, like any other column mismatch).",
+      "description": "``sync.metadata_columns`` \u2014 opt-in engine-injected bookkeeping columns (#762).\n\nEach field is ``None`` (not added) or the destination column name to add\nit as. Unlike ``computed_fields``, values here are never user templates \u2014\nthey're engine-owned facts about the run itself (dlt's ``_dlt_load_id``\nis the ecosystem-familiar precedent):\n\n- ``synced_at`` \u2014 the run's UTC start timestamp (one value per\n  ``run_sync()`` call, not per-record or per-batch, so every row a run\n  writes shares it \u2014 matching a load-id's \"one per load\" semantics).\n- ``run_id`` \u2014 the CLI-invocation-level id, ``None`` for library callers\n  that don't pass one to ``run_sync()`` (same nullability as\n  ``SyncResult.run_id``).\n- ``sync_name`` \u2014 the sync's own name, off by default; useful once\n  multiple syncs write into a shared table and rows need to name their\n  owner.\n- ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /\n  ``ai_generated_at`` \u2014 per-row provenance for ``sync.ai`` output. These\n  are null for legacy cache entries whose sidecar predates provenance.\n\nRequires the target column to already exist on the destination \u2014 this\nis dict enrichment, not DDL. A destination without that column fails the\nwrite normally (governed by ``on_error``, like any other column mismatch).",
       "properties": {
         "synced_at": {
           "anyOf": [
@@ -3858,6 +3911,54 @@
           ],
           "default": null,
           "title": "Sync Name"
+        },
+        "ai_provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Provider"
+        },
+        "ai_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Model"
+        },
+        "ai_template_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Template Hash"
+        },
+        "ai_generated_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Generated At"
         }
       },
       "title": "MetadataColumnsConfig",

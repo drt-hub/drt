@@ -55,6 +55,7 @@ PROVIDER_ENVIRONMENT: dict[str, str] = {}
 
 _CLI_CODE = "from drt.cli.main import app; app()"
 _SAFE_ERROR_RE = re.compile(r"\s+")
+_STOP_REASON_RE = re.compile(r"\bstop_reason=([A-Za-z0-9_.-]+)\b")
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,18 @@ def _safe_text(text: str) -> str:
 
 def _contains_any(text: str, needles: Sequence[str]) -> bool:
     return any(needle and needle in text for needle in needles)
+
+
+def _stop_reason(observation: RunObservation) -> str | None:
+    """Extract only the provider stop reason from the safe failure diagnostics."""
+    matches = [
+        match.group(1)
+        for match in _STOP_REASON_RE.finditer(_safe_text(observation.stdout + observation.stderr))
+    ]
+    for reason in reversed(matches):
+        if reason != "none":
+            return reason
+    return None
 
 
 def leak_findings(
@@ -584,6 +597,36 @@ def _result_value(artifact: dict[str, Any], name: str, default: int = 0) -> int:
     return int(value) if isinstance(value, (int, float)) else default
 
 
+def _truncation_check(
+    provider: str,
+    observation: RunObservation,
+    destination_rows: int,
+    dlq_rows: int,
+) -> Check:
+    expected_stop_reasons = {"max_tokens"} if provider == "anthropic" else {"length"}
+    if provider == "openai":
+        # Chat Completions normally reports ``length``. OpenAI's 400 response
+        # for an output cap too small to finish is normalized by the adapter to
+        # ``max_tokens`` instead.
+        expected_stop_reasons.add("max_tokens")
+    observed_stop_reason = _stop_reason(observation)
+    row_failure_shape = observation.returncode != 0 and destination_rows == 0 and dlq_rows == 1
+    if not row_failure_shape:
+        status: Status = "FAIL"
+    elif observed_stop_reason is None:
+        status = "INCONCLUSIVE"
+    elif observed_stop_reason not in expected_stop_reasons:
+        status = "FAIL"
+    else:
+        status = "PASS"
+    return Check(
+        "truncation goes to DLQ, not destination",
+        status,
+        f"run exit={observation.returncode}, destination rows={destination_rows}, "
+        f"DLQ rows={dlq_rows}, stop_reason={observed_stop_reason or 'unavailable'}",
+    )
+
+
 def _check_leaks(observations: Sequence[RunObservation]) -> Check:
     leaks = sorted({item for observation in observations for item in observation.leaks})
     if leaks:
@@ -809,6 +852,7 @@ def _run_batch(
         and status_observation.returncode == 0
     )
     submitted = len(_batch_provider_ids(project))
+    status: Status
     if not passed or submitted > 1:
         status = "FAIL"
     else:
@@ -955,25 +999,12 @@ def _run_live(
         observations.append(truncation_observation)
         truncation_rows, _, _ = _destination_counts(truncation)
         truncation_dlq = _dlq_depth(truncation)
-        truncation_text = _safe_text(truncation_observation.stdout + truncation_observation.stderr)
-        truncation_marker = (
-            "stop_reason=max_tokens" if provider == "anthropic" else "stop_reason=length"
-        )
-        truncation_passed = (
-            truncation_observation.returncode != 0
-            and truncation_rows == 0
-            and truncation_dlq == 1
-            and (
-                truncation_marker in truncation_text or "category=invalid_output" in truncation_text
-            )
-        )
         checks.append(
-            Check(
-                "truncation goes to DLQ, not destination",
-                "PASS" if truncation_passed else "FAIL",
-                f"run exit={truncation_observation.returncode}, "
-                f"destination rows={truncation_rows}, "
-                f"DLQ rows={truncation_dlq}",
+            _truncation_check(
+                provider,
+                truncation_observation,
+                truncation_rows,
+                truncation_dlq,
             )
         )
 
