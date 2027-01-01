@@ -56,6 +56,7 @@ These registered connectors are intentionally excluded because they do not write
 |---|---|---|
 | `not_a_warehouse_destination` | `airtable`, `amplitude`, `azure_blob`, `discord`, `email_smtp`, `file`, `gcs`, `github_actions`, `google_ads`, `google_sheets`, `hubspot`, `intercom`, `jira`, `kafka`, `klaviyo`, `linear`, `meta_conversions`, `mixpanel`, `notion`, `parquet`, `pipedrive`, `rest_api`, `s3`, `salesforce_bulk`, `sendgrid`, `slack`, `sqs`, `staged_upload`, `teams`, `twilio`, `zendesk` | Not a SQL/warehouse destination; excluded from the table capability matrix. |
 | `document_api_destination` | `elasticsearch` | Document API destination; it has no comparable SQL/warehouse table-write semantics. |
+| `cache_destination` | `redis` | Key-value cache destination; it has no comparable SQL/warehouse table-write semantics. |
 
 ## How to keep this page current
 

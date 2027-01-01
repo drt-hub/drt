@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
+
 ## [1.5.1] - 2027-01-01
 
 - **CLI-only labelled AI prompt comparison** ([#1583](https://github.com/drt-hub/drt/pull/1583), issue [#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.

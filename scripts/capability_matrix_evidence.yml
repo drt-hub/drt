@@ -37,6 +37,10 @@ destination_exclusions:
     reason: Document API destination; it has no comparable SQL/warehouse table-write semantics.
     patterns:
       - elasticsearch
+  cache_destination:
+    reason: Key-value cache destination; it has no comparable SQL/warehouse table-write semantics.
+    patterns:
+      - redis
 
 destinations:
   duckdb:
@@ -240,3 +244,5 @@ excluded_tests:
   tests/unit/test_teams_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_zendesk_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/integration/local_sql/test_retry_replace_smoke.py: Proves a drt retry refusal, not a destination capability.
+  tests/unit/test_redis_destination.py: Redis destination unit coverage is not warehouse-table evidence.
+  tests/integration/test_redis_destination.py: Redis cache smoke coverage is not warehouse-table evidence.
