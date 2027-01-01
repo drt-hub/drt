@@ -76,9 +76,11 @@ coordination is required. See [Rate limiting](rate-limiting.md).
 from dagster import Definitions
 from dagster_drt import DagsterDrtResource, build_drt_change_sensor, drt_assets
 
+
 @drt_assets(project_dir=".")
 def my_syncs(context, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 change_sensor = build_drt_change_sensor(
     project_dir=".",

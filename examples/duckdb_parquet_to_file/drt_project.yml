@@ -1,0 +1,8 @@
+name: duckdb-parquet-to-file
+version: "0.1"
+profile: local
+
+# The default is a checked-in, synthetic local file. Change this var only for
+# a source path that the installed DuckDB can read; drt does not configure S3.
+vars:
+  parquet_path: data/events.parquet

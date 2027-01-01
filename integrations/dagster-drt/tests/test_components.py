@@ -67,10 +67,7 @@ def test_component_loads_from_declarative_yaml(tmp_path: Path) -> None:
             assert isinstance(component, DrtSyncComponent)
             assets_def = next(iter(defs.assets))
             assert assets_def.keys == {AssetKey("drt_test_sync")}
-            assert (
-                assets_def.group_names_by_key[AssetKey("drt_test_sync")]
-                == "reverse_etl"
-            )
+            assert assets_def.group_names_by_key[AssetKey("drt_test_sync")] == "reverse_etl"
 
 
 def test_multiple_components_merge_without_op_name_collision(tmp_path: Path) -> None:

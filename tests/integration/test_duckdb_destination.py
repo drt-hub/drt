@@ -1430,7 +1430,7 @@ def test_duckdb_support_table_matches_catalog_write_and_diff_contract() -> None:
         conn.close()
 
     assert duckdb_key_type_supported("UHUGEINT")
-    assert not duckdb_key_type_supported("ENUM('sad', 'happy')")
+    assert duckdb_key_type_supported("ENUM('sad', 'happy')")
 
 
 class _CursorProxy:
@@ -3988,6 +3988,66 @@ def test_compute_diff_duckdb_enum_is_exact_string_type(tmp_path: Path) -> None:
 
     assert result.supported
     assert result.updated == []
+
+
+def test_compute_diff_and_plan_duckdb_enum_key_are_exact(tmp_path: Path) -> None:
+    path = tmp_path / "enum-key-plan.duckdb"
+    _seed(
+        path,
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); "
+        "CREATE TABLE users (mood mood UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES ('happy', 'Ada')",
+    )
+    config = _config(path, mode="merge", key=["mood"])
+
+    assert validate_read_back_keys(config, ["mood"]) == ["mood"]
+    diff = compute_diff(
+        [{"mood": "happy", "name": "Ada Lovelace"}, {"mood": "sad", "name": "Bea"}],
+        config,
+        _options(),
+    )
+
+    assert diff.supported
+    assert diff.added == [{"mood": "sad", "name": "Bea"}]
+    assert diff.updated == [
+        ({"mood": "happy", "name": "Ada"}, {"mood": "happy", "name": "Ada Lovelace"})
+    ]
+
+    plan = build_plan(
+        diff,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["mood"],
+    )
+    assert plan.available
+    assert plan.summary["create"] == 1
+    assert plan.summary["update"] == 1
+
+
+def test_duckdb_enum_key_allows_unrelated_collated_varchar_column(tmp_path: Path) -> None:
+    path = tmp_path / "enum-key-collated-column.duckdb"
+    _seed(
+        path,
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); "
+        "CREATE TABLE users (mood mood UNIQUE, name VARCHAR COLLATE NOCASE); "
+        "INSERT INTO users VALUES ('happy', 'Ada')",
+    )
+    config = _config(path, mode="merge", key=["mood"])
+
+    assert validate_read_back_keys(config, ["mood"]) == ["mood"]
+    result = compute_diff([{"mood": "happy", "name": "Ada Lovelace"}], config, _options())
+
+    assert result.supported
+    assert result.added == []
+    assert result.updated == [
+        ({"mood": "happy", "name": "Ada"}, {"mood": "happy", "name": "Ada Lovelace"})
+    ]
 
 
 def test_duckdb_enum_rejects_values_outside_declared_labels(tmp_path: Path) -> None:

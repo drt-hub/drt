@@ -7,6 +7,7 @@ Ready-to-run drt configurations. Each directory is a self-contained project.
 | [fan-out](./fan-out/) | SQLite | Two local files | **Multi-destination pattern** — one model, independently named syncs, shared tag, zero credentials |
 | [review-demo](./review-demo/) | DuckDB | PostgreSQL | **Plan/apply showcase** — local CRM, guards, no cloud credentials |
 | [quickstart](./quickstart/) | DuckDB | httpbin.org/post | **Start here** — zero external credentials |
+| [duckdb_parquet_to_file](./duckdb_parquet_to_file/) | DuckDB + local Parquet | JSONL file | **Offline Parquet example** — optional AI config; S3 boundary documented |
 | [ai_enrich_dry_run](./ai_enrich_dry_run/) | DuckDB | JSONL file | AI prompt/token preview with spend guards; a real run needs `ANTHROPIC_API_KEY` |
 | [ai_table_narrative](./ai_table_narrative/) | DuckDB | DuckDB | SQL rollup → one AI explanation; keyed merge and `skip_unchanged` |
 | [ai_approval_gate](./ai_approval_gate/) | DuckDB | DuckDB | Two-sync review gate: enrich into JSON, then deliver only an approved value |

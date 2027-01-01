@@ -295,7 +295,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 ---
 
-## v1.4 — Safe retries and backfill (in progress)
+## v1.4 — Safe retries and backfill ✅ Shipped 2026-12-04
 
 **Theme: make replays and long backfills safe before widening what drt can reach.** The original "Breadth" candidate list was re-scoped on 2026-12-03: what actually landed on `main` since v1.3.3 is the reliability work, so v1.4 is named for it and cut from what is on `main`. Items that need a live vendor account, are feedback-gated, or are not finished move to v1.5.
 
@@ -312,37 +312,39 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 **Moved to later work:** [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account), [#1183](https://github.com/drt-hub/drt/issues/1183) (Pipedrive organizations/deals).
 
+Released as **v1.4.0** on 2026-12-04. See [CHANGELOG.md](CHANGELOG.md#140---2026-12-04) for the release record. The v1.4.x patch releases followed on the same release line; later work is grouped under v1.5.
+
 ---
 
-## v1.5 — Completion wave and small follow-ups (in progress)
+## v1.5 — Completion wave and small follow-ups ✅ Shipped 2026-12-31
 
-**Theme: finish the work already merged on `main`, then land small observability and AI-output follow-ups.** The detailed feature list remains in [CHANGELOG.md](CHANGELOG.md#unreleased); this section is the release grouping, not a second changelog.
+**Theme: finish the work already merged on `main`, then land small observability and AI-output follow-ups.** The detailed feature list is in [CHANGELOG.md](CHANGELOG.md#150---2026-12-31); this section is the release grouping, not a second changelog.
 
-**v1.5.0 (owner-approved 2026-12-31):** everything merged on `main` since v1.4.4, plus the fix/completion PRs **#1539, #1541, #1542 and #1547**. The four completion PRs are not in the current `main` history yet. This includes the current warehouse/destination parity, SQL hooks and observability, retry and state-safety work, AI providers and batch recovery, and the run-level narrative configuration/snapshot/chunk-reduce seams. **#1543 is already merged on `main`.** The narrative seams are not real narrative execution: configured narratives still fail closed before source/provider work.
+Released as **v1.5.0** on 2026-12-31. See [CHANGELOG.md](CHANGELOG.md#150---2026-12-31) for the release record. It includes the warehouse/destination parity, SQL hooks and observability, retry and state-safety work, AI providers and batch recovery, and the run-level narrative configuration/snapshot/chunk-reduce seams. The narrative seams are not real narrative execution: configured narratives still fail closed before source/provider work.
 
 The release still carries the existing evidence caveats. Live AI and warehouse smokes that need owner credentials/accounts are not claims of completion; the v1.4 windowed-backfill live smoke remains outstanding, and the Databricks dwh-smoke leg remains blocked by the inactive workspace. Redshift and BigQuery read-back coverage also retain their changelog caveats where tests are fake-client or PostgreSQL-compatible rather than live-cloud verification.
 
-**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)** and records of live checks with the version and date they were run. The AI-output and docs items that are on `main` but still await a release are grouped below as v1.5.1.
+**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)** and records of live checks with the version and date they were run. The AI-output and docs items included in the v1.5.1 release PR are grouped below.
 
-**Priority after v1.5.0:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors. #1555 is pulled ahead of the rest of the AI work because it does not depend on the other AI slices.
+**Priority after v1.5.1:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors.
 
-## v1.5.1 — AI output and docs pass (planned)
+## v1.5.1 — AI output and docs pass ✅ Shipped 2027-01-01
 
-**Status: planned, not shipped.** The implementation is on `main`; this section
-groups the release work without claiming that a v1.5.1 package or tag exists.
+Released as **v1.5.1** on 2027-01-01. See [CHANGELOG.md](CHANGELOG.md#151---2027-01-01) for the release record.
 
 | Area | Status / scope |
 |---|---|
 | AI output | **#1548** — `sync.ai.output_columns` maps validated top-level model properties to dedicated destination columns; `include_ai` can omit the nested object. |
 | AI delivery policy | **#1550 / #1555** — exact `sync.ai.deliver_if` filtering counts skipped rows; realtime `on_failure: deliver_without_ai` can deliver degraded rows only through the supported template destinations and reports its counter. |
-| AI provenance | `metadata_columns.ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at` record per-row provenance; legacy cache entries without provenance write `null`. |
-| AI operator workflow | **#1551** — `drt ai-preview` previews up to 20 realtime rows without destination writes; AI cache read/write failures are non-fatal and produce bounded warnings. |
-| MCP | `drt_run_sync` documents and returns AI filter/degraded-delivery counters, including counters preserved in partial-failure responses. |
-| Docs / skills | AI first-run quickstart, warehouse approval recipe, LLM references, AI/metadata guides, and the paired `drt-create-sync` / `drt-review-sync` skills and commands are kept current. |
+| AI provenance | **#1577 / #1572** — `metadata_columns.ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at` record per-row provenance; legacy cache entries without provenance write `null`. |
+| AI operator workflow | **#1551 / #1559 / #1578 / #1584 / #1583** — `drt ai-preview` previews up to 20 realtime rows without destination writes; `drt ai-compare` compares prompt versions against labelled examples; AI cache read/write failures are non-fatal and produce bounded warnings. |
+| MCP | **#1564 / #1569** — `drt_run_sync` documents and returns AI filter/degraded-delivery counters, including counters preserved in partial-failure responses. |
+| Docs / skills | **#1575 / #1576 / #1582** — AI first-run quickstart, warehouse approval recipe, LLM references, AI/metadata guides, and the paired `drt-create-sync` / `drt-review-sync` skills and commands are current. |
+| Test evidence | **#1579** — the live-smoke assertion now specifically checks truncation; this release PR does not claim a live BigQuery run or Gemini verification. |
 
-The release remains subject to the existing live-service evidence caveats. The
-items above are not a CHANGELOG entry and do not change the current package
-version.
+The release remains subject to the existing live-service evidence caveats. BigQuery
+was not run for this release work, and Gemini remains unverified. No live-service
+claim is implied by the feature or test entries above.
 
 ## v1.6.0 — Review AI output before sending (planned)
 
