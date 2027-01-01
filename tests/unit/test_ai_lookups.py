@@ -760,3 +760,12 @@ def test_lookup_values_change_fingerprint_but_no_lookup_fingerprint_stays_compat
         with_lookup, request, lookup_values={"segment": {"tier": "silver"}}
     )
     assert first != second
+
+
+def test_lookup_query_comment_prefixes_are_checked_in_linear_time() -> None:
+    from drt.config.ai import _validate_ai_lookup_query
+
+    assert _validate_ai_lookup_query("-- a\n/* b */ SELECT 1") == "-- a\n/* b */ SELECT 1"
+    for query in ("/*" + "*//*" * 5000, "--" * 5000, "/* unterminated SELECT 1"):
+        with pytest.raises(ValueError):
+            _validate_ai_lookup_query(query)

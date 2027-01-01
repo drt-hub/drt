@@ -69,6 +69,18 @@ _AI_LOOKUP_MUTATING_SQL_RE = re.compile(
 )
 
 
+def _strip_leading_sql_comments(query: str) -> str:
+    """Drop leading ``--`` and ``/* */`` comments in linear time."""
+    rest = query.lstrip()
+    while rest.startswith(("--", "/*")):
+        end_marker = "\n" if rest.startswith("--") else "*/"
+        end = rest.find(end_marker, 2)
+        if end < 0:
+            return ""
+        rest = rest[end + len(end_marker) :].lstrip()
+    return rest
+
+
 def _validate_ai_lookup_query(value: str) -> str:
     """Allow one static, read-only SELECT statement for A1."""
     query = value.strip()
@@ -83,7 +95,7 @@ def _validate_ai_lookup_query(value: str) -> str:
     without_trailing_semicolon = query[:-1].rstrip() if query.endswith(";") else query
     if ";" in without_trailing_semicolon:
         raise ValueError("sync.ai.lookups query must contain exactly one SQL statement.")
-    first_keyword = re.match(r"^(?:/\*.*?\*/\s*|--[^\n]*\s*)*(SELECT|WITH)\b", query, re.I | re.S)
+    first_keyword = re.match(r"(SELECT|WITH)\b", _strip_leading_sql_comments(query), re.I)
     if first_keyword is None:
         raise ValueError("sync.ai.lookups query must be a read-only SELECT or WITH query.")
     if _AI_LOOKUP_MUTATING_SQL_RE.search(query):
