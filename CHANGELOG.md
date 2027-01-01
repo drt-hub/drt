@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Opt-in OTLP/HTTP protobuf export**: the OpenTelemetry exporter now supports
+  `http/protobuf` for traces and metrics through the standard global and
+  per-signal OTLP protocol, endpoint, and header environment variables, plus
+  `observability.otel.protocol`. gRPC remains the default; invalid protocols
+  and exporter failures retain the bounded no-op fallback, and header values
+  are never logged. Direct Langfuse ingestion is not live-verified.
+
 - **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
   now keeps its default no-spend behavior while `--generate-ai` explicitly
   generates validated `row.ai` output only when an age-encrypted exact-replay
