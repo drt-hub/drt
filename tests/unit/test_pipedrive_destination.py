@@ -910,3 +910,124 @@ def test_every_retry_attempt_spends_a_limiter_slot(
     assert result.success == 1
     assert attempts["n"] == 2
     assert seen["search"].acquired == 2  # the failed attempt and the retry
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "term", "path"),
+    [
+        ("organization", "name", "Acme Inc", "organizations"),
+        ("deal", "title", "Renewal 2027", "deals"),
+    ],
+)
+def test_organizations_and_deals_search_then_create_with_documented_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    term: str,
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        assert request.method == "POST"
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    record: dict[str, Any]
+    if object_type == "organization":
+        record = {
+            "name": term,
+            "owner_id": 3,
+            "website": "https://acme.example",
+            "custom_hash": "gold",
+        }
+    else:
+        record = {
+            "title": term,
+            "org_id": 8,
+            "stage_id": 4,
+            "value": 1200,
+            "currency": "USD",
+            "custom_hash": "gold",
+        }
+    config = _config(
+        base_url="https://fault.test/api/v2", object=object_type, match_field=match_field
+    )
+
+    result = PipedriveDestination().load([record], config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert [request.url.path for request in requests] == [
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+    ]
+    assert requests[0].url.params["fields"] == match_field
+    assert requests[0].url.params["exact_match"] == "true"
+    payload = json.loads(requests[1].content)
+    assert payload[match_field] == term
+    assert payload["custom_fields"] == {"custom_hash": "gold"}
+
+
+def test_deal_update_is_addressed_and_does_not_send_the_match_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(42), request=request)
+        return httpx.Response(200, json={"success": True, "data": {"id": 42}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{"title": "Renewal 2027", "status": "won", "value": 900}],
+        _config(
+            base_url="https://fault.test/api/v2", object="deal", match_field="title"
+        ),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert requests[1].method == "PATCH"
+    assert requests[1].url.path == "/api/v2/deals/42"
+    assert json.loads(requests[1].content) == {"status": "won", "value": 900}
+
+
+def test_organization_ambiguous_create_reconciles_without_a_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    searches = 0
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        requests.append(request)
+        if request.method == "GET":
+            searches += 1
+            return httpx.Response(
+                200,
+                json=_search_result() if searches == 1 else _search_result(22),
+                request=request,
+            )
+        if request.method == "POST":
+            return httpx.Response(503, json={"error": "temporary"}, request=request)
+        return httpx.Response(200, json={"success": True, "data": {"id": 22}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{"name": "Secret Organization", "website": "https://example.test"}],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object="organization",
+            match_field="name",
+        ),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert [request.method for request in requests] == ["GET", "POST", "GET", "PATCH"]
+    assert all("Secret Organization" not in error.error_message for error in result.row_errors)

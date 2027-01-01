@@ -25,9 +25,29 @@ def test_requires_a_token_source() -> None:
         PipedriveDestinationConfig(type="pipedrive", api_token=None, api_token_env=None)
 
 
-def test_only_person_is_supported_for_now() -> None:
-    with pytest.raises(ValidationError):
-        PipedriveDestinationConfig(type="pipedrive", object="deal")
+@pytest.mark.parametrize(
+    ("object_type", "match_field"),
+    [("person", "email"), ("organization", "name"), ("deal", "title")],
+)
+def test_supported_objects_and_match_fields(object_type: str, match_field: str) -> None:
+    config = PipedriveDestinationConfig(
+        type="pipedrive", object=object_type, match_field=match_field
+    )
+    assert config.object == object_type
+    assert config.match_field == match_field
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field"),
+    [("person", "title"), ("organization", "email"), ("deal", "name")],
+)
+def test_unsupported_object_match_fields_are_rejected(
+    object_type: str, match_field: str
+) -> None:
+    with pytest.raises(ValidationError, match="not supported"):
+        PipedriveDestinationConfig(
+            type="pipedrive", object=object_type, match_field=match_field
+        )
 
 
 def test_parses_from_a_sync_dict() -> None:

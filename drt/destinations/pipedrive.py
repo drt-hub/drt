@@ -1,8 +1,9 @@
 """Pipedrive destination: search by match_field, then create or update (#1183).
 
 Pipedrive has no native upsert, so each record is looked up first
-(``GET /persons/search`` with ``exact_match``) and then PATCHed when found or
-POSTed when not found. Only ``object: person`` is supported for now.
+(``GET /<object>/search`` with ``exact_match``) and then PATCHed when found or
+POSTed when not found. Persons retain their original mapping and retry behavior;
+organizations and deals use only documented v2 fields.
 
 Row -> payload mapping (columns arrive already renamed by ``sync.field_mappings``):
 - ``name``, ``owner_id``, ``org_id``, ``visible_to``, ``label_ids`` pass through;
@@ -63,6 +64,48 @@ _ERROR_MESSAGE_MAX_LENGTH = 500
 
 _PASSTHROUGH_KEYS = frozenset({"name", "owner_id", "org_id", "visible_to", "label_ids"})
 _CONTACT_KEYS = {"email": "emails", "emails": "emails", "phone": "phones", "phones": "phones"}
+_OBJECT_PATHS = {"person": "persons", "organization": "organizations", "deal": "deals"}
+_OBJECT_LABELS = {"person": "person", "organization": "organization", "deal": "deal"}
+_ORGANIZATION_KEYS = frozenset(
+    {
+        "name",
+        "owner_id",
+        "visible_to",
+        "label_ids",
+        "address",
+        "website",
+        "linkedin",
+        "industry",
+        "annual_revenue",
+        "employee_count",
+    }
+)
+_DEAL_KEYS = frozenset(
+    {
+        "title",
+        "owner_id",
+        "person_id",
+        "org_id",
+        "pipeline_id",
+        "stage_id",
+        "value",
+        "currency",
+        "is_archived",
+        "archive_time",
+        "status",
+        "probability",
+        "lost_reason",
+        "visible_to",
+        "close_time",
+        "won_time",
+        "lost_time",
+        "expected_close_date",
+        "label_ids",
+        "channel",
+        "channel_id",
+        "origin_id",
+    }
+)
 logger = logging.getLogger(__name__)
 
 
@@ -186,11 +229,12 @@ class _PipedriveApi:
 
         return with_retry(send, self._retry)
 
-    def search(self, term: str, field: str) -> list[int]:
-        """Ids of persons whose ``field`` exactly equals ``term`` (at most two are fetched)."""
+    def search(self, term: str, field: str, object_type: str = "person") -> list[int]:
+        """Ids whose documented search field exactly equals ``term``."""
+        path = _OBJECT_PATHS[object_type]
         response = self._request(
             "GET",
-            "/persons/search",
+            f"/{path}/search",
             limiter=self._search_limiter,
             params={"term": term, "fields": field, "exact_match": "true", "limit": 2},
         )
@@ -217,13 +261,16 @@ class _PipedriveApi:
         match_term: str,
         match_field: str,
         retry_creates: bool,
+        object_type: str = "person",
     ) -> _CreateOutcome:
         """Create once, reconciling an ambiguous response before any replay."""
+        path = _OBJECT_PATHS[object_type]
+        label = _OBJECT_LABELS[object_type]
 
         def send() -> _CreateOutcome:
             self._limiter.acquire()
             response = self._client.request(
-                "POST", f"{self._base_url}/persons", headers=self._headers, json=payload
+                "POST", f"{self._base_url}/{path}", headers=self._headers, json=payload
             )
             response.raise_for_status()
             body = response.json()
@@ -235,32 +282,48 @@ class _PipedriveApi:
             )
 
         def reconcile(error: Exception, attempt: int) -> _CreateOutcome | RetryDirective:
-            matches = self.search(match_term, match_field)
+            matches = self.search(match_term, match_field, object_type)
             if len(matches) > 1:
+                if object_type == "person":
+                    raise ValueError(
+                        f"Pipedrive: create delivery is unknown and reconciliation found "
+                        f"multiple persons for {match_field}; matching person ids: {matches}. "
+                        "Refusing to guess or create another person."
+                    ) from error
                 raise ValueError(
                     f"Pipedrive: create delivery is unknown and reconciliation found "
-                    f"multiple persons for {match_field}; matching person ids: {matches}. "
-                    "Refusing to guess or create another person."
+                    f"multiple {label}s; matching {label} ids: {matches}. Refusing to "
+                    f"guess or create another {label}."
                 ) from error
             if matches:
                 return _CreateOutcome(person_id=matches[0], reconciled=True)
             if retry_creates and attempt < self._retry.max_attempts:
                 logger.warning(
-                    "Pipedrive retry_creates=true: retrying delivery-unknown POST /persons "
-                    "after reconciliation found no match (attempt %d/%d); duplicate person risk.",
+                    "Pipedrive retry_creates=true: retrying delivery-unknown POST /%s "
+                    "after reconciliation found no match (attempt %d/%d); duplicate %s risk.",
+                    path,
                     attempt,
                     self._retry.max_attempts,
+                    label,
                 )
                 return RetryDirective.RETRY
-            raise DeliveryUnknownError(
-                "Pipedrive create delivery is unknown: the request may have committed, but "
-                f"an exact reconciliation search by {match_field} found no person. Search "
-                "indexes may lag, so drt refused a second POST. Verify Pipedrive before "
-                "manual replay; destination.retry_creates: true restores blind retries "
-                "with duplicate risk.",
-                cause=error,
-                attempt=attempt,
-            ) from error
+            if object_type == "person":
+                message = (
+                    "Pipedrive create delivery is unknown: the request may have committed, but "
+                    f"an exact reconciliation search by {match_field} found no person. Search "
+                    "indexes may lag, so drt refused a second POST. Verify Pipedrive before "
+                    "manual replay; destination.retry_creates: true restores blind retries "
+                    "with duplicate risk."
+                )
+            else:
+                message = (
+                    "Pipedrive create delivery is unknown: the request may have committed, but "
+                    f"an exact reconciliation search by {match_field} found no {label}. Search "
+                    "indexes may lag, so drt refused a second POST. Verify Pipedrive before "
+                    "manual replay; destination.retry_creates: true restores blind retries "
+                    f"with duplicate-{label} risk."
+                )
+            raise DeliveryUnknownError(message, cause=error, attempt=attempt) from error
 
         return with_retry(
             send,
@@ -269,8 +332,9 @@ class _PipedriveApi:
             on_delivery_unknown=reconcile,
         )
 
-    def update(self, person_id: int, payload: dict[str, Any]) -> None:
-        self._request("PATCH", f"/persons/{person_id}", json=payload)
+    def update(self, entity_id: int, payload: dict[str, Any], object_type: str = "person") -> None:
+        path = _OBJECT_PATHS[object_type]
+        self._request("PATCH", f"/{path}/{entity_id}", json=payload)
 
 
 class PipedriveDestination:
@@ -282,7 +346,7 @@ class PipedriveDestination:
         # token, and reset_write_state clears it): the engine calls load() once per batch, and
         # Pipedrive's search index may not show a person created in an earlier batch yet.
         # None means "created in this sync, but the response had no id".
-        self._known_ids: dict[tuple[str, str], dict[str, int | None]] = {}
+        self._known_ids: dict[tuple[str, str, str], dict[str, int | None]] = {}
 
     def load(
         self,
@@ -303,7 +367,9 @@ class PipedriveDestination:
 
         result = SyncResult()
         base_url = (config.base_url or _PIPEDRIVE_API).rstrip("/")
-        known_ids = self._known_ids.setdefault((base_url, config.match_field), {})
+        known_ids = self._known_ids.setdefault(
+            (base_url, config.object, config.match_field), {}
+        )
         with httpx.Client(timeout=30.0) as client:
             api = _PipedriveApi(
                 client,
@@ -370,6 +436,12 @@ class PipedriveDestination:
         known_ids: dict[str, int | None],
         result: SyncResult,
     ) -> None:
+        if config.object != "person":
+            PipedriveDestination._load_non_person(
+                api, config, policy, record, known_ids, result
+            )
+            return
+
         term = _match_value(record.get(config.match_field))
         if not term:
             raise ValueError(
@@ -430,6 +502,103 @@ class PipedriveDestination:
             api.update(person_id, payload)
         result.success += 1
 
+    @staticmethod
+    def _load_non_person(
+        api: _PipedriveApi,
+        config: PipedriveDestinationConfig,
+        policy: str,
+        record: dict[str, Any],
+        known_ids: dict[str, int | None],
+        result: SyncResult,
+    ) -> None:
+        """Load organizations and deals using their documented entity fields."""
+        term = _match_value(record.get(config.match_field))
+        label = _OBJECT_LABELS[config.object]
+        if not term:
+            raise ValueError(
+                f"Pipedrive: record has no value for match_field {config.match_field!r}."
+            )
+        cache_key = term.casefold()
+        entity_id = known_ids.get(cache_key)
+        if cache_key not in known_ids:
+            matches = api.search(term, config.match_field, config.object)
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Pipedrive: more than one {label} matches {config.match_field}; "
+                    f"matching {label} ids: {matches}. Refusing to guess which one to update."
+                )
+            if matches:
+                entity_id = matches[0]
+                known_ids[cache_key] = entity_id
+        elif entity_id is None:
+            raise ValueError(
+                f"Pipedrive: an earlier row in this sync created this {label} but the "
+                "response had no id; not writing, to avoid creating a duplicate."
+            )
+
+        if entity_id is None:
+            if policy == "update_only":
+                result.skipped += 1
+                result.skipped_no_match += 1
+                return
+            payload = _build_non_person_payload(record, config.object, creating=True)
+            outcome = api.create(
+                payload,
+                match_term=term,
+                match_field=config.match_field,
+                retry_creates=config.retry_creates,
+                object_type=config.object,
+            )
+            known_ids[cache_key] = outcome.person_id
+            if outcome.reconciled and outcome.person_id is not None and policy != "create_only":
+                update_payload = _build_non_person_payload(
+                    record, config.object, creating=False, skip_field=config.match_field
+                )
+                if update_payload:
+                    api.update(outcome.person_id, update_payload, config.object)
+        else:
+            if policy == "create_only":
+                result.skipped += 1
+                result.skipped_no_match += 1
+                return
+            payload = _build_non_person_payload(
+                record, config.object, creating=False, skip_field=config.match_field
+            )
+            if not payload:
+                result.skipped += 1
+                return
+            api.update(entity_id, payload, config.object)
+        result.success += 1
+
     def supported_match_policies(self) -> frozenset[str]:
         """Search-first design: all three ``match_policy`` values are natural (#757)."""
         return frozenset({"upsert", "update_only", "create_only"})
+
+
+def _build_non_person_payload(
+    record: dict[str, Any],
+    object_type: str,
+    *,
+    creating: bool,
+    skip_field: str | None = None,
+) -> dict[str, Any]:
+    """Map documented organization/deal fields; put the rest in custom_fields."""
+    standard = _ORGANIZATION_KEYS if object_type == "organization" else _DEAL_KEYS
+    payload: dict[str, Any] = {}
+    custom_fields: dict[str, Any] = {}
+    for key, value in record.items():
+        if key == skip_field:
+            continue
+        if key in standard:
+            payload[key] = value
+        else:
+            custom_fields[key] = value
+    if custom_fields:
+        payload["custom_fields"] = custom_fields
+    required = "name" if object_type == "organization" else "title"
+    if creating and not payload.get(required):
+        raise ValueError(
+            f"Pipedrive: {required!r} is required to create a {_OBJECT_LABELS[object_type]}; "
+            f"map a column to {required}."
+        )
+    return payload

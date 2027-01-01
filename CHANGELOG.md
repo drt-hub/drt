@@ -187,6 +187,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
 
+- **Pipedrive organizations and deals** ([#1183](https://github.com/drt-hub/drt/issues/1183)): extends the existing Pipedrive destination with keyed search-then-create/update for `object: organization` (`match_field: name`) and `object: deal` (`match_field: title`). Uses the documented v2 exact-search, create and update endpoints, the existing per-sync key cache, ambiguous-create reconciliation and `retry_creates` safety gate, with PII-safe connector errors. Unsupported object/match-field combinations fail config validation. Persons and their request mappings/fingerprints are unchanged; coverage uses fake HTTP clients only, with no live calls.
+
 - **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
   `destination.mode: insert` for `sync.mode: full` and `incremental`
   using quoted, parameterized batches with explicit transactions, rollback,
