@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **DuckDB ENUM upsert keys**: exact plan and dry-run diff read-back now accepts
+  `ENUM` columns as `upsert_key` values when source strings match the target's
+  declared labels. Invalid labels remain row errors; JSON and nested types
+  remain unavailable for keyed read-back.
+
 - **Opt-in OTLP/HTTP protobuf export**: the OpenTelemetry exporter now supports
   `http/protobuf` for traces and metrics through the standard global and
   per-signal OTLP protocol, endpoint, and header environment variables, plus

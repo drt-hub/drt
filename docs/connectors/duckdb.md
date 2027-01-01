@@ -162,7 +162,7 @@ rules before this type-fidelity check.
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
 | `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; usable as an `upsert_key` only when the target table has DuckDB's default binary collation |
-| `str` | `ENUM` | `str` | Exact only when the value is one of the labels declared by the target type; other strings are row errors |
+| `str` | `ENUM` | `str` | Exact, including as an `upsert_key`, when the value is one of the labels declared by the target type; other strings are row errors |
 | `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
 | `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
 | `dict` | DuckDB `STRUCT` or `MAP` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
@@ -230,7 +230,7 @@ any declared type, including unsupported types, and all-`NULL` source columns
 may still be compared because no value can be altered.
 
 `upsert_key` read-back accepts exact integer, DECIMAL, BOOLEAN, DATE, TIME,
-UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. VARCHAR keys are accepted
+UUID, BLOB, ENUM, naive TIMESTAMP, and TIMESTAMPTZ columns. VARCHAR keys are accepted
 only when the target table has no explicit collation and the read connection's
 default collation is DuckDB's binary default. A table with any explicit
 `COLLATE` clause is conservatively unavailable because DuckDB's catalog does not
