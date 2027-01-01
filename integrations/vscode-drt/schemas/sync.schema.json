@@ -259,6 +259,60 @@
           ],
           "default": null
         },
+        "group_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group By"
+        },
+        "max_groups": {
+          "default": 100,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Groups",
+          "type": "integer"
+        },
+        "max_rows_per_group": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Rows Per Group",
+          "type": "integer"
+        },
+        "max_group_input_bytes": {
+          "default": 262144,
+          "exclusiveMinimum": 0,
+          "title": "Max Group Input Bytes",
+          "type": "integer"
+        },
+        "max_total_output_tokens": {
+          "default": 25600,
+          "exclusiveMinimum": 0,
+          "title": "Max Total Output Tokens",
+          "type": "integer"
+        },
+        "group_summary_delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiGroupSummaryDeliveryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "max_rows": {
           "default": 1000,
           "exclusiveMinimum": 0,
@@ -519,6 +573,29 @@
         "equals"
       ],
       "title": "AiDeliverIfConfig",
+      "type": "object"
+    },
+    "AiGroupSummaryDeliveryConfig": {
+      "additionalProperties": false,
+      "description": "The only delivery target supported by the first group-summary slice.",
+      "properties": {
+        "type": {
+          "const": "run_artifact",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "AiGroupSummaryDeliveryConfig",
       "type": "object"
     },
     "AiLookupConfig": {
