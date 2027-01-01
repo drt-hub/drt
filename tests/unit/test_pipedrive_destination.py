@@ -415,6 +415,51 @@ def test_repeated_match_value_in_one_batch_is_searched_only_once(
 
 
 @pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_delivery_unknown_key_blocks_a_later_duplicate_without_researching(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        if request.method == "POST":
+            raise httpx.ReadError("response dropped after remote commit", request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(on_error="skip"),
+    )
+
+    assert (result.success, result.failed) == (0, 2)
+    assert "unknown delivery" in result.row_errors[1].error_message
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+    ]
+
+
+@pytest.mark.parametrize(
     ("on_error", "expected_failed", "expected_calls"),
     [("skip", 2, 6), ("fail", 1, 3)],
 )

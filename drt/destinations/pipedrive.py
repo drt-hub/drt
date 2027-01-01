@@ -22,7 +22,9 @@ The token is sent in the ``x-api-token`` header, never in the URL, so it cannot 
 request logs. Each row spends about 20 API tokens on the search plus 5 on the write.
 Match values are remembered for the whole sync (the destination instance keeps them until
 the engine calls ``reset_write_state``): a later row with the same key, even in a later
-batch, updates the person found or created earlier instead of creating a duplicate.
+batch, updates the person found or created earlier instead of creating a duplicate. A key
+whose create ended delivery-unknown is also remembered and fails closed without another
+search or create.
 """
 
 from __future__ import annotations
@@ -107,6 +109,7 @@ _DEAL_KEYS = frozenset(
         "origin_id",
     }
 )
+_PipedriveScope = tuple[str, str, str, str]
 logger = logging.getLogger(__name__)
 
 
@@ -346,8 +349,10 @@ class PipedriveDestination:
         # Lives on the instance, i.e. for the whole sync (one instance serves one sync with one
         # token, and reset_write_state clears it): the engine calls load() once per batch, and
         # Pipedrive's search index may not show a person created in an earlier batch yet.
-        # None means "created in this sync, but the response had no id".
-        self._known_ids: dict[tuple[str, str, str, str], dict[str, int | None]] = {}
+        # None means "created in this sync, but the response had no id"; the parallel
+        # delivery-unknown cache blocks another search/create for an ambiguous key.
+        self._known_ids: dict[_PipedriveScope, dict[str, int | None]] = {}
+        self._delivery_unknown_keys: dict[_PipedriveScope, set[str]] = {}
 
     def load(
         self,
@@ -369,9 +374,9 @@ class PipedriveDestination:
         result = SyncResult()
         base_url = (config.base_url or _PIPEDRIVE_API).rstrip("/")
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        known_ids = self._known_ids.setdefault(
-            (base_url, config.object, config.match_field, token_hash), {}
-        )
+        scope = (base_url, config.object, config.match_field, token_hash)
+        known_ids = self._known_ids.setdefault(scope, {})
+        delivery_unknown_keys = self._delivery_unknown_keys.setdefault(scope, set())
         with httpx.Client(timeout=30.0) as client:
             api = _PipedriveApi(
                 client,
@@ -393,7 +398,13 @@ class PipedriveDestination:
             for index, record in enumerate(records):
                 try:
                     self._load_one(
-                        api, config, sync_options.match_policy, record, known_ids, result
+                        api,
+                        config,
+                        sync_options.match_policy,
+                        record,
+                        known_ids,
+                        delivery_unknown_keys,
+                        result,
                     )
                 except DeliveryUnknownError as exc:
                     record_row_error(
@@ -428,6 +439,7 @@ class PipedriveDestination:
     ) -> None:
         """The engine calls this after every run, including raised exits."""
         self._known_ids.clear()
+        self._delivery_unknown_keys.clear()
 
     @staticmethod
     def _load_one(
@@ -436,10 +448,13 @@ class PipedriveDestination:
         policy: str,
         record: dict[str, Any],
         known_ids: dict[str, int | None],
+        delivery_unknown_keys: set[str],
         result: SyncResult,
     ) -> None:
         if config.object != "person":
-            PipedriveDestination._load_non_person(api, config, policy, record, known_ids, result)
+            PipedriveDestination._load_non_person(
+                api, config, policy, record, known_ids, delivery_unknown_keys, result
+            )
             return
 
         term = _match_value(record.get(config.match_field))
@@ -448,6 +463,11 @@ class PipedriveDestination:
                 f"Pipedrive: record has no value for match_field {config.match_field!r}."
             )
         cache_key = term.casefold()
+        if cache_key in delivery_unknown_keys:
+            raise ValueError(
+                "Pipedrive: an earlier create for this person has unknown delivery; "
+                "not searching or creating again. Reset the destination before retrying."
+            )
 
         person_id: int | None = None
         if cache_key in known_ids:
@@ -474,12 +494,16 @@ class PipedriveDestination:
                 result.skipped_no_match += 1
                 return
             create_record = {**record, config.match_field: term}
-            create_outcome = api.create(
-                _build_payload(create_record, creating=True),
-                match_term=term,
-                match_field=config.match_field,
-                retry_creates=config.retry_creates,
-            )
+            try:
+                create_outcome = api.create(
+                    _build_payload(create_record, creating=True),
+                    match_term=term,
+                    match_field=config.match_field,
+                    retry_creates=config.retry_creates,
+                )
+            except DeliveryUnknownError:
+                delivery_unknown_keys.add(cache_key)
+                raise
             # Cache only after the create response or a reconciliation search returned.
             known_ids[cache_key] = create_outcome.person_id
             if (
@@ -509,6 +533,7 @@ class PipedriveDestination:
         policy: str,
         record: dict[str, Any],
         known_ids: dict[str, int | None],
+        delivery_unknown_keys: set[str],
         result: SyncResult,
     ) -> None:
         """Load organizations and deals using their documented entity fields."""
@@ -519,6 +544,11 @@ class PipedriveDestination:
                 f"Pipedrive: record has no value for match_field {config.match_field!r}."
             )
         cache_key = term.casefold()
+        if cache_key in delivery_unknown_keys:
+            raise ValueError(
+                f"Pipedrive: an earlier create for this {label} has unknown delivery; "
+                "not searching or creating again. Reset the destination before retrying."
+            )
         entity_id = known_ids.get(cache_key)
         if cache_key not in known_ids:
             matches = api.search(term, config.match_field, config.object)
@@ -543,13 +573,17 @@ class PipedriveDestination:
                 return
             create_record = {**record, config.match_field: term}
             payload = _build_non_person_payload(create_record, config.object, creating=True)
-            outcome = api.create(
-                payload,
-                match_term=term,
-                match_field=config.match_field,
-                retry_creates=config.retry_creates,
-                object_type=config.object,
-            )
+            try:
+                outcome = api.create(
+                    payload,
+                    match_term=term,
+                    match_field=config.match_field,
+                    retry_creates=config.retry_creates,
+                    object_type=config.object,
+                )
+            except DeliveryUnknownError:
+                delivery_unknown_keys.add(cache_key)
+                raise
             known_ids[cache_key] = outcome.person_id
             if outcome.reconciled and outcome.person_id is not None and policy != "create_only":
                 update_payload = _build_non_person_payload(
