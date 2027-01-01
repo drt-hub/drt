@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
-from jinja2 import BaseLoader, Environment, StrictUndefined, Template
+from jinja2 import BaseLoader, Environment, StrictUndefined, Template, select_autoescape
 
 from drt.config.credentials import resolve_env
 from drt.config.models import DestinationConfig, RedisDestinationConfig, SyncOptions
@@ -206,8 +206,11 @@ def _replace_null_key_values(value: Any, name: str) -> Any:
     return value
 
 
+# A Redis key, not HTML: escaping would corrupt it. select_autoescape (not a bare
+# default) keeps CodeQL's py/jinja2/autoescape-false rule quiet, as in config/hooks.py.
 _KEY_TEMPLATE_ENV = Environment(
     loader=BaseLoader(),
+    autoescape=select_autoescape(default_for_string=False, default=False),
     undefined=StrictUndefined,
     finalize=_reject_null_key_value,
 )
