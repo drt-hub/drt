@@ -1344,3 +1344,9 @@ printing output values. An operator who accepts that incomplete review must
 pass `--accept-partial-review`; the flag is invalid without `--exact` and on a
 non-AI plan. MCP does not expose exact replay or payload decryption, so its
 `drt_apply` path cannot bypass this check.
+
+The review lists and counts only the rows the plan marks as changed. Exact
+apply replays the whole snapshot, so rows the plan found unchanged are sent
+again with the values the destination already held when the plan was made. If
+one of them changes at the destination before apply, the drift check reports it;
+raising `--allow-drift-pct` lets the snapshot value overwrite that change.
