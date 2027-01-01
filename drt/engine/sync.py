@@ -277,7 +277,9 @@ def _outcome_aware_run_complete(
     contract_failed: bool,
 ) -> bool:
     """Return whether an outcome-aware destination may commit this run."""
-    return stream_consumed and not result.interrupted and not result.failed and not contract_failed
+    # Error metadata without a failed count still means delivery was not clean.
+    failed = bool(result.failed or result.errors or result.row_errors)
+    return stream_consumed and not result.interrupted and not failed and not contract_failed
 
 
 def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:

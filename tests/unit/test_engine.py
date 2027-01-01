@@ -3481,3 +3481,13 @@ def test_extract_limit_still_previews_a_replace_dry_run(tmp_path: Path) -> None:
 
     assert result.failed == 0
     assert dest.calls == []
+
+
+@pytest.mark.parametrize("field", ["errors", "row_errors"])
+def test_outcome_aware_commit_refuses_error_metadata_without_a_failed_count(field: str) -> None:
+    from drt.engine.sync import _outcome_aware_run_complete
+
+    result = SyncResult()
+    assert _outcome_aware_run_complete(result, stream_consumed=True, contract_failed=False)
+    getattr(result, field).append("boom")
+    assert not _outcome_aware_run_complete(result, stream_consumed=True, contract_failed=False)
