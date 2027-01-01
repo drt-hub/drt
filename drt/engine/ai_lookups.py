@@ -13,6 +13,7 @@ from typing import Any
 
 from drt.config.ai import AiLookupConfig
 from drt.config.profiles import ProfileConfigLike
+from drt.engine.masking import apply_mask
 from drt.sources.base import Source
 
 AiLookupMap = dict[str, tuple[AiLookupConfig, dict[tuple[str, ...], dict[str, Any]]]]
@@ -50,6 +51,7 @@ def load_ai_lookup_maps(
     source: Source,
     profile: ProfileConfigLike,
     *,
+    mask: dict[str, Any] | None = None,
     query_tags: dict[str, str] | None = None,
 ) -> AiLookupMap:
     """Execute each configured query once and build its bounded result index."""
@@ -76,7 +78,8 @@ def load_ai_lookup_maps(
                 key = _lookup_key(row[column] for column in lookup.match.values())
                 if key in result_map:
                     raise ValueError("duplicate match key")
-                result_map[key] = {column: row[column] for column in lookup.columns}
+                result_values = {column: row[column] for column in lookup.columns}
+                result_map[key] = apply_mask([result_values], mask)[0]
         except ValueError as exc:
             detail = str(exc)
             if detail.startswith("max_result_rows="):
@@ -121,7 +124,7 @@ def apply_ai_lookup_rows(
             if match is None and lookup.on_missing == "error":
                 raise ValueError(
                     f"sync.ai.lookups[{lookup.name!r}] has a missing match for a prepared row; "
-                    "no model call was made."
+                    "model calls may already have occurred for earlier rows."
                 )
             tools[name] = match
         enriched["ai"] = {"tools": tools}

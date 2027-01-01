@@ -246,6 +246,7 @@ def test_duckdb_lookup_runs_once_and_context_never_reaches_destination(tmp_path:
         },
         prompt="{{ row.id }} {{ row.ai.tools.segment.tier }}",
     )
+    sync.sync.mask = {"tier": "redact"}
 
     result = _run(sync, source, profile, destination, tmp_path, client)
 
@@ -253,8 +254,12 @@ def test_duckdb_lookup_runs_once_and_context_never_reaches_destination(tmp_path:
     assert sum("FROM segments" in query for query in source.queries) == 1
     assert client.generated == 2
     assert all("[drt lookup data" in request.prompt for request in client.requests)
-    assert client.requests[0].prompt.startswith("1 gold")
-    assert client.requests[1].prompt.startswith("2 silver")
+    assert client.requests[0].prompt.startswith("1 [REDACTED]")
+    assert client.requests[1].prompt.startswith("2 [REDACTED]")
+    assert all(
+        "gold" not in request.prompt and "silver" not in request.prompt
+        for request in client.requests
+    )
     assert all("tools" not in record.get("ai", {}) for record in destination.records)
 
 
@@ -276,10 +281,13 @@ def test_output_lookup_is_namespaced_and_allowlisted(tmp_path: Path) -> None:
         },
         prompt="{{ row.ai.tools.segment.tier }}",
     )
+    sync.sync.mask = {"tier": "hash"}
 
     _run(sync, DuckDBSource(), profile, destination, tmp_path, client)
 
-    assert destination.records[0]["ai"]["tools"] == {"segment": {"tier": "gold"}}
+    assert destination.records[0]["ai"]["tools"] == {
+        "segment": {"tier": "24d7f03d8dc3c3666969e6fa5bb1fac4736d3f1353c28307ed51b320f9dc42d3"}
+    }
 
 
 def test_duplicate_lookup_keys_fail_before_model_spend(tmp_path: Path) -> None:
@@ -471,9 +479,11 @@ def test_lookup_on_missing_error_stops_before_model_spend(tmp_path: Path) -> Non
         prompt="{{ row.id }}",
     )
 
-    with pytest.raises(ValueError, match="missing match"):
+    with pytest.raises(ValueError, match="missing match") as exc_info:
         _run(sync, DuckDBSource(), profile, _Destination(), tmp_path, client)
 
+    assert "no model call was made" not in str(exc_info.value)
+    assert "model calls may already have occurred" in str(exc_info.value)
     assert client.generated == 0
 
 
@@ -592,6 +602,7 @@ def test_preview_uses_real_duckdb_lookup_and_fake_model(tmp_path: Path) -> None:
         },
         prompt="{{ row.ai.tools.segment.tier }}",
     )
+    sync.sync.mask = {"tier": {"strategy": "truncate", "length": 2}}
 
     result = preview_ai(
         sync,
@@ -604,9 +615,7 @@ def test_preview_uses_real_duckdb_lookup_and_fake_model(tmp_path: Path) -> None:
 
     assert result.outputs == ({"label": "previewed"}, {"label": "previewed"})
     assert client.generated == 2
-    assert all(
-        "gold" in request.prompt or "silver" in request.prompt for request in client.requests
-    )
+    assert all("go" in request.prompt or "si" in request.prompt for request in client.requests)
 
 
 def test_run_rejects_batch_mode_lookup_before_source_or_model(tmp_path: Path) -> None:

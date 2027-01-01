@@ -224,10 +224,18 @@ A source whose rows omit a key entirely (rather than returning `null`) can be
 refused when the field only appears in later batches; return the key in every
 row, for example with an explicit column in the source query.
 
-`sync.mask` applies only to source-row values. It is not applied to values the
-model generates, including values copied into `output_columns`; configure the
-output schema and destination deliberately if generated values need different
+`sync.mask` applies to source-row values and to AI lookup result columns whose
+names match configured mask fields. It is not applied to values the model
+generates, including values copied into `output_columns`; configure the output
+schema and destination deliberately if generated values need different
 handling.
+
+AI preflight and execution read the source separately and do not retain a
+source snapshot between those phases. If source data changes after preflight,
+an `on_missing: error` lookup can therefore fail during execution after model
+calls for earlier rows have already happened. The error does not claim that the
+run made no model calls; use a stable source snapshot when that guarantee is
+required.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,

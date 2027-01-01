@@ -141,7 +141,11 @@ def preflight_ai_requests(
 
 
 def _prepare_ai_prompt_records(
-    records: list[dict[str, Any]], sync_options: Any, *, check_mask_fields: bool = True
+    records: list[dict[str, Any]],
+    sync_options: Any,
+    *,
+    check_mask_fields: bool = True,
+    lookup_result_columns: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     """Apply the pure row preparation that must precede AI prompt rendering."""
     record_batch = [dict(record) for record in records]
@@ -160,7 +164,11 @@ def _prepare_ai_prompt_records(
     record_batch = apply_field_mappings(record_batch, sync_options.field_mappings)
     _reject_reserved_ai_fields(record_batch)
     if check_mask_fields:
-        missing = _missing_mask_fields(record_batch, sync_options.mask)
+        missing = _missing_mask_fields(
+            record_batch,
+            sync_options.mask,
+            available_via_lookup=lookup_result_columns,
+        )
         if missing:
             raise ValueError(_ai_mask_field_error(missing))
     return apply_mask(record_batch, sync_options.mask), errors
@@ -286,6 +294,7 @@ def _post_transform_rows(
                 sync.sync.ai.lookups,
                 source,
                 profile,
+                mask=sync.sync.mask,
                 query_tags=None,
             )
 
@@ -330,7 +339,12 @@ def _post_transform_rows(
                 continue
 
         prepared_batch, _errors = _prepare_ai_prompt_records(
-            record_batch, sync.sync, check_mask_fields=not mask_fields_checked
+            record_batch,
+            sync.sync,
+            check_mask_fields=not mask_fields_checked,
+            lookup_result_columns={
+                column for lookup, _mapping in ai_lookup_maps.values() for column in lookup.columns
+            },
         )
         if not mask_fields_checked and prepared_batch:
             mask_fields_checked = True

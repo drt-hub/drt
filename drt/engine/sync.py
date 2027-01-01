@@ -533,12 +533,20 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
 
 
 def _missing_mask_fields(
-    record_batch: list[dict[str, Any]], mask: dict[str, Any] | None
+    record_batch: list[dict[str, Any]],
+    mask: dict[str, Any] | None,
+    *,
+    available_via_lookup: set[str] | None = None,
 ) -> list[str]:
     """Return configured mask fields absent from every row in a non-empty batch."""
     if not record_batch or not mask:
         return []
-    return [field for field in mask if not any(field in record for record in record_batch)]
+    lookup_fields = available_via_lookup or set()
+    return [
+        field
+        for field in mask
+        if field not in lookup_fields and not any(field in record for record in record_batch)
+    ]
 
 
 def _ai_mask_field_error(missing_fields: list[str]) -> str:
@@ -599,6 +607,9 @@ def _preflight_ai(
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     mask_fields_checked = False
+    lookup_result_columns = {
+        column for lookup, _mapping in (ai_lookup_maps or {}).values() for column in lookup.columns
+    }
     plan_payload_max_rows = sync.sync._plan_payload_max_rows
     plan_snapshot: list[dict[str, Any]] | None = [] if plan_payload_max_rows is not None else None
     for raw_batch in batch(records_iter, sync.sync.batch_size):
@@ -639,7 +650,11 @@ def _preflight_ai(
             reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
         )
         if not mask_fields_checked and record_batch:
-            missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+            missing_mask_fields = _missing_mask_fields(
+                record_batch,
+                sync.sync.mask,
+                available_via_lookup=lookup_result_columns,
+            )
             if missing_mask_fields:
                 raise ValueError(_ai_mask_field_error(missing_mask_fields))
             mask_fields_checked = True
@@ -4256,6 +4271,7 @@ def _run_sync_body(
                 ai_config.lookups,
                 source,
                 profile,
+                mask=sync.sync.mask,
                 query_tags=query_tags,
             )
 
@@ -4630,7 +4646,16 @@ def _run_sync_body(
                 )
 
             if not mask_fields_checked and record_batch:
-                missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+                lookup_result_columns = {
+                    column
+                    for lookup, _mapping in ai_lookup_maps.values()
+                    for column in lookup.columns
+                }
+                missing_mask_fields = _missing_mask_fields(
+                    record_batch,
+                    sync.sync.mask,
+                    available_via_lookup=lookup_result_columns,
+                )
                 if missing_mask_fields:
                     if ai_config is not None:
                         raise ValueError(_ai_mask_field_error(missing_mask_fields))
