@@ -509,9 +509,11 @@ pip install dagster-drt
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource
 
+
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],

@@ -81,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
 
+- **Opt-in OTLP/HTTP protobuf export**: the OpenTelemetry exporter now supports
+  `http/protobuf` for traces and metrics through the standard global and
+  per-signal OTLP protocol, endpoint, and header environment variables, plus
+  `observability.otel.protocol`. gRPC remains the default; invalid protocols
+  and exporter failures retain the bounded no-op fallback, and header values
+  are never logged. Direct Langfuse ingestion is not live-verified.
+
 - **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
   now keeps its default no-spend behavior while `--generate-ai` explicitly
   generates validated `row.ai` output only when an age-encrypted exact-replay
