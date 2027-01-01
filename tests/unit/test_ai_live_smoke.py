@@ -364,7 +364,7 @@ class _FakeOpenAI(BaseHTTPRequestHandler):
 
 
 def test_whole_smoke_passes_against_a_loopback_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pytest.importorskip("anthropic")
     pytest.importorskip("duckdb")
@@ -404,8 +404,23 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     report = json.loads((tmp_path / "ai_live_smoke_anthropic.json").read_text())
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
+    assert report["verification"] == "not fully verified"
+    assert report["inconclusive_checks"] == ["429 rate-limit behavior"]
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
+    captured = capsys.readouterr()
+    assert "Run not fully verified: 1 check(s) are INCONCLUSIVE." in captured.out
+    assert (
+        "- verification: **not fully verified**"
+        in (tmp_path / "ai_live_smoke_anthropic.md").read_text()
+    )
+    for sensitive in (
+        _FakeAnthropic.key,
+        ai_live_smoke.PROMPT_CANARY,
+        ai_live_smoke.OUTPUT_CANARY,
+        ai_live_smoke.REFUSAL_CANARY,
+    ):
+        assert sensitive not in captured.out + captured.err
     refusal = next(item for item in report["results"] if "refusal" in item["name"])
     assert "destination rows=0" in refusal["evidence"]
     assert "DLQ rows=1" in refusal["evidence"]
@@ -452,6 +467,8 @@ def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
     report = json.loads((tmp_path / "ai_live_smoke_openai.json").read_text())
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
+    assert report["verification"] == "not fully verified"
+    assert report["inconclusive_checks"] == ["429 rate-limit behavior"]
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
     truncation = next(item for item in report["results"] if "truncation" in item["name"])
@@ -488,6 +505,8 @@ def test_openai_smoke_accepts_the_output_limit_400_stop_reason(
     report = json.loads((tmp_path / "ai_live_smoke_openai.json").read_text())
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
+    assert report["verification"] == "not fully verified"
+    assert report["inconclusive_checks"] == ["429 rate-limit behavior"]
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
     truncation = next(item for item in report["results"] if "truncation" in item["name"])

@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
+
 - **ClickHouse `sync.match_policy: update_only`** ([#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.
 
 - **Pipedrive organizations and deals** ([#1183](https://github.com/drt-hub/drt/issues/1183)): extends the existing Pipedrive destination with keyed search-then-create/update for `object: organization` (`match_field: name`) and `object: deal` (`match_field: title`). Uses the documented v2 exact-search, create and update endpoints, the existing per-sync key cache, ambiguous-create reconciliation and `retry_creates` safety gate, with PII-safe connector errors. Unsupported object/match-field combinations fail config validation. Persons and their request mappings/fingerprints are unchanged; coverage uses fake HTTP clients only, with no live calls.

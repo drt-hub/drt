@@ -1104,12 +1104,16 @@ def _run_live(
             print(_diagnostics(observations, key=key), file=sys.stderr)
 
         tokens = _tokens(*observations)
+        inconclusive_checks = [check.name for check in checks if check.status == "INCONCLUSIVE"]
+        fully_verified = all(check.status == "PASS" for check in checks)
         report = {
             "schema_version": 1,
             "drt_version": drt_version,
             "provider": provider,
             "provider_implementation": _provider_version(provider),
             "model": model,
+            "verification": "fully verified" if fully_verified else "not fully verified",
+            "inconclusive_checks": inconclusive_checks,
             "tokens_used": {
                 "input_tokens_estimate": tokens,
                 "output_tokens": "not exported by drt run_results.json",
@@ -1148,6 +1152,7 @@ def _write_report(report_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]
         f"- provider: `{report['provider']}`",
         f"- implementation: `{report['provider_implementation']}`",
         f"- model: `{report['model']}`",
+        f"- verification: **{report['verification']}**",
         f"- input tokens (drt estimate): `{report['tokens_used']['input_tokens_estimate']}`",
         f"- output tokens: `{report['tokens_used']['output_tokens']}`",
         "",
@@ -1215,7 +1220,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     for check in all_checks:
         print(f"{check.status}: {check.name} — {check.evidence}")
     unproven = sum(check.status == "INCONCLUSIVE" for check in all_checks)
-    print(f"{unproven} check(s) INCONCLUSIVE: not verified by this run.")
+    failed = sum(check.status == "FAIL" for check in all_checks)
+    if unproven or failed:
+        details: list[str] = []
+        if unproven:
+            details.append(f"{unproven} check(s) are INCONCLUSIVE")
+        if failed:
+            details.append(f"{failed} check(s) FAILED")
+        print("Run not fully verified: " + "; ".join(details) + ".")
+    else:
+        print("Run fully verified: all checks passed.")
     print("Reports: " + ", ".join(f"{json} and {markdown}" for json, markdown in report_paths))
     return 1 if any(check.status == "FAIL" for check in all_checks) else 0
 
