@@ -27,6 +27,7 @@ batch, updates the person found or created earlier instead of creating a duplica
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -341,12 +342,12 @@ class PipedriveDestination:
     """Create or update Pipedrive persons, matched by an exact search."""
 
     def __init__(self) -> None:
-        # (base URL, match field) -> case-folded match value -> person id.
+        # (base URL, object, match field, token hash) -> case-folded match value -> entity id.
         # Lives on the instance, i.e. for the whole sync (one instance serves one sync with one
         # token, and reset_write_state clears it): the engine calls load() once per batch, and
         # Pipedrive's search index may not show a person created in an earlier batch yet.
         # None means "created in this sync, but the response had no id".
-        self._known_ids: dict[tuple[str, str, str], dict[str, int | None]] = {}
+        self._known_ids: dict[tuple[str, str, str, str], dict[str, int | None]] = {}
 
     def load(
         self,
@@ -367,7 +368,10 @@ class PipedriveDestination:
 
         result = SyncResult()
         base_url = (config.base_url or _PIPEDRIVE_API).rstrip("/")
-        known_ids = self._known_ids.setdefault((base_url, config.object, config.match_field), {})
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        known_ids = self._known_ids.setdefault(
+            (base_url, config.object, config.match_field, token_hash), {}
+        )
         with httpx.Client(timeout=30.0) as client:
             api = _PipedriveApi(
                 client,
@@ -537,7 +541,8 @@ class PipedriveDestination:
                 result.skipped += 1
                 result.skipped_no_match += 1
                 return
-            payload = _build_non_person_payload(record, config.object, creating=True)
+            create_record = {**record, config.match_field: term}
+            payload = _build_non_person_payload(create_record, config.object, creating=True)
             outcome = api.create(
                 payload,
                 match_term=term,

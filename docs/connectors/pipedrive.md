@@ -75,9 +75,11 @@ For every row, drt reads the value of the `match_field` column and searches the 
 
 drt never guesses which of several matching entities to update. Skipped rows are counted as `skipped`, and the ones skipped because of the policy are also counted in `skipped_no_match`. A row with an empty `match_field` value is a row error, and so is a search response that drt cannot read: it does not write in that case, because it could create a duplicate.
 
+The search-then-create sequence is not atomic. Concurrent runs can both search before either create is visible and then create duplicate entities; this applies to persons as well as organizations and deals. The per-sync memory described below only coordinates rows handled by the same destination instance.
+
 If the `match_field` column holds structured data (for example a list of emails, or `{"value": ..., "primary": true}` objects), drt reduces it to one trimmed value, the primary entry or else the first, and uses that same value for the search, the memory described below and the create. An empty result is a row error.
 
-Match values are remembered for the whole sync (case-insensitively). A later row with the same key, even in a later batch, updates the entity that was found or created earlier instead of searching again or creating a duplicate; this also covers Pipedrive's search index not yet showing an entity created moments ago. If Pipedrive ever answers a create without returning the new entity's id, a later row with the same key becomes a row error rather than risking a duplicate. The memory is scoped by endpoint and match field, holds one small entry per distinct match value in the run, and is cleared when the run ends.
+Match values are remembered for the whole sync (case-insensitively). A later row with the same key, even in a later batch, updates the entity that was found or created earlier instead of searching again or creating a duplicate; this also covers Pipedrive's search index not yet showing an entity created moments ago. If Pipedrive ever answers a create without returning the new entity's id, a later row with the same key becomes a row error rather than risking a duplicate. The memory is scoped by endpoint, match field, and a non-secret hash of the resolved token, holds one small entry per distinct match value in the run, and is cleared when the run ends.
 
 ## Mapping columns to Pipedrive fields
 

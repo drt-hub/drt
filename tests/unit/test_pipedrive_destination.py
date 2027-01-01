@@ -834,6 +834,65 @@ def test_known_people_are_scoped_by_match_field(
     ]
 
 
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path", "record"),
+    [
+        (
+            "person",
+            "email",
+            "persons",
+            {
+                "name": "Ada",
+                "email": " ada@example.com ",
+            },
+        ),
+        (
+            "organization",
+            "name",
+            "organizations",
+            {"name": " Acme Inc ", "website": "https://acme.example"},
+        ),
+        (
+            "deal",
+            "title",
+            "deals",
+            {"title": " Renewal 2027 ", "status": "open"},
+        ),
+    ],
+)
+def test_known_ids_are_scoped_by_resolved_token(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+    record: dict[str, Any],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    destination = PipedriveDestination()
+    base_url = "https://fault.test/api/v2"
+    config = _config(base_url=base_url, object=object_type, match_field=match_field)
+    destination.load([record], config, _options())
+    destination.load(
+        [record], config.model_copy(update={"api_token": "different-account-token"}), _options()
+    )
+
+    assert [request.method for request in requests] == ["GET", "POST", "GET", "POST"]
+    assert [request.url.path for request in requests] == [
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+    ]
+
+
 class _CountingLimiter:
     def __init__(self) -> None:
         self.acquired = 0
@@ -969,6 +1028,55 @@ def test_organizations_and_deals_search_then_create_with_documented_fields(
     payload = json.loads(requests[1].content)
     assert payload[match_field] == term
     assert payload["custom_fields"] == {"custom_hash": "gold"}
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path", "raw", "expected"),
+    [
+        (
+            "organization",
+            "name",
+            "organizations",
+            [{"value": " Acme Inc ", "primary": True}],
+            "Acme Inc",
+        ),
+        (
+            "organization",
+            "name",
+            "organizations",
+            {"value": " Acme Inc ", "primary": True},
+            "Acme Inc",
+        ),
+        ("deal", "title", "deals", [{"value": " Renewal 2027 ", "primary": True}], "Renewal 2027"),
+        ("deal", "title", "deals", {"value": " Renewal 2027 ", "primary": True}, "Renewal 2027"),
+    ],
+)
+def test_non_person_create_payload_uses_normalized_match_value(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+    raw: Any,
+    expected: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{match_field: raw}],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert requests[0].url.params["term"] == expected
+    assert json.loads(requests[1].content)[match_field] == expected
 
 
 def test_deal_update_is_addressed_and_does_not_send_the_match_field(
