@@ -79,6 +79,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
+  now keeps its default no-spend behavior while `--generate-ai` explicitly
+  generates validated `row.ai` output only when an age-encrypted exact-replay
+  sidecar is requested. Reviews render bounded `row.ai` values, exact apply
+  delivers the sealed reviewed rows without model calls, and non-exact apply
+  refuses generated-AI plans. Coverage uses the existing fake provider and
+  exact-replay sidecar; batch, narrative, live providers, MCP and new storage
+  backends remain out of scope.
+
 ## [1.5.1] - 2027-01-01
 
 - **CLI-only labelled AI prompt comparison** ([#1583](https://github.com/drt-hub/drt/pull/1583), issue [#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, aggregate `sync.ai.max_rows` call guard, aggregate input-token preflight, and output-token ceiling; all versions are preflighted before generation, examples are never truncated, example rows receive the same pure preparation and masking before rendering, and `--value-field` must be a non-null string output property (with an optional string-only enum). Results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.

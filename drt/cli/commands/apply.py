@@ -55,6 +55,14 @@ def apply(
         "--exact",
         help="Replay the plan's encrypted .payload rows instead of extracting the source.",
     ),
+    accept_partial_review: bool = typer.Option(
+        False,
+        "--accept-partial-review",
+        help=(
+            "Allow --exact to apply generated AI output when the review hid rows "
+            "or shortened values; the refusal reports both counts."
+        ),
+    ),
     keep_payload: bool = typer.Option(
         False,
         "--keep-payload",
@@ -107,6 +115,9 @@ def apply(
     if keep_payload and not exact:
         print_error("--keep-payload is only valid with --exact.")
         raise typer.Exit(1)
+    if accept_partial_review and not exact:
+        print_error("--accept-partial-review is only valid with --exact.")
+        raise typer.Exit(1)
     try:
         max_age_delta = parse_duration(max_age)
     except ValueError as e:
@@ -154,6 +165,7 @@ def apply(
                     plan_text,
                     payload_path_for(source_file),
                     max_age=max_age_delta,
+                    accept_partial_review=accept_partial_review,
                 )
                 if exact
                 else None
@@ -175,6 +187,7 @@ def apply(
                 notify=lambda message: typer.echo(message, err=True),
                 allow_hooks=allow_hooks,
                 exact_records=loaded_payload.records if loaded_payload is not None else None,
+                accept_partial_review=accept_partial_review,
             )
         except ApplyRefused as e:
             if isinstance(e, ApplyAborted):  # the person declined: not an error

@@ -1553,6 +1553,321 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
     assert client.generated == 0
 
 
+def _skip_destination_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests use a REST stand-in; the read-back probe has its own tests."""
+    monkeypatch.setattr("drt.engine.sync._probe_plan_destination", lambda *_: None)
+
+
+def test_ai_plan_generation_uses_fake_provider_and_captures_row_ai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync = _sync(**_ai(batch_size=1))
+    sync.sync._capture_plan_payload = True
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=client,
+        allow_ai_execution=True,
+        ai_entry_point="plan",
+        generate_ai=True,
+    )
+
+    assert client.generated == 1
+    assert result.diff is not None
+    assert getattr(result, "_plan_payload_records") == [
+        {"id": 1, "name": "Ada", "email": "ada@example.com", "ai": {"label": "safe"}}
+    ]
+
+
+def test_ai_plan_rejects_mapped_fill_empty_before_provider_call_with_duckdb(
+    tmp_path: Path,
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    from drt.destinations.duckdb import DuckDBDestination
+
+    database = tmp_path / "review-policy.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR, ai_label VARCHAR)"
+        )
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": str(database),
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "write_policy_overrides": {"ai_label": "fill_empty"},
+                "ai": _ai(output_columns={"label": "ai_label"}, include_ai=False),
+            },
+        }
+    )
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync.sync._capture_plan_payload = True
+
+    with pytest.raises(ValueError, match="ai_label"):
+        run_sync(
+            sync,
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+
+
+def test_ai_plan_rejects_missing_mapped_duckdb_column_before_provider_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    from drt.destinations.duckdb import DuckDBDestination
+    from drt.engine import diff as diff_module
+
+    database = tmp_path / "missing-output-column.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": str(database),
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {"ai": _ai(output_columns={"label": "ai_label"}, include_ai=False)},
+        }
+    )
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync.sync._capture_plan_payload = True
+    probed: list[dict[str, Any]] = []
+    real_compute_diff = diff_module.compute_diff
+
+    def capture_probe(records: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+        probed.extend(dict(record) for record in records)
+        return real_compute_diff(records, *args, **kwargs)
+
+    monkeypatch.setattr(diff_module, "compute_diff", capture_probe)
+
+    with pytest.raises(ValueError, match="No model call was made"):
+        run_sync(
+            sync,
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+    assert probed == [{"id": 1, "name": "Ada", "email": "ada@example.com", "ai_label": None}]
+
+
+def test_ai_plan_review_and_payload_capture_mapped_output_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.diff import DiffResult
+    from drt.engine.plan import build_plan, render_text
+
+    _skip_destination_probe(monkeypatch)
+    sync = _sync(**_ai(output_columns={"label": "ai_label"}, include_ai=False, batch_size=1))
+    sync.sync._capture_plan_payload = True
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+        ai_entry_point="plan",
+        generate_ai=True,
+    )
+
+    rows = getattr(result, "_plan_payload_records")
+    assert rows == [{"id": 1, "name": "Ada", "email": "ada@example.com", "ai_label": "safe"}]
+    plan = build_plan(
+        DiffResult(added=rows, total_source_rows=1, total_destination_rows=0),
+        sync_name=sync.name,
+        sync_mode=sync.sync.mode,
+        match_policy=sync.sync.match_policy,
+        destination="rest_api",
+        config_fingerprint="sha256:cfg",
+        environment_fingerprint="sha256:env",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+        ai_realtime={"status": "generated"},
+        ai_review_rows=rows,
+        ai_output_columns=sync.sync.ai.output_columns,
+    )
+    assert "ai_label" in render_text(plan)
+    assert "safe" in render_text(plan)
+
+
+def test_ai_plan_generation_guards_before_first_model_call(tmp_path: Path) -> None:
+    client = FakeAiClient(estimated_tokens=1)
+    sync = _sync(**_ai(batch_size=1, max_rows=1))
+    sync.sync._capture_plan_payload = True
+    with pytest.raises(ValueError, match="max_rows guard"):
+        run_sync(
+            sync,
+            _Source(
+                [
+                    {"id": 1, "name": "Ada", "email": "ada@example.com"},
+                    {"id": 2, "name": "Bob", "email": "bob@example.com"},
+                ]
+            ),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+    assert client.generated == 0
+
+
+def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
+    client = FakeAiClient(outcome=AiOutcome("invalid_output"))
+    sync = _sync(**_ai())
+    sync.sync._capture_plan_payload = True
+    with pytest.raises(ValueError, match="no partial AI output"):
+        run_sync(
+            sync,
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+    assert client.generated == 1
+
+
+@pytest.mark.parametrize(
+    ("overrides", "capture_plan_payload"),
+    [
+        ({"ai_entry_point": "run", "allow_ai_execution": True}, True),
+        ({"dry_run": False}, True),
+        ({"compute_diff": False}, True),
+        ({}, False),
+    ],
+    ids=["wrong-entry-point", "not-dry-run", "no-diff", "no-payload-capture"],
+)
+def test_ai_plan_generation_requires_all_planner_invariants_before_any_work(
+    tmp_path: Path,
+    overrides: dict[str, object],
+    capture_plan_payload: bool,
+) -> None:
+    source = _Source([{"id": 1, "name": "Ada"}])
+    destination = _Destination()
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync = _sync(**_ai(batch_size=1))
+    sync.sync._capture_plan_payload = capture_plan_payload
+    run_kwargs: dict[str, Any] = {
+        "dry_run": True,
+        "compute_diff": True,
+        "ai_client": client,
+        "allow_ai_execution": True,
+        "ai_entry_point": "plan",
+        "generate_ai": True,
+    }
+    run_kwargs.update(overrides)
+
+    with pytest.raises(ValueError, match="generate_ai requires"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            **run_kwargs,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+    assert destination.calls == []
+
+
+def test_ai_plan_generation_reuses_skip_unchanged_cache_without_model_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    sync.sync._capture_plan_payload = True
+    first = FakeAiClient(outcome=AiOutcome("success", output={"label": "cached"}))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=first,
+        allow_ai_execution=True,
+    )
+
+    planner = FakeAiClient(outcome=AiOutcome("refusal"))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=planner,
+        allow_ai_execution=True,
+        ai_entry_point="plan",
+        generate_ai=True,
+    )
+
+    assert planner.generated == 0
+    assert result.ai_rows_skipped_unchanged == 1
+    assert getattr(result, "_plan_payload_records")[0]["ai"] == {"label": "cached"}
+
+
 def test_ai_skip_unchanged_max_rows_guard_is_checked_for_uncached_rows(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", max_rows=1, prompt="{{ row.id }}"))
     with pytest.raises(ValueError, match="max_rows guard"):
