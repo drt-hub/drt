@@ -1,6 +1,8 @@
 # ADR 0033 — AI tools and group summaries
 
-- **Status:** Proposed (docs only; no implementation is authorized)
+- **Status:** Accepted (owner, 2027-01-01): staged path A1, then B1; A2 deferred.
+  The first A1 slice is limited to read-only warehouse/database queries; HTTP
+  and MCP resources need a later approval.
 - **Relates to:** [ADR 0028](0028-ai-enrichment-step.md) (row AI), [ADR 0032](0032-run-level-ai-narrative.md) (one narrative per run), [ADR 0014](0014-exact-replay-apply.md) (replay), and the PR #1545 proposal for reviewable AI generation in `drt plan`.
 
 ## What works today
