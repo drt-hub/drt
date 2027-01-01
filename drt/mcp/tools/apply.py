@@ -3,7 +3,9 @@
 Applies a plan that ``drt_plan`` stored, through the same guarded path as
 ``drt apply`` (``drt/cli/_apply_flow.py``). It cannot apply a plan it was not
 given by ``drt_plan`` on this project, nor one that drifted, was edited, is
-stale or was already applied.
+stale or was already applied. MCP deliberately has no exact-replay payload
+path, so generated-AI plans remain refused rather than gaining a way around
+the CLI's partial-review acknowledgment gate.
 """
 
 from __future__ import annotations

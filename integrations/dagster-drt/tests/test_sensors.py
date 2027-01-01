@@ -161,9 +161,7 @@ class TestCurrentSignal:
                 type="snowflake", account="acct", user="u", database="D", schema="S"
             )
 
-            signal = _current_signal(
-                tmp_path, watch_table="D.S.T", minimum_interval_seconds=60
-            )
+            signal = _current_signal(tmp_path, watch_table="D.S.T", minimum_interval_seconds=60)
 
         assert signal == "1723766400123456700"
         connector_mod.connect.assert_called_once()
@@ -191,15 +189,11 @@ class TestCurrentSignal:
                 type="snowflake", account="acct", user="u", database="D", schema="S"
             )
 
-            _current_signal(
-                tmp_path, watch_table="D.S.\"O'Brien\"", minimum_interval_seconds=60
-            )
+            _current_signal(tmp_path, watch_table='D.S."O\'Brien"', minimum_interval_seconds=60)
 
         cursor = connector_mod.connect.return_value.cursor.return_value
         executed_sql = cursor.execute.call_args[0][0]
-        assert executed_sql == (
-            "SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('D.S.\"O''Brien\"')"
-        )
+        assert executed_sql == ("SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('D.S.\"O''Brien\"')")
 
     def test_snowflake_requires_watch_table(self, tmp_path: Path) -> None:
         from dagster_drt.sensors import _current_signal
@@ -300,9 +294,7 @@ class TestCurrentSignal:
                 type="sqlserver", host="h", database="D", user="u"
             )
 
-            signal = _current_signal(
-                tmp_path, watch_table="dbo.T", minimum_interval_seconds=60
-            )
+            signal = _current_signal(tmp_path, watch_table="dbo.T", minimum_interval_seconds=60)
 
         assert signal == "42"
         pymssql_mod.connect.assert_called_once()
@@ -370,9 +362,7 @@ class TestCurrentSignal:
             )
 
             with pytest.raises(ValueError, match="CHANGE_TRACKING_MIN_VALID_VERSION"):
-                _current_signal(
-                    tmp_path, watch_table="dbo.T", minimum_interval_seconds=60
-                )
+                _current_signal(tmp_path, watch_table="dbo.T", minimum_interval_seconds=60)
 
     def test_sqlserver_null_signal_raises(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -396,9 +386,7 @@ class TestCurrentSignal:
             )
 
             with pytest.raises(ValueError, match="NULL"):
-                _current_signal(
-                    tmp_path, watch_table="dbo.T", minimum_interval_seconds=60
-                )
+                _current_signal(tmp_path, watch_table="dbo.T", minimum_interval_seconds=60)
 
 
 # ===================================================================
