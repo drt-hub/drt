@@ -35,6 +35,14 @@ Mutations rewrite affected parts and are expensive — mirror mode is
 appropriate for small/medium reference tables, not for high-volume
 fact tables.
 
+``sync.match_policy: update_only`` is also supported. It reads the existing
+keys and applies matching rows with synchronous ``ALTER TABLE ... UPDATE``
+mutations; rows without a target key are skipped. ``create_only`` remains
+rejected because ClickHouse has no atomic keyed insert/uniqueness primitive:
+``ReplacingMergeTree`` resolves duplicate keys only during eventual merges,
+so an insert-only filter cannot guarantee that an existing logical row stays
+untouched.
+
 Requires: pip install drt-core[clickhouse]
 
 Example sync YAML:
@@ -130,6 +138,10 @@ class ClickHouseDestination:
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
         return frozenset({"replace", "mirror"})
+
+    def supported_match_policies(self) -> frozenset[str]:
+        """ClickHouse can update existing rows, but cannot guarantee create-only."""
+        return frozenset({"upsert", "update_only"})
 
     def prepare_table(
         self,
@@ -1553,6 +1565,8 @@ class ClickHouseDestination:
                     sync_options,
                     config,
                 )
+            elif sync_options.match_policy == "update_only":
+                result = self._load_update_only(client, records, config, sync_options)
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
                     client.command(
@@ -1609,6 +1623,134 @@ class ClickHouseDestination:
 
         result.ddl.extend(preparation.ddl)
         return result
+
+    def _load_update_only(
+        self,
+        client: Any,
+        records: list[dict[str, Any]],
+        config: ClickHouseDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        """Update only physical rows already present in ClickHouse.
+
+        ClickHouse has no transactional keyed UPDATE/INSERT operation. A
+        synchronous mutation is nevertheless safe for ``update_only`` because
+        it can only rewrite rows selected by its key predicate; it never
+        inserts a missing key. The existence read is used for accurate
+        ``skipped_no_match`` accounting, while the mutation remains the final
+        authority if another writer changes the table between the two calls.
+        """
+        if not config.upsert_key:
+            raise ValueError("sync.match_policy: update_only requires destination.upsert_key.")
+
+        result = SyncResult()
+        existing = self._existing_match_keys(
+            client, config.table, config.upsert_key, records, sync_options
+        )
+        base_index = 0
+        for columns, run_records in self._contiguous_signature_runs(records):
+            update_columns = [column for column in columns if column not in config.upsert_key]
+            if not update_columns:
+                raise ValueError(
+                    "sync.match_policy: update_only needs at least one non-key "
+                    "column to update, but every column is in upsert_key."
+                )
+
+            for local_index, record in enumerate(run_records):
+                index = base_index + local_index
+                key = self._managed_mirror_target_key_tuple(
+                    config.upsert_key,
+                    tuple(record[column] for column in config.upsert_key),
+                )
+                if key not in existing:
+                    result.skipped += 1
+                    result.skipped_no_match += 1
+                    continue
+
+                assignments = ", ".join(
+                    f"{backtick_quote_ident_part(column)} = %(value_{offset})s"
+                    for offset, column in enumerate(update_columns)
+                )
+                predicates = " AND ".join(
+                    f"{backtick_quote_ident_part(column)} = %(key_{offset})s"
+                    for offset, column in enumerate(config.upsert_key)
+                )
+                statement = (
+                    f"ALTER TABLE {self._quote_ident(config.table)} UPDATE {assignments} "
+                    f"WHERE {predicates}"
+                )
+                parameters = {
+                    **{
+                        f"value_{offset}": record[column]
+                        for offset, column in enumerate(update_columns)
+                    },
+                    **{
+                        f"key_{offset}": record[column]
+                        for offset, column in enumerate(config.upsert_key)
+                    },
+                }
+                try:
+                    client.command(
+                        tag_query(statement, sync_options),
+                        parameters=parameters,
+                        settings={"mutations_sync": 1},
+                    )
+                    result.success += 1
+                except Exception as exc:  # noqa: BLE001 — preserve row-level destination contract
+                    result.failed += 1
+                    result.row_errors.append(
+                        RowError(
+                            batch_index=index,
+                            record_preview=json.dumps(record, default=str)[:200],
+                            http_status=None,
+                            error_message=str(exc),
+                        )
+                    )
+                    if sync_options.on_error == "fail":
+                        return result
+            base_index += len(run_records)
+        return result
+
+    def _existing_match_keys(
+        self,
+        client: Any,
+        table: str,
+        upsert_columns: list[str],
+        records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+    ) -> set[tuple[str, ...]]:
+        """Read the physical key set used to classify ``update_only`` rows."""
+        keys = list(
+            {
+                self._managed_mirror_target_key_tuple(
+                    upsert_columns,
+                    tuple(record[column] for column in upsert_columns),
+                )
+                for record in records
+            }
+        )
+        table_q = self._quote_ident(table)
+        if len(upsert_columns) == 1:
+            key_expr = f"toString({backtick_quote_ident_part(upsert_columns[0])})"
+            statement = (
+                f"SELECT {key_expr} FROM {table_q} WHERE {key_expr} IN {{keys:Array(String)}}"
+            )
+            parameters: dict[str, Any] = {"keys": [key[0] for key in keys]}
+        else:
+            key_expr = (
+                "("
+                + ", ".join(
+                    f"toString({backtick_quote_ident_part(column)})" for column in upsert_columns
+                )
+                + ")"
+            )
+            tuple_type = "Tuple(" + ", ".join("String" for _ in upsert_columns) + ")"
+            statement = (
+                f"SELECT {key_expr} FROM {table_q} WHERE {key_expr} IN {{keys:Array({tuple_type})}}"
+            )
+            parameters = {"keys": keys}
+        rows = client.query(tag_query(statement, sync_options), parameters=parameters).result_rows
+        return {tuple(str(value) for value in row) for row in rows}
 
     def _contiguous_signature_runs(
         self, records: list[dict[str, Any]]

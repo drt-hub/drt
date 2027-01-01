@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from drt.config.models import ClickHouseDestinationConfig, SyncOptions
+from drt.config.models import ClickHouseDestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.clickhouse import ClickHouseDestination
 
 # ---------------------------------------------------------------------------
@@ -100,6 +100,24 @@ class TestClickHouseDestinationConfig:
         config = _config()
         assert config.secure is False
 
+    def test_update_only_requires_a_key_at_config_validation(self) -> None:
+        with pytest.raises(ValueError, match="ClickHouse.*update_only.*upsert_key"):
+            SyncConfig(
+                name="clickhouse_sync",
+                model="select 1",
+                destination=_config(),
+                sync=SyncOptions(match_policy="update_only"),
+            )
+
+    def test_create_only_is_rejected_at_config_validation(self) -> None:
+        with pytest.raises(ValueError, match="ClickHouse.*create_only.*eventual merges"):
+            SyncConfig(
+                name="clickhouse_sync",
+                model="select 1",
+                destination=_config(upsert_key=["id"]),
+                sync=SyncOptions(match_policy="create_only"),
+            )
+
 
 # ---------------------------------------------------------------------------
 # Load behavior
@@ -107,6 +125,33 @@ class TestClickHouseDestinationConfig:
 
 
 class TestClickHouseDestinationLoad:
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_update_only_declares_capability_and_mutates_existing_keys(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.query.return_value.result_rows = [("1",)]
+        mock_connect.return_value = client
+
+        result = ClickHouseDestination().load(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.80}],
+            _config(upsert_key=["id"]),
+            _options(match_policy="update_only"),
+        )
+
+        assert ClickHouseDestination().supported_match_policies() == frozenset(
+            {"upsert", "update_only"}
+        )
+        assert result.success == 1
+        assert result.skipped == 1
+        assert result.skipped_no_match == 1
+        client.insert.assert_not_called()
+        client.command.assert_called_once()
+        statement = client.command.call_args.args[0]
+        assert "ALTER TABLE `analytics_scores` UPDATE `score` = %(value_0)s" in statement
+        assert "WHERE `id` = %(key_0)s" in statement
+        assert client.command.call_args.kwargs["settings"] == {"mutations_sync": 1}
+
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_success_insert(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
