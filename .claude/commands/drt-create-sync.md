@@ -75,6 +75,13 @@ Create a drt sync YAML configuration file for the user.
 
 ## Rules
 
+For B1 group summaries, use `sync.ai.group_by` for one bounded summary per
+post-mask group and `group_summary_delivery.type: run_artifact` for validated
+output. Counts and sums belong in source SQL. This is not `sync.ai.narrative`;
+batch, plan/apply, compare/preview, lookups, degraded row delivery, and
+providers without bounded token/schema support are rejected as not supported
+yet. See `docs/guides/ai-step.md`.
+
 - Use `type: bearer` + `token_env` (never hardcode tokens)
 - Default `on_error: skip` for Slack/webhooks, `on_error: fail` for critical syncs
 - For incremental mode, always include `cursor_field`

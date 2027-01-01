@@ -404,7 +404,17 @@ sync:                       # optional: all fields have defaults
       delivery:                 # optional explicit delivery
         type: run_artifact      # only accepted target in PR 1
         path: narratives/{sync_name}/{sync_run_id}.json
-    # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+      # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+    group_by: [segment]        # B1: one bounded summary request per post-mask group
+    max_groups: 100
+    max_rows_per_group: 1000
+    max_group_input_bytes: 262144
+    max_total_output_tokens: 25600
+    group_summary_delivery:
+      type: run_artifact
+      path: summaries/{sync_name}/{sync_run_id}.json
+    # Group summaries are realtime run/dry-run only; batch, plan/apply,
+    # compare/preview, lookups, narrative, and claude_code are not supported yet.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none

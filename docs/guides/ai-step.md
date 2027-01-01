@@ -1237,6 +1237,59 @@ There is also no built-in run-level narrative over an arbitrary collection of
 rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
 budgeting, caching, and delivery lifecycle.
 
+## Group summaries (B1)
+
+Group summaries are a separate realtime AI mode from both per-row enrichment
+and the one-result-per-run `sync.ai.narrative` boundary. Set `group_by` to the
+post-mask columns that define a group. drt sends one bounded request per group;
+it does not calculate counts, sums, percentages, or other metrics. Put those
+facts in the source SQL (usually a `GROUP BY` relation) and let the model only
+explain the supplied rows.
+
+```yaml
+sync:
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    prompt: >-
+      Summarize this group without recalculating its SQL-owned facts:
+      {{ group | tojson_safe }} {{ rows | tojson_safe }}
+    output_schema:
+      type: object
+      properties: {summary: {type: string}}
+      required: [summary]
+      additionalProperties: false
+    group_by: [segment]
+    max_groups: 100
+    max_rows_per_group: 1000
+    max_group_input_bytes: 262144
+    max_input_tokens: 100000
+    max_output_tokens: 512
+    max_total_output_tokens: 25600
+    group_summary_delivery:
+      type: run_artifact
+      path: summaries/{sync_name}/{sync_run_id}.json
+```
+
+The first slice supports realtime `drt run` and `drt run --dry-run` only. It
+rejects batch, plan/apply, AI compare/preview, run-level narrative, warehouse
+lookups, degraded row delivery, and providers without a bounded token and
+structured-schema contract with a clear “not supported yet” validation error.
+The complete group snapshot is bounded and canonically ordered before the
+first generation call. If any group, row, byte, input-token, or reserved
+output-token budget fails, no model call is made. Rows are masked before they
+are grouped and rendered; prompts, rows, and model outputs never enter logs,
+run results, plans, DLQ records, or ordinary alerts. Validated summaries are
+written only to the explicit run artifact.
+
+The existing provider retry policy is used per group. A delivery-unknown
+provider result is not blindly replayed. A failed group-summary run does not
+complete when the sync's `on_error` is `fail`; with `on_error: skip`, the normal
+sync can complete and records a bounded warning without exposing the prompt or
+output. No live provider behavior is claimed by the fake-provider behavior
+tests.
+
 ## Run-level narrative configuration (v1.6, configuration only)
 
 ADR 0032 defines a separate run-level narrative boundary. PR 1 accepts the

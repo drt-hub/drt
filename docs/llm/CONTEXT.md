@@ -29,6 +29,7 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 ## What shipped in v1.5.1
 
 - AI output can be mapped to destination columns with `sync.ai.output_columns`, the nested `ai` object can be omitted with `include_ai: false`, and `sync.ai.deliver_if` can filter on an exact validated output value.
+- B1 group summaries use `sync.ai.group_by` for one bounded, masked summary per group and write validated results only to an explicit `group_summary_delivery` run artifact; SQL remains authoritative for counts and sums, and this is distinct from `sync.ai.narrative`.
 - Realtime AI failures can opt into template-only degraded delivery with `on_failure: deliver_without_ai`; cache read/write failures are non-fatal and reported as bounded warnings.
 - `metadata_columns` can record per-row AI provider, model, template hash, and generation time; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
 - `drt_run_sync` preserves delivery counts in partial failures and reports AI filter/degraded-delivery counters. The AI first-run quickstart and warehouse approval recipe document the local and human-gated workflows.

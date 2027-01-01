@@ -90,6 +90,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
 
+- **ADR 0033 B1 group summaries** ([#1553](https://github.com/drt-hub/drt/issues/1553)):
+  realtime `sync.ai.group_by` produces one bounded, schema-validated summary
+  per post-mask group and can write only to an explicit run-artifact target.
+  SQL remains authoritative for counts and sums. Complete group, row, byte,
+  input-token, and reserved output-token budgets are checked before model
+  generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
+  row delivery, and unsupported provider contracts fail closed as not supported
+  yet. Coverage uses fake providers only; prompts and outputs are excluded from
+  normal logs and run-result surfaces.
+
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
 - **ClickHouse `sync.match_policy: update_only`** ([#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.
