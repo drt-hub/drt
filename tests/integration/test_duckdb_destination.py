@@ -4030,6 +4030,26 @@ def test_compute_diff_and_plan_duckdb_enum_key_are_exact(tmp_path: Path) -> None
     assert plan.summary["update"] == 1
 
 
+def test_duckdb_enum_key_allows_unrelated_collated_varchar_column(tmp_path: Path) -> None:
+    path = tmp_path / "enum-key-collated-column.duckdb"
+    _seed(
+        path,
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); "
+        "CREATE TABLE users (mood mood UNIQUE, name VARCHAR COLLATE NOCASE); "
+        "INSERT INTO users VALUES ('happy', 'Ada')",
+    )
+    config = _config(path, mode="merge", key=["mood"])
+
+    assert validate_read_back_keys(config, ["mood"]) == ["mood"]
+    result = compute_diff([{"mood": "happy", "name": "Ada Lovelace"}], config, _options())
+
+    assert result.supported
+    assert result.added == []
+    assert result.updated == [
+        ({"mood": "happy", "name": "Ada"}, {"mood": "happy", "name": "Ada Lovelace"})
+    ]
+
+
 def test_duckdb_enum_rejects_values_outside_declared_labels(tmp_path: Path) -> None:
     path = tmp_path / "enum-write.duckdb"
     _seed(path, "CREATE TYPE mood AS ENUM ('sad', 'happy'); CREATE TABLE users (mood mood)")
