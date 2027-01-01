@@ -355,6 +355,7 @@ sync:                       # optional: all fields have defaults
   ai:                       # optional (#1406, ADR 0028): realtime or one-batch execution for `drt run`; MCP/serve require server-owner opt-in
     provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # `realtime` or `batch`; batch is Anthropic-only and `drt run` only
+    on_failure: error        # `error` (default) | `deliver_without_ai` (realtime template destinations only)
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
@@ -362,6 +363,9 @@ sync:                       # optional: all fields have defaults
     output_columns:                       # optional: output_schema property -> destination column
       segment: customer_segment           # only declared top-level properties; targets must be unique
     include_ai: true                      # optional, default true; also deliver the nested `ai` object
+    deliver_if:                            # optional exact match against one required top-level output property
+      path: segment
+      equals: qualified
     max_rows: 1000
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
@@ -380,6 +384,8 @@ sync:                       # optional: all fields have defaults
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
     # output_columns/include_ai are validated before extraction/model spend and apply to
     # realtime, cache-hit, batch, DLQ, and managed-table delivery paths.
+    # deliver_if filters schema-valid fresh results and cache hits before destination delivery;
+    # on_failure: deliver_without_ai cannot be combined with deliver_if or output_columns.
     narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
       input: prepared_rows     # only accepted input shape
       prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
@@ -403,6 +409,10 @@ sync:                       # optional: all fields have defaults
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
     sync_name: _drt_sync_name  # the sync's own name — off by default even when the other two are set
+    ai_provider: _drt_ai_provider        # optional; configured provider, null for legacy cache provenance
+    ai_model: _drt_ai_model              # optional; provider-reported model, otherwise null
+    ai_template_hash: _drt_ai_template   # optional; prompt/context/schema hash, never row values
+    ai_generated_at: _drt_ai_generated   # optional; generation time; cache hits retain the original value
     # runs LAST of every transform (after mask) — column names here are already destination-facing (chosen
     # directly, not derived), and values are engine bookkeeping, not source data, so nothing to rename/mask.
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
@@ -482,6 +492,15 @@ tests:                      # optional: post-sync validation (DB destinations on
 For a realtime run, `SyncResult.ai_rows_skipped_unchanged` and the matching
 `run_results.json` field count cache hits; those rows still pass through the
 destination load with their cached `row.ai` values.
+
+`SyncResult.ai_rows_delivered_without_ai` and the matching
+`run_results.json` field count rows accepted by a supported template
+destination after a row-level realtime AI failure when
+`on_failure: deliver_without_ai` is enabled. `SyncResult.skipped_ai_filter`
+and `rows_skipped_ai_filter` count rows rejected by `deliver_if`; those rows
+never reach the destination, DLQ, or idempotency ledger. Cache read/write
+failures are non-fatal and add a bounded warning to the result, once per
+operation per run, while the run continues without cache support.
 
 `sync.backfill` executes sequential `[low, high)` cursor windows and resumes
 from the exclusive boundary checkpoint written after each fully consumed,

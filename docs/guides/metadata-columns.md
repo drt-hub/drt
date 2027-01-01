@@ -74,6 +74,10 @@ request fingerprint. Anthropic realtime and Message Batch executions support
 the fields; batch results use the model returned in the provider result and
 otherwise write `null`.
 
+Rows delivered with `sync.ai.on_failure: deliver_without_ai` have no successful
+model provenance, so the four `ai_*` columns are `null` for those rows. This
+does not change the ordinary `synced_at`, `run_id`, or `sync_name` values.
+
 ## Order: last, after masking
 
 ```
