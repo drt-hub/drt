@@ -79,6 +79,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ADR 0033 A1 read-only AI lookups:** `sync.ai.lookups` runs each declared
+  static warehouse/database query once through `Source.extract`, bounds and
+  indexes its results, and joins them after row masking. `context` values are
+  model-only; `output` values are namespaced under `row.ai.tools.<name>`. Query
+  failures, duplicate keys, result-row overflow and unsupported modes fail
+  closed before model spend. Lookup values participate in input-token guards
+  and `skip_unchanged` fingerprints, while configs without lookups retain
+  their existing fingerprint behavior.
+
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
 - **ClickHouse `sync.match_policy: update_only`** ([#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.

@@ -20,6 +20,12 @@ from drt.config.ai_prompt import load_context_blocks, load_prompt_file
 from drt.config.models import LookupConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.lookup import apply_lookups, build_lookup_map
+from drt.engine.ai_lookups import (
+    AiLookupMap,
+    append_ai_lookup_context,
+    apply_ai_lookup_rows,
+    load_ai_lookup_maps,
+)
 from drt.engine.ai_output import ensure_ai_output_columns_available
 from drt.engine.computed_fields import apply_computed_fields
 from drt.engine.contract import check_contract, drop_extra_columns
@@ -108,7 +114,9 @@ def preflight_ai_requests(
     input_tokens = 0
     for record in records:
         with _preview_stage("config"):
-            prompt = render_sandboxed_template(prompt_template, record)
+            prompt = append_ai_lookup_context(
+                render_sandboxed_template(prompt_template, record), record
+            )
             request = adapter.render_request(ai_config, prompt)
         request = replace(request, max_output_tokens=ai_config.max_output_tokens)
         if input_limit_enabled:
@@ -133,7 +141,11 @@ def preflight_ai_requests(
 
 
 def _prepare_ai_prompt_records(
-    records: list[dict[str, Any]], sync_options: Any, *, check_mask_fields: bool = True
+    records: list[dict[str, Any]],
+    sync_options: Any,
+    *,
+    check_mask_fields: bool = True,
+    lookup_result_columns: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     """Apply the pure row preparation that must precede AI prompt rendering."""
     record_batch = [dict(record) for record in records]
@@ -152,7 +164,11 @@ def _prepare_ai_prompt_records(
     record_batch = apply_field_mappings(record_batch, sync_options.field_mappings)
     _reject_reserved_ai_fields(record_batch)
     if check_mask_fields:
-        missing = _missing_mask_fields(record_batch, sync_options.mask)
+        missing = _missing_mask_fields(
+            record_batch,
+            sync_options.mask,
+            available_via_lookup=lookup_result_columns,
+        )
         if missing:
             raise ValueError(_ai_mask_field_error(missing))
     return apply_mask(record_batch, sync_options.mask), errors
@@ -271,6 +287,17 @@ def _post_transform_rows(
             for column, config in lookups.items():
                 lookup_maps[column] = (config, build_lookup_map(sync.destination, config))
 
+    ai_lookup_maps: AiLookupMap = {}
+    if sync.sync.ai is not None and sync.sync.ai.lookups:
+        with _preview_stage("lookup"):
+            ai_lookup_maps = load_ai_lookup_maps(
+                sync.sync.ai.lookups,
+                source,
+                profile,
+                mask=sync.sync.mask,
+                query_tags=None,
+            )
+
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     mask_fields_checked = False
@@ -312,10 +339,19 @@ def _post_transform_rows(
                 continue
 
         prepared_batch, _errors = _prepare_ai_prompt_records(
-            record_batch, sync.sync, check_mask_fields=not mask_fields_checked
+            record_batch,
+            sync.sync,
+            check_mask_fields=not mask_fields_checked,
+            lookup_result_columns={
+                column for lookup, _mapping in ai_lookup_maps.values() for column in lookup.columns
+            },
         )
         if not mask_fields_checked and prepared_batch:
             mask_fields_checked = True
+
+        if ai_lookup_maps:
+            with _preview_stage("lookup"):
+                prepared_batch = apply_ai_lookup_rows(prepared_batch, ai_lookup_maps)
 
         if sync.sync.ai is not None:
             for record in prepared_batch:
@@ -348,6 +384,12 @@ def preview_ai(
             "config",
             "AI preview supports only sync.ai.mode: realtime; batch mode is never submitted "
             "by `drt ai-preview`.",
+        )
+    if ai_config.lookups and not is_sql_source_profile(profile):
+        raise AiPreviewError(
+            "config",
+            "sync.ai.lookups require a read-only SQL warehouse/database source; "
+            f"source profile {profile.type!r} is not supported.",
         )
     if ai_config.narrative is not None:
         raise AiPreviewError(

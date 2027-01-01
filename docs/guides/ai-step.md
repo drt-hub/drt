@@ -78,6 +78,46 @@ This is intentionally a CLI-only gap. It is not exposed through MCP because
 it performs explicit model generation and displays potentially sensitive
 output directly to the operator who opted in.
 
+### A1 read-only AI lookups
+
+ADR 0033 A1 supports static warehouse/database enrichment under
+`sync.ai.lookups`. Each query is executed once through the source connector,
+then indexed and joined in memory after computed fields, field mappings and
+`sync.mask` have run. Queries must be one read-only `SELECT` or `WITH`
+statement; row values and templating are rejected.
+
+```yaml
+sync:
+  ai:
+    lookups:
+      - name: segment
+        query: "SELECT segment_id, tier FROM segments"
+        match: {segment_id: segment_id}
+        columns: [tier]
+        use: context
+        max_result_rows: 1000
+        on_missing: "null"
+```
+
+The exact keys are `name`, `query`, `match`, `columns`, `use`,
+`max_result_rows`, and `on_missing`. `match` maps an unmasked prepared row
+field to an unmasked result column; a field covered by `sync.mask` is rejected.
+`columns` is the explicit result allowlist. `use: context`
+keeps the values out of direct destination delivery only; the model still
+receives them and can copy them into its structured output. Do not put values
+in a context lookup that the destination must never receive. `use: output` keeps
+them under `row.ai.tools.<name>` for the destination. A missing match is either
+`null` or a fail-closed row error according to `on_missing`. Duplicate match keys,
+result-row overflow and query errors stop before model spend. Lookup values are
+included in the model input-token guard and in `skip_unchanged` fingerprints.
+
+Context values are removed before destination, result, plan, alert, DLQ, audit
+and state boundaries; this does not prevent the model from returning a copied
+value in `row.ai` or another configured output column. A1 is limited to
+realtime `drt run`, `drt run --dry-run`,
+and `drt ai-preview`; batch mode, `drt plan`, and `drt ai-compare` reject a
+sync that declares lookups.
+
 ### Compare prompt versions with `drt ai-compare`
 
 Use labelled examples to compare prompt files without reading the sync source:
@@ -190,10 +230,18 @@ A source whose rows omit a key entirely (rather than returning `null`) can be
 refused when the field only appears in later batches; return the key in every
 row, for example with an explicit column in the source query.
 
-`sync.mask` applies only to source-row values. It is not applied to values the
-model generates, including values copied into `output_columns`; configure the
-output schema and destination deliberately if generated values need different
+`sync.mask` applies to source-row values and to AI lookup result columns whose
+names match configured mask fields. It is not applied to values the model
+generates, including values copied into `output_columns`; configure the output
+schema and destination deliberately if generated values need different
 handling.
+
+AI preflight and execution read the source separately and do not retain a
+source snapshot between those phases. If source data changes after preflight,
+an `on_missing: error` lookup can therefore fail during execution after model
+calls for earlier rows have already happened. The error does not claim that the
+run made no model calls; use a stable source snapshot when that guarantee is
+required.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,

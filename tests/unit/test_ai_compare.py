@@ -422,6 +422,37 @@ def test_compare_rejects_non_realtime_provider_and_unknown_value_field(tmp_path:
     assert client.generated == 0
 
 
+def test_compare_rejects_ai_lookups_before_model_spend(tmp_path: Path) -> None:
+    examples = _write_inputs(tmp_path, 1)
+    prompt = _write_prompt(tmp_path, "v1")
+    sync = _sync(
+        tmp_path,
+        lookups=[
+            {
+                "name": "segment",
+                "query": "SELECT 1 AS id, 'gold' AS tier",
+                "match": {"id": "id"},
+                "columns": ["tier"],
+                "use": "context",
+            }
+        ],
+    )
+    client = FakeAiClient()
+
+    with pytest.raises(AiPreviewError, match="does not support sync.ai.lookups"):
+        compare_ai(
+            sync,
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
 @pytest.mark.parametrize(
     ("ai_overrides", "message"),
     [
