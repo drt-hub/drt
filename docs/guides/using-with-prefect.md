@@ -8,6 +8,7 @@ Run drt syncs as Prefect tasks. No extra package needed — drt's Prefect integr
 from prefect import flow
 from drt.integrations.prefect import drt_sync_task
 
+
 @flow
 def reverse_etl_flow():
     drt_sync_task(
@@ -30,6 +31,7 @@ from prefect import flow, task
 from drt.integrations.prefect import run_drt_sync
 
 sync_users = task(run_drt_sync, name="sync-users", retries=3)
+
 
 @flow(name="reverse-etl")
 def my_flow():
