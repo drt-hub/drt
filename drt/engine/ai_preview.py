@@ -77,12 +77,95 @@ class AiPreviewResult:
     max_output_tokens: int
 
 
+@dataclass(frozen=True)
+class AiRequestPreflight:
+    """Rendered requests and their bounded input-token estimate."""
+
+    requests: tuple[AiRequest, ...]
+    input_tokens: int
+
+
+def preflight_ai_requests(
+    ai_config: Any,
+    adapter: AiClient,
+    records: list[dict[str, Any]],
+    prompt_template: str,
+    *,
+    retry_config: Any,
+    limiter: Any,
+    enforce_input_limit: bool = True,
+) -> AiRequestPreflight:
+    """Render and estimate requests before any generation call.
+
+    This is shared by ``ai-preview`` and ``ai-compare`` so both commands use
+    the same input-token guard and provider request construction.  Callers
+    deliberately provide a retry configuration with one attempt, matching the
+    preview command's no-retry spend boundary.
+    """
+    with _preview_stage("config"):
+        input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
+    requests: list[AiRequest] = []
+    input_tokens = 0
+    for record in records:
+        with _preview_stage("config"):
+            prompt = render_sandboxed_template(prompt_template, record)
+            request = adapter.render_request(ai_config, prompt)
+        request = replace(request, max_output_tokens=ai_config.max_output_tokens)
+        if input_limit_enabled:
+            with _preview_stage("provider"):
+                estimate = _estimate_ai_tokens_with_policy(adapter, request, retry_config, limiter)
+            if estimate < 0:
+                raise AiPreviewError(
+                    "provider",
+                    "AI preview could not establish a safe input-token estimate; "
+                    "no model call was made.",
+                )
+            input_tokens += estimate
+            if enforce_input_limit and input_tokens > ai_config.max_input_tokens:
+                raise AiPreviewError(
+                    "config",
+                    "sync.ai.max_input_tokens guard tripped before model spend: "
+                    f"{input_tokens} estimated tokens exceeds "
+                    f"max_input_tokens={ai_config.max_input_tokens}.",
+                )
+        requests.append(request)
+    return AiRequestPreflight(tuple(requests), input_tokens)
+
+
+def _prepare_ai_prompt_records(
+    records: list[dict[str, Any]], sync_options: Any, *, check_mask_fields: bool = True
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Apply the pure row preparation that must precede AI prompt rendering."""
+    record_batch = [dict(record) for record in records]
+    _reject_reserved_ai_fields(record_batch)
+    try:
+        record_batch, errors = apply_computed_fields(
+            record_batch, sync_options.computed_fields, sync_options.on_error
+        )
+    except Exception as exc:  # noqa: BLE001 - sanitize row-preparation failures at this boundary
+        field_name = _computed_field_name_from_error(exc, sync_options.computed_fields)
+        if field_name is None:
+            raise
+        raise AiPreviewError(
+            "config", f"AI input preparation failed for computed field {field_name!r}."
+        ) from None
+    record_batch = apply_field_mappings(record_batch, sync_options.field_mappings)
+    _reject_reserved_ai_fields(record_batch)
+    if check_mask_fields:
+        missing = _missing_mask_fields(record_batch, sync_options.mask)
+        if missing:
+            raise ValueError(_ai_mask_field_error(missing))
+    return apply_mask(record_batch, sync_options.mask), errors
+
+
 def _computed_field_name_from_error(
     exc: Exception, computed_fields: dict[str, str] | None
 ) -> str | None:
-    """The configured computed field a row error names, without quoting the row."""
+    """Extract only the configured computed-field name from its row error."""
+    if not computed_fields:
+        return None
     message = str(exc)
-    for field_name in computed_fields or {}:
+    for field_name in computed_fields:
         if message.startswith(f"computed_fields[{field_name!r}]:"):
             return field_name
     return None
@@ -228,30 +311,16 @@ def _post_transform_rows(
             if not record_batch:
                 continue
 
-        try:
-            record_batch, _errors = apply_computed_fields(
-                record_batch, sync.sync.computed_fields, sync.sync.on_error
-            )
-        except Exception as exc:  # noqa: BLE001 - the error quotes the row
-            field_name = _computed_field_name_from_error(exc, sync.sync.computed_fields)
-            if field_name is None:
-                raise
-            raise AiPreviewError(
-                "config", f"AI input preparation failed for computed field {field_name!r}."
-            ) from None
-        record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
-        _reject_reserved_ai_fields(record_batch)
-        if not mask_fields_checked and record_batch:
-            missing = _missing_mask_fields(record_batch, sync.sync.mask)
-            if missing:
-                raise ValueError(_ai_mask_field_error(missing))
+        prepared_batch, _errors = _prepare_ai_prompt_records(
+            record_batch, sync.sync, check_mask_fields=not mask_fields_checked
+        )
+        if not mask_fields_checked and prepared_batch:
             mask_fields_checked = True
 
-        masked_batch = apply_mask(record_batch, sync.sync.mask)
         if sync.sync.ai is not None:
-            for record in masked_batch:
+            for record in prepared_batch:
                 ensure_ai_output_columns_available(record, sync.sync.ai)
-        transformed.extend(masked_batch)
+        transformed.extend(prepared_batch)
         if len(transformed) >= rows:
             return transformed[:rows]
 
@@ -339,38 +408,19 @@ def preview_ai(
     with _preview_stage("config"):
         limiter = _ai_limiter(ai_config, sync.sync)
     preview_retry = sync.sync.retry.model_copy(update={"max_attempts": 1})
-    with _preview_stage("config"):
-        input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
-    requests: list[AiRequest] = []
-    input_tokens = 0
     # This is a complete preflight: no generation happens until every selected
     # row has rendered and the aggregate input budget has passed.
-    for record in prepared:
-        with _preview_stage("config"):
-            prompt = render_sandboxed_template(prompt_template, record)
-            request = adapter.render_request(ai_config, prompt)
-        request = replace(request, max_output_tokens=ai_config.max_output_tokens)
-        if input_limit_enabled:
-            with _preview_stage("provider"):
-                estimate = _estimate_ai_tokens_with_policy(adapter, request, preview_retry, limiter)
-            if estimate < 0:
-                raise AiPreviewError(
-                    "provider",
-                    "AI preview could not establish a safe input-token estimate; "
-                    "no model call was made.",
-                )
-            input_tokens += estimate
-            if input_tokens > ai_config.max_input_tokens:
-                raise AiPreviewError(
-                    "config",
-                    "sync.ai.max_input_tokens guard tripped before model spend: "
-                    f"{input_tokens} estimated tokens exceeds "
-                    f"max_input_tokens={ai_config.max_input_tokens}.",
-                )
-        requests.append(request)
+    preflight = preflight_ai_requests(
+        ai_config,
+        adapter,
+        prepared,
+        prompt_template,
+        retry_config=preview_retry,
+        limiter=limiter,
+    )
 
     outputs: list[dict[str, Any]] = []
-    for index, request in enumerate(requests, start=1):
+    for index, request in enumerate(preflight.requests, start=1):
         with _preview_stage("provider"):
             outcome: AiOutcome = _generate_ai_with_policy(adapter, request, preview_retry, limiter)
         if outcome.kind != "success" or outcome.output is None:
@@ -391,6 +441,6 @@ def preview_ai(
     return AiPreviewResult(
         sync.name,
         tuple(outputs),
-        input_tokens,
+        preflight.input_tokens,
         ai_config.max_output_tokens,
     )

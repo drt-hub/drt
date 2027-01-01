@@ -101,6 +101,55 @@ def print_ai_preview(result: object, output: str) -> None:
     console.print(table)
 
 
+def print_ai_compare(result: object, output: str) -> None:
+    """Render only aggregate prompt-comparison counts."""
+    from drt.engine.ai_compare import AiCompareResult
+
+    if not isinstance(result, AiCompareResult):
+        raise TypeError("invalid AI compare result")
+    versions = [
+        {
+            "version": version.name,
+            "total": version.total,
+            "correct": version.correct,
+            "incorrect": version.incorrect,
+            "by_expected": {
+                bucket.expected: {
+                    "total": bucket.total,
+                    "correct": bucket.correct,
+                    "incorrect": bucket.incorrect,
+                }
+                for bucket in version.by_expected
+            },
+        }
+        for version in result.versions
+    ]
+    payload = {"sync": result.sync_name, "versions": versions}
+    if output == "json":
+        console.print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+
+    console.print(f"AI compare for [bold]{result.sync_name}[/bold] [dim](realtime)[/dim]")
+    for version in result.versions:
+        console.print(
+            f"  Version [bold]{version.name}[/bold]: "
+            f"total={version.total} correct={version.correct} incorrect={version.incorrect}"
+        )
+        table = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
+        table.add_column("expected")
+        table.add_column("total", justify="right")
+        table.add_column("correct", justify="right")
+        table.add_column("incorrect", justify="right")
+        for bucket in version.by_expected:
+            table.add_row(
+                bucket.expected,
+                str(bucket.total),
+                str(bucket.correct),
+                str(bucket.incorrect),
+            )
+        console.print(table)
+
+
 def print_dry_run_summary(
     sync: SyncConfig,
     profile: ProfileConfigLike,
