@@ -204,6 +204,58 @@ def test_ai_lookup_config_rejects_unsupported_combinations(
         AiConfig.model_validate(value)
 
 
+@pytest.mark.parametrize(
+    ("mask", "match", "conflict"),
+    [
+        ({"segment_id": "redact"}, {"segment_id": "segment_id"}, "row field"),
+        ({"segment_id": "redact"}, {"id": "segment_id"}, "result column"),
+    ],
+)
+def test_sync_rejects_masked_ai_lookup_match_fields(
+    mask: dict[str, str], match: dict[str, str], conflict: str
+) -> None:
+    with pytest.raises(ValueError, match=rf"sync\.ai\.lookups.*{conflict}"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT id, segment_id FROM users",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {
+                    "mask": mask,
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "test-model",
+                        "prompt": "{{ row.id }}",
+                        "output_schema": {"type": "object"},
+                        "lookups": [_lookup(match=match)],
+                    },
+                },
+            }
+        )
+
+
+def test_sync_allows_masking_unmatched_ai_lookup_result_columns() -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT id, segment_id FROM users",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mask": {"tier": "redact"},
+                "ai": {
+                    "provider": "anthropic",
+                    "model": "test-model",
+                    "prompt": "{{ row.id }}",
+                    "output_schema": {"type": "object"},
+                    "lookups": [_lookup()],
+                },
+            },
+        }
+    )
+
+    assert sync.sync.mask == {"tier": "redact"}
+
+
 def test_lookup_key_rejects_non_finite_match_values() -> None:
     with pytest.raises(ValueError, match="finite JSON-compatible"):
         _lookup_key([float("nan")])

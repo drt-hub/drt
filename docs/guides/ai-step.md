@@ -100,16 +100,21 @@ sync:
 ```
 
 The exact keys are `name`, `query`, `match`, `columns`, `use`,
-`max_result_rows`, and `on_missing`. `match` maps a post-mask row field to a
-result column, and `columns` is the explicit result allowlist. `use: context`
-makes the values model-only; `use: output` keeps them under
-`row.ai.tools.<name>` for the destination. A missing match is either `null` or
-a fail-closed row error according to `on_missing`. Duplicate match keys,
+`max_result_rows`, and `on_missing`. `match` maps an unmasked prepared row
+field to an unmasked result column; a field covered by `sync.mask` is rejected.
+`columns` is the explicit result allowlist. `use: context`
+keeps the values out of direct destination delivery only; the model still
+receives them and can copy them into its structured output. Do not put values
+in a context lookup that the destination must never receive. `use: output` keeps
+them under `row.ai.tools.<name>` for the destination. A missing match is either
+`null` or a fail-closed row error according to `on_missing`. Duplicate match keys,
 result-row overflow and query errors stop before model spend. Lookup values are
 included in the model input-token guard and in `skip_unchanged` fingerprints.
 
 Context values are removed before destination, result, plan, alert, DLQ, audit
-and state boundaries. A1 is limited to realtime `drt run`, `drt run --dry-run`,
+and state boundaries; this does not prevent the model from returning a copied
+value in `row.ai` or another configured output column. A1 is limited to
+realtime `drt run`, `drt run --dry-run`,
 and `drt ai-preview`; batch mode, `drt plan`, and `drt ai-compare` reject a
 sync that declares lookups.
 

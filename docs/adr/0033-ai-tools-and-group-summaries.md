@@ -44,17 +44,20 @@ sync:
 |---|---|---|
 | `name` | identifier string, required | Unique namespace below `row.ai.tools`. |
 | `query` | static string, required | One read-only `SELECT` or `WITH` statement; no row values or templating. |
-| `match` | non-empty map, required | Post-mask row field to result-column mapping; composite keys are allowed. |
+| `match` | non-empty map, required | Unmasked prepared row field to unmasked result-column mapping; composite keys are allowed. |
 | `columns` | non-empty string list, required | Explicit result columns exposed by the lookup. |
 | `use` | `context` or `output`, required | Context is model-only; output is destination-facing. |
 | `max_result_rows` | positive integer, default `1000` | Hard cap on rows indexed from the query. |
 | `on_missing` | `null` or `error`, default `null` | A missing row match becomes a null tool value or fails closed before model spend. |
 
 Result values are presented to the model as untrusted, delimited lookup data
-and are addressable in templates as `row.ai.tools.<name>`. `context` values are
-removed before destination writes and never enter logs, plans, run results,
-alerts, DLQ records, cache values, audit records, or state. `output` values are
-kept under `row.ai.tools.<name>` and only the configured `columns` are copied.
+and are addressable in templates as `row.ai.tools.<name>`. `context` keeps those
+values out of direct destination delivery only: the model can copy them into
+its structured output, so operators must not put values there that the
+destination must never receive. Context values are removed before destination
+writes and never enter logs, plans, run results, alerts, DLQ records, cache
+values, audit records, or state. `output` values are kept under
+`row.ai.tools.<name>` and only the configured `columns` are copied.
 
 Duplicate match keys, a result over `max_result_rows`, a missing declared
 result column, an unsafe/mutating query, or a query error fails closed before
