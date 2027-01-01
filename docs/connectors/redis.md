@@ -45,15 +45,17 @@ Credentials and resolved URLs are never written to errors or logs.
 | `type` | `"redis"` | — | Required |
 | `url_env` | string | — | Environment/secret reference for a `redis://` or `rediss://` URL |
 | `key_template` | string | — | Jinja template rendered with row fields and the full row under `row` |
-| `value_format` | `json` | `hash` | `json` | Store the complete row as one JSON string, or write row fields with `HSET` |
-| `ttl_seconds` | positive integer | null | null | Optional expiration applied to each written key |
+| `value_format` | `json` or `hash` | `json` | Store the complete row as one JSON string, or write row fields with `HSET` |
+| `ttl_seconds` | positive integer | null | Optional expiration applied to each written key |
 | `username_env` | string | null | null | Optional environment/secret reference for the Redis username |
 | `password_env` | string | null | null | Optional environment/secret reference for the Redis password |
 
 `value_mode`, `format`, and `ttl` are accepted as compatibility aliases for
 `value_format` and `ttl_seconds`. A missing or empty rendered key is a row
-failure. Hash writes update the fields present in the row and do not remove
-other fields already on the key.
+failure. An existing key must already have the Redis type selected by
+`value_format`; a mismatched key is left untouched and recorded as a safe
+per-row failure rather than being deleted or replaced. Hash writes update the
+fields present in the row and do not remove other fields already on the key.
 
 ## Sync modes
 
@@ -70,4 +72,7 @@ partial run is not transactional across keys.
 
 - The `redis` extra is optional and imported only when a non-empty batch is sent.
 - `drt run --dry-run` previews the normal engine payload without connecting to Redis.
-- TTL is applied to each key written in that load; a later upsert refreshes the TTL.
+- TTL is applied to each key written in that load; a later upsert refreshes the
+  TTL. Hash upserts do not remove stale fields that are absent from the newer
+  row, so use a different key or an explicit cleanup operation when fields must
+  disappear.

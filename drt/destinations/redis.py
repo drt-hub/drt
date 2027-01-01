@@ -149,6 +149,7 @@ class RedisDestination:
 
     @staticmethod
     def _write_json(client: Any, key: str, record: dict[str, Any], ttl_seconds: int | None) -> None:
+        _ensure_key_type(client, key, "string")
         value = json.dumps(record, default=str, separators=(",", ":"))
         if ttl_seconds is None:
             client.set(key, value)
@@ -162,6 +163,7 @@ class RedisDestination:
         record: dict[str, Any],
         ttl_seconds: int | None,
     ) -> None:
+        _ensure_key_type(client, key, "hash")
         mapping = {str(field): _hash_value(value) for field, value in record.items()}
         if ttl_seconds is None:
             client.hset(key, mapping=mapping)
@@ -171,6 +173,15 @@ class RedisDestination:
         pipeline.hset(key, mapping=mapping)
         pipeline.expire(key, ttl_seconds)
         pipeline.execute()
+
+
+def _ensure_key_type(client: Any, key: str, expected: str) -> None:
+    """Refuse to replace a key whose Redis type does not match the format."""
+    actual = client.type(key)
+    if isinstance(actual, bytes):
+        actual = actual.decode("ascii", errors="replace")
+    if actual not in (None, "none", expected):
+        raise TypeError("Redis key has an incompatible type")
 
 
 def _hash_value(value: Any) -> str:
