@@ -2,7 +2,18 @@
 
 > Insert records into ClickHouse tables via the HTTP interface using `clickhouse-connect`.
 > Deduplication is handled by ClickHouse's `ReplacingMergeTree` engine at merge time;
-> the destination performs simple INSERTs.
+> the normal upsert path performs simple INSERTs.
+
+`sync.match_policy: update_only` is the one narrowed policy supported by this
+destination. It reads the physical keys, then applies matching rows with
+synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped. The
+mutation path is expensive because ClickHouse rewrites affected parts.
+
+`sync.match_policy: create_only` is rejected during configuration validation.
+ClickHouse has no atomic keyed insert or uniqueness constraint that drt can rely
+on, and `ReplacingMergeTree` resolves duplicate keys only during eventual
+merges. Filtering existing keys before an INSERT therefore cannot guarantee
+that an existing logical row remains untouched.
 
 ## YAML Example
 
@@ -185,6 +196,21 @@ Safety guards:
 Memory constraint: the in-process key set is memory-bound to source key cardinality. Mirror as shipped today is appropriate for small/medium reference tables.
 
 Same `sync.mode: mirror` is supported on **Postgres**, **MySQL**, **Snowflake**, **Databricks**, and **BigQuery**.
+
+**Match policy:** ClickHouse supports `update_only` in the append/upsert-family
+modes (`full`, `upsert`, and `incremental`) when `destination.upsert_key` is
+configured. A missing key is counted as `skipped_no_match`, not an error. The
+`create_only` policy is intentionally unavailable for the eventual-merge and
+non-atomicity reasons above; it fails before extraction or destination I/O.
+
+For `update_only`, each `upsert_key` column must already exist in ClickHouse and
+must be an integer type or `String`, optionally wrapped in `Nullable(...)` and/or
+`LowCardinality(...)`. Source key values must be Python `int` or `str` values of
+the matching type. drt validates every record and reads `system.columns` before
+the existence probe or any write; every record must contain all key columns and
+at least one non-key column to update. `skipped_no_match` counts are based on
+that pre-write existence check and assume no concurrent delete/reinsert of the
+same keys between the check and the mutation.
 
 **Diff mirror (`mirror.strategy: diff`, [#1110](https://github.com/drt-hub/drt/issues/1110)/[#1177](https://github.com/drt-hub/drt/issues/1177)) — delete only source-snapshot removals:**
 

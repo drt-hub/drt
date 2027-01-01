@@ -1838,6 +1838,27 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_clickhouse_match_policy(self) -> SyncConfig:
+        """Reject ClickHouse policies whose insert semantics cannot be safe."""
+        if not isinstance(self.destination, ClickHouseDestinationConfig):
+            return self
+        policy = self.sync.match_policy
+        if policy == "upsert":
+            return self
+        if not self.destination.upsert_key:
+            raise ValueError(
+                f"ClickHouse sync.match_policy: {policy} requires destination.upsert_key."
+            )
+        if policy == "create_only":
+            raise ValueError(
+                "ClickHouse sync.match_policy: create_only is not supported: ClickHouse has "
+                "no atomic keyed insert/uniqueness primitive, and ReplacingMergeTree resolves "
+                "duplicate keys only during eventual merges; an existing logical row could "
+                "therefore be replaced."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
