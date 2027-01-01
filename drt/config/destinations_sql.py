@@ -31,7 +31,8 @@ class DuckDBDestinationConfig(DescribableConfig):
 
     ``sync.mode: mirror`` uses this destination's keyed merge path and requires
     ``upsert_key``; unsupported mirror strategies and scopes are rejected by
-    the enclosing sync config.
+    the enclosing sync config. A destination ``post_load`` hook is supported
+    for a local file when it contains exactly one single statement.
     """
 
     _detail_is_public = True

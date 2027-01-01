@@ -2072,7 +2072,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config.",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config. A destination ``post_load`` hook is supported\nfor a local file when it contains exactly one single statement.",
       "properties": {
         "type": {
           "const": "duckdb",

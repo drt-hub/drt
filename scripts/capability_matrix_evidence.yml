@@ -49,10 +49,12 @@ destinations:
       - tests/unit/test_mode_capability.py
       - tests/unit/test_plan_coverage.py
       - tests/unit/test_duckdb_destination_config.py
+      - tests/unit/test_duckdb_destination_hooks.py
       - tests/integration/test_duckdb_destination.py
+      - tests/integration/test_duckdb_destination_hooks.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER, keyed match_policy/fill_empty, staged truncate replacement, keyed backfill, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, and MotherDuck remain rejected. Non-default match_policy and fill_empty are rejected for replace and mirror.
+      - Managed CREATE/ALTER, keyed match_policy/fill_empty, staged truncate replacement, keyed backfill, destination-strategy mirror safety/guards, and transactional post_load hooks with a real interrupt watchdog are covered against real local DuckDB files; tracked/diff mirror, scope, and MotherDuck remain rejected. Non-default match_policy and fill_empty are rejected for replace and mirror. Destination post_load accepts exactly one single statement and uses the universal SQL comment because DuckDB has no native query tags or query history.
   sqlserver:
     evidence_tier: real local container
     cells:

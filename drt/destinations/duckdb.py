@@ -13,10 +13,12 @@ import json
 import math
 import threading
 import uuid
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
 
+from drt.config.hooks import HookSqlValidationError, validate_duckdb_hook_sql_shape
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.duckdb_types import (
@@ -35,6 +37,8 @@ from drt.destinations.sql_utils import (
     tag_query,
 )
 from drt.engine.guards import delete_guards_enabled, judge_delete_guards
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
+from drt.sources.hooks import execute_hook_statements
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -69,6 +73,18 @@ class _ContentFreeRowError(ValueError):
     def __init__(self, message: str, column_names: list[str]) -> None:
         super().__init__(message)
         self.column_names = column_names
+
+
+def _duckdb_hook_rejection(phase: str) -> SqlHookExecutionError:
+    return SqlHookExecutionError(
+        HookStatementOutcome(
+            phase=phase,
+            index=1,
+            status="failed",
+            duration_seconds=0.0,
+            error_code="hook_statement_not_allowed",
+        )
+    )
 
 
 def _database_key(database: str) -> str:
@@ -220,6 +236,46 @@ class DuckDBDestination:
             return int(row[0]) if row else 0
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one tagged, transactional DuckDB post_load statement.
+
+        DuckDB has no server-side statement timeout, but its Python connection
+        exposes ``interrupt()``. The shared hook executor runs that callback
+        from a daemon watchdog thread, then rolls back the dedicated phase
+        transaction before closing the fresh connection. A timeout therefore
+        remains bounded and is never reported as success.
+        """
+        assert isinstance(config, DuckDBDestinationConfig)
+        phase = str(context["phase"])
+        if len(statements) != 1:
+            raise _duckdb_hook_rejection(phase)
+        try:
+            validate_duckdb_hook_sql_shape(statements[0].sql)
+        except HookSqlValidationError:
+            raise _duckdb_hook_rejection(phase) from None
+
+        database = _database_key(config.database)
+        self._require_database_file(database)
+        driver = self._driver()
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: driver.connect(database),
+            begin=lambda connection: connection.execute("BEGIN TRANSACTION"),
+            execute=lambda connection, sql, _timeout: connection.execute(sql),
+            close=lambda connection: connection.close(),
+            commit=lambda connection: connection.commit(),
+            rollback=lambda connection: connection.rollback(),
+            cancel=lambda connection: connection.interrupt(),
+        )
 
     def _connect_for_write(self, config: DuckDBDestinationConfig) -> Any:
         database = _database_key(config.database)

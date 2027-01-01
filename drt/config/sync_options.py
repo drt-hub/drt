@@ -1540,6 +1540,15 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_post_load_cardinality(self) -> SyncConfig:
+        """Keep DuckDB's interruptible post_load phase to one statement."""
+        hooks = self.sync.hooks
+        if self.destination.type == "duckdb" and hooks is not None and hooks.post_load:
+            if len(hooks.post_load) != 1:
+                raise ValueError("DuckDB post_load requires exactly one hook item.")
+        return self
+
+    @model_validator(mode="after")
     def _check_ai_namespace_and_identity(self) -> SyncConfig:
         """Reserve the nested ``row.ai`` output namespace before extraction."""
         ai = self.sync.ai

@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **DuckDB destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): local file-backed DuckDB now accepts exactly one single-statement destination hook after finalization and guards, in a fresh explicit transaction. A bounded `Connection.interrupt()` watchdog provides per-statement timeouts; interrupted, failed, and ambiguous commit/connection outcomes fail closed, while hook failures remain partial and leave state promotion retryable. Real-file integration coverage, connector documentation, capability-matrix evidence, and generated schemas are included.
+
 - **ADR 0033 A1 read-only AI lookups:** `sync.ai.lookups` runs each declared
   static warehouse/database query once through `Source.extract`, bounds and
   indexes its results, and joins them after row masking. `context` values are

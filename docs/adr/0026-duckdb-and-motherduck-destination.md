@@ -147,11 +147,15 @@ does not currently implement snapshot diff (`drt/sources/duckdb.py:20-61`).
 
 ADR 0022 separates arbitrary hook execution from `QueryableDestination`: the
 first planned destination hook set is PostgreSQL, MySQL, ClickHouse, Snowflake
-and Databricks, while DuckDB is listed only among source-hook candidates
+and Databricks, while DuckDB was initially listed only among source-hook candidates
 (`docs/adr/0022-sync-hooks.md:106-141`, `:227-249`). A DuckDB destination must
 not claim hook support merely because it can run a scalar query. It may join the
-`SqlHookDestination` capability later only after timeout/cancellation,
-transaction, error and query-tag behavior satisfy ADR 0022's executor contract.
+  `SqlHookDestination` capability later only after timeout/cancellation,
+  transaction, error and query-tag behavior satisfy ADR 0022's executor contract.
+  That proof now exists for local file-backed DuckDB: the destination accepts
+  one statement, uses an explicit phase transaction, and bounds execution with
+  the Python driver's `interrupt()` watchdog. MotherDuck and ephemeral
+  Delta/Iceberg adapters remain excluded.
 
 ### State, history, DLQ and idempotency
 
@@ -428,7 +432,7 @@ smoke” means a checked-in real-I/O smoke, not a mock or a unit test.
 | PostgreSQL | Source + destination | Keyed upsert; `replace|mirror` (`postgres.py:146-160`, `:528-530`) | Source snapshot diff; destination plan available and managed DDL preview | Yes, including ledger/audit (`state/factory.py:141-164`) | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; no native tag in source (`sources/postgres.py:203-204`) | `tests/integration/local_sql/*`; warehouse state and ledger smokes |
 | MySQL | Source + destination | Keyed upsert; `replace|mirror` (`mysql.py:106-117`, `:590`) | No source snapshot diff; destination plan available | No warehouse state backend in factory | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; source tags unused (`sources/mysql.py:118-118`) | Local SQL smoke suite, including managed/match policy |
 | ClickHouse | Source + destination | `replace|mirror` (`clickhouse.py:92-92`) | No source snapshot diff; destination plan available; mirror diff supported | No warehouse state backend in factory | No destination backfill declaration | Source + destination hook candidate in ADR 0022 | SQL comment via `tag_query`; source tags unused (`sources/clickhouse.py:104-115`) | `tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py` |
-| DuckDB (local destination managed-table slice) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; staged `replace` with `truncate`; destination-strategy `mirror`; no tracked/diff mirror or scope | No source snapshot diff; destination plan available through read-only keyed target rows, physical replace-delete preview, and managed DDL preview (`destinations/query.py`, `engine/plan_coverage.py`) | No | Yes, keyed merge only; existing exact key constraint and integer/VARCHAR target types required | Source hook candidate in ADR 0022; no destination hook | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb_destination_config.py`, `tests/integration/test_duckdb_destination.py` |
+| DuckDB (local destination managed-table slice) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; staged `replace` with `truncate`; destination-strategy `mirror`; no tracked/diff mirror or scope | No source snapshot diff; destination plan available through read-only keyed target rows, physical replace-delete preview, and managed DDL preview (`destinations/query.py`, `engine/plan_coverage.py`) | No | Yes, keyed merge only; existing exact key constraint and integer/VARCHAR target types required | Source `pre_extract` and local file-backed destination `post_load` hooks; one statement with interrupt watchdog; MotherDuck remains deferred | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb_destination_config.py`, `tests/unit/test_duckdb_destination_hooks.py`, `tests/integration/test_duckdb_destination.py`, `tests/integration/test_duckdb_destination_hooks.py` |
 | SQLite | Source only (`sqlite.py:23-75`; registry source table) | None | No source snapshot diff; no destination plan | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only | Unit/source tests; no warehouse smoke |
 | Redshift | Source only (`redshift.py:30-144`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in Redshift live smoke |
 | SQL Server | Source only (`sqlserver.py:26-124`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in SQL Server live smoke |
@@ -680,7 +684,9 @@ Recommended answers for this Proposed ADR:
 12. **Should DuckDB destination implement ADR 0022 hooks in the first PR?**
     **Recommended: no.** Add `SqlHookDestination` only after the driver proves
     per-statement timeout/cancellation, transaction and tag semantics; scalar
-    queryability is insufficient.
+    queryability is insufficient. This recommendation applied to the initial
+    destination PR and is superseded for local file-backed DuckDB by the
+    2027-01-02 follow-up, whose real-file smoke proves the required contract.
 13. **When is windowed backfill eligible?** **Recommended: keyed `mode: merge`
     only, with explicit DuckDB key-equality tests and the same fail-closed
     capability registration used by ADR 0021.**
