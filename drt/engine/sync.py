@@ -2219,6 +2219,8 @@ def run_sync(
             entrypoint=effective_ai_entry_point,
             execution_enabled=allow_ai_execution,
             allow_plan_generation=generate_ai,
+            compute_diff=compute_diff,
+            capture_plan_payload=sync.sync._capture_plan_payload,
         )
         if extract_limit is not None:
             raise ValueError(
@@ -2285,6 +2287,8 @@ def run_sync(
         entrypoint=effective_ai_entry_point,
         execution_enabled=allow_ai_execution,
         allow_plan_generation=generate_ai,
+        compute_diff=compute_diff,
+        capture_plan_payload=sync.sync._capture_plan_payload,
     )
     if ai_config is not None and ai_config.mode == "batch":
         if ai_batch is None and (

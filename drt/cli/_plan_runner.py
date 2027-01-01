@@ -267,6 +267,8 @@ def compute_plan(
             dry_run=True,
             entrypoint="plan",
             allow_plan_generation=generate_ai,
+            compute_diff=True,
+            capture_plan_payload=include_values,
         )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None

@@ -221,6 +221,8 @@ def ensure_ai_execution_allowed(
     entrypoint: str = "library",
     execution_enabled: bool = False,
     allow_plan_generation: bool = False,
+    compute_diff: bool = False,
+    capture_plan_payload: bool = False,
 ) -> None:
     """Allow only the implemented realtime ``drt run`` execution path.
 
@@ -247,6 +249,12 @@ def ensure_ai_execution_allowed(
             raise ValueError(
                 "drt plan --generate-ai supports only sync.ai mode: realtime; "
                 "batch and narrative plans remain unavailable."
+            )
+        if not (dry_run and compute_diff and capture_plan_payload):
+            raise ValueError(
+                "drt plan --generate-ai requires dry_run=True, compute_diff=True, and "
+                "exact payload capture; no source extraction, provider call, or "
+                "destination write was made."
             )
         return
     if entrypoint in {"plan", "apply"}:

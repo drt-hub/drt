@@ -1660,6 +1660,7 @@ def test_ai_plan_rejects_missing_mapped_duckdb_column_before_provider_call(
         }
     )
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync.sync._capture_plan_payload = True
     probed: list[dict[str, Any]] = []
     real_compute_diff = diff_module.compute_diff
 
@@ -1677,6 +1678,7 @@ def test_ai_plan_rejects_missing_mapped_duckdb_column_before_provider_call(
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
             dry_run=True,
+            compute_diff=True,
             ai_client=client,
             allow_ai_execution=True,
             ai_entry_point="plan",
@@ -1733,9 +1735,11 @@ def test_ai_plan_review_and_payload_capture_mapped_output_columns(
 
 def test_ai_plan_generation_guards_before_first_model_call(tmp_path: Path) -> None:
     client = FakeAiClient(estimated_tokens=1)
+    sync = _sync(**_ai(batch_size=1, max_rows=1))
+    sync.sync._capture_plan_payload = True
     with pytest.raises(ValueError, match="max_rows guard"):
         run_sync(
-            _sync(**_ai(batch_size=1, max_rows=1)),
+            sync,
             _Source(
                 [
                     {"id": 1, "name": "Ada", "email": "ada@example.com"},
@@ -1760,9 +1764,11 @@ def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(
 ) -> None:
     _skip_destination_probe(monkeypatch)
     client = FakeAiClient(outcome=AiOutcome("invalid_output"))
+    sync = _sync(**_ai())
+    sync.sync._capture_plan_payload = True
     with pytest.raises(ValueError, match="no partial AI output"):
         run_sync(
-            _sync(**_ai()),
+            sync,
             _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
             _Destination(),
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
@@ -1775,6 +1781,35 @@ def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(
             generate_ai=True,
         )
     assert client.generated == 1
+
+
+def test_ai_plan_generation_refuses_writes_before_source_or_provider_calls(
+    tmp_path: Path,
+) -> None:
+    source = _Source([{"id": 1, "name": "Ada"}])
+    destination = _Destination()
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    sync = _sync(**_ai(batch_size=1))
+    sync.sync._capture_plan_payload = True
+
+    with pytest.raises(ValueError, match="dry_run=True.*compute_diff=True"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=False,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+    assert destination.calls == []
 
 
 def test_ai_plan_generation_reuses_skip_unchanged_cache_without_model_spend(
