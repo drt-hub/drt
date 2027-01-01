@@ -131,6 +131,7 @@ from drt.engine.narrative import (
     execute_narrative_request_plan,
     materialize_narrative_snapshot,
 )
+from drt.engine.narrative_artifact import read_narrative_artifact
 from drt.engine.observer import (
     NullObserver,
     SyncObserver,
@@ -5566,43 +5567,71 @@ def _run_sync_body(
         narrative_config = ai_config.narrative
         try:
             assert ai_adapter is not None
-            snapshot = materialize_narrative_snapshot(narrative_snapshot_records, narrative_config)
-            plan = build_narrative_request_plan(snapshot, sync, ai_adapter)
-            narrative_execution = execute_narrative_request_plan(plan, sync, ai_adapter)
             if narrative_artifact_writer is None:
                 raise NarrativeEngineError(
-                    "sync.ai.narrative artifact delivery is available only through drt run."
+                    "sync.ai.narrative requires an artifact writer before provider generation."
                 )
-            artifact_path = narrative_artifact_writer(
+            snapshot = materialize_narrative_snapshot(narrative_snapshot_records, narrative_config)
+            narrative_run_id = total_result.sync_run_id or new_correlation_id()
+            existing_artifact = read_narrative_artifact(
                 project_dir,
                 sync_name=sync.name,
-                sync_run_id=total_result.sync_run_id or new_correlation_id(),
+                sync_run_id=narrative_run_id,
                 ai_provider=ai_config.provider,
                 ai_model=ai_config.model,
                 narrative=narrative_config,
                 snapshot=snapshot,
-                plan=plan,
-                execution=narrative_execution,
             )
-            total_result.ai_narrative = {
-                "status": "delivered",
-                "input": narrative_config.input,
-                "row_count": snapshot.row_count,
-                "digest": snapshot.digest,
-                "order_by": list(snapshot.order_by),
-                "snapshot_key": snapshot.snapshot_key,
-                "delivery": "run_artifact",
-                "artifact_path": artifact_path,
-                "provider_calls": narrative_execution.calls,
-                "generation": "validated",
-                "budget": {
-                    "rows": plan.reservation.rows,
-                    "chunks": plan.reservation.chunks,
-                    "calls": plan.reservation.calls,
-                    "input_tokens": plan.reservation.input_tokens,
-                    "output_tokens": plan.reservation.output_tokens,
-                },
-            }
+            if existing_artifact is not None:
+                artifact_path, payload = existing_artifact
+                budget = payload["budget"]
+                provider_calls = payload["provider_calls"]
+                total_result.ai_narrative = {
+                    "status": "delivered",
+                    "input": narrative_config.input,
+                    "row_count": snapshot.row_count,
+                    "digest": snapshot.digest,
+                    "order_by": list(snapshot.order_by),
+                    "snapshot_key": snapshot.snapshot_key,
+                    "delivery": "run_artifact",
+                    "artifact_path": artifact_path,
+                    "provider_calls": provider_calls,
+                    "generation": "reused",
+                    "budget": budget,
+                }
+            else:
+                plan = build_narrative_request_plan(snapshot, sync, ai_adapter)
+                narrative_execution = execute_narrative_request_plan(plan, sync, ai_adapter)
+                artifact_path = narrative_artifact_writer(
+                    project_dir,
+                    sync_name=sync.name,
+                    sync_run_id=narrative_run_id,
+                    ai_provider=ai_config.provider,
+                    ai_model=ai_config.model,
+                    narrative=narrative_config,
+                    snapshot=snapshot,
+                    plan=plan,
+                    execution=narrative_execution,
+                )
+                total_result.ai_narrative = {
+                    "status": "delivered",
+                    "input": narrative_config.input,
+                    "row_count": snapshot.row_count,
+                    "digest": snapshot.digest,
+                    "order_by": list(snapshot.order_by),
+                    "snapshot_key": snapshot.snapshot_key,
+                    "delivery": "run_artifact",
+                    "artifact_path": artifact_path,
+                    "provider_calls": narrative_execution.calls,
+                    "generation": "validated",
+                    "budget": {
+                        "rows": plan.reservation.rows,
+                        "chunks": plan.reservation.chunks,
+                        "calls": plan.reservation.calls,
+                        "input_tokens": plan.reservation.input_tokens,
+                        "output_tokens": plan.reservation.output_tokens,
+                    },
+                }
         except NarrativeEngineError as exc:
             reason = str(exc)
             total_result.ai_narrative = {

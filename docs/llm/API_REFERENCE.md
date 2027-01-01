@@ -387,6 +387,7 @@ sync:                       # optional: all fields have defaults
     # deliver_if filters schema-valid fresh results and cache hits before destination delivery;
     # on_failure: deliver_without_ai cannot be combined with deliver_if or output_columns.
     narrative:                 # ADR 0032: bounded run-level artifact narrative
+      # Gemini and openai_compatible are not supported for narrative yet.
       input: prepared_rows     # only accepted input shape
       prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
       # prompt_file: prompts/weekly-narrative.md  # bounded, project-relative UTF-8 Jinja file

@@ -655,6 +655,17 @@ class AiConfig(BaseModel):
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
                 "narrative execution is realtime-only in the first slice."
             )
+        if self.narrative is not None and self.provider == "openai_compatible":
+            raise ValueError(
+                "sync.ai.narrative with provider 'openai_compatible' is not supported yet; "
+                "the endpoint cannot provide the verified token estimate narrative preflight "
+                "requires."
+            )
+        if self.narrative is not None and self.provider == "gemini":
+            raise ValueError(
+                "sync.ai.narrative with provider 'gemini' is not supported yet; "
+                "Gemini does not accept the bounded chunk schema keywords narrative uses."
+            )
         if self.narrative is not None and self.provider in {"openai", "openai_compatible"}:
             _validate_openai_schema(self.narrative.output_schema)
         if self.mode == "batch":

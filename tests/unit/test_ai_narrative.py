@@ -254,6 +254,66 @@ def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
 
 
 @pytest.mark.parametrize(
+    ("provider", "message"),
+    [
+        ("openai_compatible", "openai_compatible.*not supported yet"),
+        ("gemini", "gemini.*not supported yet"),
+    ],
+)
+def test_narrative_rejects_providers_without_the_required_schema_or_token_contract(
+    provider: str, message: str
+) -> None:
+    config: dict[str, Any] = {
+        "name": "narrative",
+        "model": "narrative-model",
+        "destination": {"type": "rest_api", "url": "https://example.invalid"},
+        "sync": {
+            "ai": {
+                "provider": provider,
+                "model": "model",
+                "prompt": "unused",
+                "output_schema": {"type": "object"},
+                "narrative": _narrative(),
+            }
+        },
+    }
+    if provider == "openai_compatible":
+        config["sync"]["ai"].update(
+            {
+                "base_url": "https://llm.example.invalid/v1",
+                "auth": {"api_key_env": "TEST_KEY"},
+            }
+        )
+    with pytest.raises(ValueError, match=message):
+        SyncConfig.model_validate(config)
+
+
+def test_required_narrative_rejects_append_only_full_insert_sync() -> None:
+    config: dict[str, Any] = {
+        "name": "narrative",
+        "model": "SELECT 1",
+        "destination": {
+            "type": "duckdb",
+            "database": "data.db",
+            "table": "main.rows",
+            "mode": "insert",
+        },
+        "sync": {
+            "mode": "full",
+            "ai": {
+                "provider": "anthropic",
+                "model": "model",
+                "prompt": "unused",
+                "output_schema": {"type": "object"},
+                "narrative": _narrative(on_error="fail"),
+            },
+        },
+    }
+    with pytest.raises(ValueError, match=r"narrative\.on_error: fail.*destination\.mode: insert"):
+        SyncConfig.model_validate(config)
+
+
+@pytest.mark.parametrize(
     ("overrides", "message"),
     [
         ({"prompt": "{{ rows |"}, "sync.ai.narrative.prompt"),
@@ -418,6 +478,74 @@ def test_narrative_run_executes_after_load_and_writes_only_the_artifact(tmp_path
     assert "[REDACTED]" in client.requests[0].prompt
     assert client.generated == 2
     assert source.extract_calls == 1
+
+
+def test_narrative_requires_artifact_writer_before_provider_generation(tmp_path: Path) -> None:
+    sync = _sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        }
+    )
+    client = _NarrativeSequenceClient([AiOutcome("success", output={"narrative": "unused"})])
+
+    result = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        sync_run_id="writer-required",
+    )
+
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["status"] == "skipped"
+    assert client.generated == 0
+
+
+def test_narrative_reuses_existing_run_artifact_without_provider_call(tmp_path: Path) -> None:
+    sync = _sync(
+        delivery={
+            "type": "run_artifact",
+            "path": "narratives/{sync_name}/{sync_run_id}.json",
+        }
+    )
+    first_client = _NarrativeSequenceClient(
+        [AiOutcome("success", output={"narrative": "reusable"})]
+    )
+    first = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+        sync_run_id="reused-run",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+    assert first.ai_narrative is not None
+    assert first_client.generated == 1
+
+    second_client = _NarrativeSequenceClient([])
+    second = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+        sync_run_id="reused-run",
+        narrative_artifact_writer=write_narrative_artifact,
+    )
+
+    assert second.ai_narrative is not None
+    assert second.ai_narrative["generation"] == "reused"
+    assert second.ai_narrative["provider_calls"] == 1
+    assert second_client.generated == 0
 
 
 def test_narrative_artifact_reuses_identical_payload_and_rejects_changes(tmp_path: Path) -> None:

@@ -483,7 +483,17 @@ summaries, credentials or raw provider errors. `on_error: skip` leaves the
 table run successful and records a bounded warning; `on_error: fail` records a
 partial/failed run and does not advance its watermark. `skip_unchanged`,
 destination-row delivery, Slack/alert delivery, Claude Code, and batch mode are
-not supported yet. A delivery-unknown provider outcome is not retried.
+not supported yet. Narrative does not support Gemini or OpenAI-compatible
+providers yet: Gemini rejects the bounded chunk schema, and compatible
+endpoints do not provide the verified token estimate required by preflight.
+Required narratives (`on_error: fail`) are also rejected for append-only
+`destination.mode: insert`, including full syncs, because a failed narrative
+would otherwise make a rerun duplicate destination rows. Before any provider
+generation, `drt run` requires the artifact writer and reuses an existing
+matching run-scoped artifact without calling the provider again. A crash after
+generation but before the atomic artifact write can still regenerate the
+narrative; no separate durable generation ledger is used. A delivery-unknown
+provider outcome is not retried.
 
 ### Repository prompt files
 

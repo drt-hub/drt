@@ -85,6 +85,13 @@ destination-row target can follow once its write and replay contract is
 specified. Slack-style messages and alerts remain later targets because they
 are human-visible external side effects with no generic deduplication proof.
 
+For the first implementation, Gemini and OpenAI-compatible providers are
+explicitly rejected. Gemini does not accept the bounded chunk schema's
+`maxLength`/`maxItems` constraints, while OpenAI-compatible endpoints do not
+provide the verified token estimate needed to reserve narrative spend. The
+simplest safe boundary is configuration validation rather than provider-
+specific schema translation or a guessed tokenizer.
+
 This is a proposed design, not an implementation promise. The ordinary-sync
 recipe at the end of this ADR is usable today and should be documented even if
 the full narrative lifecycle is not immediately implemented.
@@ -275,6 +282,18 @@ request may have been accepted makes the narrative outcome
 logical narrative automatically. A known successful model result may be
 reused for an idempotent artifact or keyed table delivery, but the model call
 and the delivery call are separate commit boundaries.
+
+Before any provider generation, the supported run path requires its artifact
+writer and checks the run-scoped artifact. A valid matching artifact is reused
+without another provider call. This is deliberately not a durable generation
+ledger: a crash after generation but before the atomic artifact write can
+regenerate the narrative on a later attempt.
+
+Required narrative failure (`on_error: fail`) is rejected for append-only
+`destination.mode: insert`, including `sync.mode: full`. Otherwise the normal
+destination rows could commit, the narrative could fail, and a rerun could
+append those rows a second time. Use a keyed merge destination or
+`on_error: skip` for that shape.
 
 ### 8. Masking and privacy
 
