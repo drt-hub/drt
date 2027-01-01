@@ -345,8 +345,8 @@ class PipedriveDestinationConfig(DescribableConfig):
     api_token_env: str | None = "PIPEDRIVE_API_TOKEN"
     # Default is https://api.pipedrive.com/api/v2; override for a different host.
     base_url: str | None = None
-    object: Literal["person"] = "person"  # organization / deal come in follow-up PRs
-    match_field: Literal["email", "name", "phone"] = "email"
+    object: Literal["person", "organization", "deal"] = "person"
+    match_field: Literal["email", "name", "phone", "title"] = "email"
     # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
     retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
@@ -377,6 +377,20 @@ class PipedriveDestinationConfig(DescribableConfig):
     def _check_api_token(self) -> PipedriveDestinationConfig:
         if not self.api_token and not self.api_token_env:
             raise ValueError("api_token or api_token_env is required.")
+        allowed_match_fields = {
+            "person": {"email", "name", "phone"},
+            # Pipedrive's exact organization search supports name (among other broad
+            # search fields), but only name is a stable entity key exposed by this
+            # connector. Deals have the analogous title search key.
+            "organization": {"name"},
+            "deal": {"title"},
+        }
+        if self.match_field not in allowed_match_fields[self.object]:
+            supported = ", ".join(sorted(allowed_match_fields[self.object]))
+            raise ValueError(
+                f"match_field {self.match_field!r} is not supported for Pipedrive "
+                f"object {self.object!r}; use one of: {supported}."
+            )
         return self
 
 

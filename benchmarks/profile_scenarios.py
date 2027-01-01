@@ -122,13 +122,11 @@ def _find_function(
     matches = [
         key
         for key in stats.stats
-        if key[0].replace("\\", "/").endswith(filename_suffix)
-        and key[2] == function_name
+        if key[0].replace("\\", "/").endswith(filename_suffix) and key[2] == function_name
     ]
     if len(matches) != 1:
         raise RuntimeError(
-            f"cProfile expected one {filename_suffix}:{function_name} entry; "
-            f"found {len(matches)}"
+            f"cProfile expected one {filename_suffix}:{function_name} entry; found {len(matches)}"
         )
     return matches[0]
 
@@ -316,9 +314,7 @@ def write_profile_result(result: ProfileResult, profiles_dir: Path) -> Path:
     """Write one profile JSON under ``profiles_dir`` and return its path."""
     profiles_dir.mkdir(parents=True, exist_ok=True)
     timestamp_slug = result.timestamp.replace("-", "").replace(":", "").replace(".", "")
-    path = profiles_dir / (
-        f"{timestamp_slug}-{result.scenario}-{result.git_commit[:8]}.json"
-    )
+    path = profiles_dir / (f"{timestamp_slug}-{result.scenario}-{result.git_commit[:8]}.json")
     path.write_text(json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n")
     return path
 
