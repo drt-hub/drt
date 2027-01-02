@@ -20,7 +20,7 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
@@ -382,12 +382,20 @@ class GeminiAdapter(AiClient):
         return schema
 
     def render_narrative_request(self, config: AiConfig, narrative: Any, prompt: str) -> AiRequest:
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'gemini'.")
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'gemini'.")
         narrative_schema = provider_compatible_schema(config.provider, narrative.output_schema)
         _validate_schema(narrative_schema)
-        return replace(
-            self.render_request(config, prompt),
+        return AiRequest(
+            model=config.model,
+            prompt=prompt,
             output_schema=narrative_schema,
+            system_prompt=context_preamble(config),
             max_output_tokens=narrative.max_output_tokens,
+            api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
 
     @staticmethod
@@ -621,7 +629,11 @@ class GeminiAdapter(AiClient):
         return finish(AiOutcome("success", output=output, usage=usage, stop_reason="STOP"))
 
     def ensure_available(self, config: AiConfig) -> None:
-        schema = self.output_schema(config)
+        if config.narrative is not None:
+            schema = provider_compatible_schema(config.provider, config.narrative.output_schema)
+            _validate_schema(schema)
+        else:
+            schema = self.output_schema(config)
         if config.model is None:
             raise ValueError("sync.ai.model is required for provider 'gemini'.")
         if config.auth is None:

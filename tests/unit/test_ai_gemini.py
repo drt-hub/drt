@@ -11,6 +11,7 @@ import pytest
 
 from drt.ai import GeminiAdapter, get_ai_client
 from drt.ai.contract import AiProviderError, AiRequest, AiUsage
+from drt.ai.schema import provider_compatible_schema
 from drt.config.ai import AiConfig, AiNarrativeConfig
 
 
@@ -160,6 +161,51 @@ def test_gemini_bounded_summary_requests_strip_locally_enforced_keywords() -> No
             output_schema=bounded_schema,
         )
     )
+
+
+def test_gemini_schema_adaptation_preserves_property_names_that_match_bounds_keywords() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "maxLength": {"type": "string", "maxLength": 8},
+            "maxItems": {"type": "array", "items": {"type": "string", "maxItems": 1}},
+        },
+        "required": ["maxLength", "maxItems"],
+    }
+
+    adapted = provider_compatible_schema("gemini", schema)
+
+    assert set(adapted["properties"]) == {"maxLength", "maxItems"}
+    assert "maxLength" not in adapted["properties"]["maxLength"]
+    assert "maxItems" not in adapted["properties"]["maxItems"]["items"]
+
+
+def test_gemini_narrative_preflight_uses_narrative_schema_not_unused_row_schema() -> None:
+    narrative = {
+        "prompt": "Summarize",
+        "output_schema": {
+            "type": "object",
+            "properties": {"summary": {"type": "string", "maxLength": 8}},
+            "required": ["summary"],
+        },
+        "order_by": ["id"],
+        "key": "summary",
+    }
+    config = _config(
+        output_schema={"type": "object", "maxLength": 1},
+        narrative=narrative,
+    )
+    assert config.narrative is not None
+
+    adapter = GeminiAdapter()
+    request = adapter.render_narrative_request(config, config.narrative, "narrative prompt")
+    adapter.ensure_available(config)
+
+    assert request.output_schema == {
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+    }
 
 
 def test_gemini_count_request_includes_system_instruction_exactly_as_generation() -> None:
