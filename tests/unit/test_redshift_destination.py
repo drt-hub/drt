@@ -332,6 +332,34 @@ def test_merge_type_contract_rejects_invalid_json_and_numeric_overflow() -> None
         )
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_merge_type_contract_rejects_non_finite_decimal_floats(value: float) -> None:
+    with pytest.raises(OverflowError, match="finite"):
+        RedshiftDestination._bind_value(
+            value, _TargetColumn("amount", "decimal", numeric_precision=6, numeric_scale=2)
+        )
+
+
+def test_merge_rejects_decimal_float_rounding_before_staging() -> None:
+    conn = _merge_connection()
+    conn.cur.metadata_rows = [
+        ("id", "integer", None, None, None),
+        ("amount", "numeric", None, 6, 2),
+    ]
+    destination = RedshiftDestination()
+
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(OverflowError, match="lose scale"):
+            destination.load(
+                [{"id": 1, "amount": 1.234}],
+                _merge_config(),
+                SyncOptions(mode="upsert"),
+            )
+
+    assert conn.rollbacks == 1
+    assert not any(statement.startswith("CREATE TEMP TABLE") for statement, _ in conn.cur.calls)
+
+
 def test_merge_datetime_kind_mismatch_is_a_batch_error() -> None:
     conn = _DriverConnection()
     conn.cur.metadata_rows = [("at", "timestamp with time zone", None, None, None)]

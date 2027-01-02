@@ -346,8 +346,13 @@ class RedshiftDestination(BaseSqlDestination):
         if kind in {"decimal", "numeric", "real", "double precision", "float", "float4", "float8"}:
             if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
                 raise TypeError(f"Redshift numeric column {column.name!r} requires a number.")
-            if column.numeric_precision is not None and isinstance(value, (int, Decimal)):
-                decimal_value = Decimal(value)
+            if kind in {"decimal", "numeric"}:
+                decimal_value = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+                if not decimal_value.is_finite():
+                    raise OverflowError(
+                        f"Redshift numeric column {column.name!r} requires a finite value."
+                    )
+            if kind in {"decimal", "numeric"} and column.numeric_precision is not None:
                 digits = len(decimal_value.as_tuple().digits)
                 exponent = decimal_value.as_tuple().exponent
                 scale = max(0, -exponent) if isinstance(exponent, int) else 0
