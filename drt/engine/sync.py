@@ -294,11 +294,20 @@ def _outcome_aware_run_complete(
     *,
     stream_consumed: bool,
     contract_failed: bool,
+    allow_failed_rows: bool = False,
+    allow_interrupted: bool = False,
 ) -> bool:
     """Return whether an outcome-aware destination may commit this run."""
     # Error metadata without a failed count still means delivery was not clean.
-    failed = bool(result.failed or result.errors or result.row_errors)
-    return stream_consumed and not result.interrupted and not failed and not contract_failed
+    failed = bool(result.errors or (result.failed and not allow_failed_rows))
+    if not allow_failed_rows:
+        failed = failed or bool(result.row_errors)
+    return (
+        stream_consumed
+        and (allow_interrupted or not result.interrupted)
+        and not failed
+        and not contract_failed
+    )
 
 
 def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
@@ -5754,10 +5763,25 @@ def _run_sync_body(
     if (
         not dry_run
         and isinstance(destination, OutcomeAwareFinalizer)
+        and (extract_limit is None or sync.sync.mode == "replace")
         and _outcome_aware_run_complete(
             total_result,
             stream_consumed=stream_consumed,
             contract_failed=contract_failed,
+            allow_failed_rows=(
+                sync.destination.type == "duckdb"
+                and sync.sync.mode == "replace"
+                and sync.sync.on_error == "skip"
+                and total_result.failed > 0
+                and bool(total_result.row_errors)
+            ),
+            allow_interrupted=(
+                sync.destination.type == "duckdb"
+                and sync.sync.mode == "replace"
+                and extract_limit is None
+                and stream_consumed
+                and total_result.failed == 0
+            ),
         )
     ):
         sync.sync._outcome_aware_commit_attempted = True

@@ -265,6 +265,59 @@ def test_sqlserver_replace_swap_cuts_over_plain_table_and_cleans_shadow(sqlserve
     assert _tables_like(sqlserver, "drt_sqlserver_replace_swap__drt_old[_]%") == []
 
 
+def test_sqlserver_mirror_abort_sync_drops_stage_without_mirror_delete(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_outcome_mirror_abort"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
+    config = _config(sqlserver, table, mode="merge", upsert_key=["id"])
+    options = SyncOptions(mode="mirror")
+    destination = SQLServerDestination()
+
+    try:
+        destination.load([{"id": 1, "name": "new"}], config, options)
+        destination.abort_sync(config, options)
+
+        assert _rows(
+            sqlserver,
+            f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]",
+        ) == [(1, "new"), (99, "stale")]
+        assert (
+            _tables_like(sqlserver, "drt_sqlserver_outcome_mirror_abort__drt_mirror_keys_%") == []
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+
+def test_sqlserver_replace_swap_abort_sync_drops_shadow_and_preserves_target(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_outcome_swap_abort"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'old')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+
+    try:
+        destination.load([{"id": 1, "name": "new"}], config, options)
+        destination.abort_sync(config, options)
+
+        assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
+            (99, "old")
+        ]
+        assert _tables_like(sqlserver, "drt_sqlserver_outcome_swap_abort__drt_swap_%") == []
+    finally:
+        destination.reset_write_state(config, options)
+
+
 def test_sqlserver_replace_swap_preserves_preexisting_deterministic_shadow(
     sqlserver: Any,
 ) -> None:

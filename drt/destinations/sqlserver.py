@@ -153,6 +153,39 @@ class SQLServerDestination(BaseSqlDestination):
         self._mirror_stage_table = None
         self._mirror_aborted = False
 
+    def commit_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Commit a complete staged mirror or swap replacement.
+
+        ``replace_strategy: truncate`` writes the live table during ``load``;
+        its finalization is intentionally a no-op, so this preserves that
+        shipped behavior while the staged modes use the outcome-aware gate.
+        """
+        self.finalize_sync(config, sync_options)
+        return None
+
+    def abort_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Discard incomplete mirror keys or an uncut-over swap shadow."""
+        assert isinstance(config, SQLServerDestinationConfig)
+        if sync_options.mode == "mirror":
+            self.abort_mirror(config, sync_options)
+            return
+        if (
+            sync_options.mode == "replace"
+            and sync_options.replace_strategy == "swap"
+            and self._swap_shadow_created
+            and self._swap_shadow_name is not None
+            and not self._swap_cutover_attempted
+        ):
+            self._drop_abandoned_shadow(config, self._swap_shadow_name)
+
     def _drop_abandoned_shadow(self, config: SQLServerDestinationConfig, shadow: str) -> None:
         """Best effort: the run has already failed, so never raise from here."""
         try:

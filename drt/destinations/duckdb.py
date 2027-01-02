@@ -2199,6 +2199,63 @@ class DuckDBDestination:
             self._mirror_keys = None
             self._mirror_load_failed = False
 
+    def commit_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Commit the destructive boundary after the engine proves completion.
+
+        DuckDB replacement and mirror writes already accumulate their work in
+        this destination instance.  Returning ``None`` preserves the existing
+        load-result accounting while moving the destructive finalization under
+        the outcome-aware engine gate.
+        """
+        assert isinstance(config, DuckDBDestinationConfig)
+        if sync_options.mode == "replace":
+            self._finalize_replace(config, sync_options)
+            return None
+        if sync_options.mode == "mirror":
+            try:
+                self._finalize_mirror(config, sync_options)
+                return None
+            finally:
+                self._mirror_keys = None
+                self._mirror_load_failed = False
+        return None
+
+    def abort_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Discard incomplete replacement staging without changing the target."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        if sync_options.mode == "replace":
+            connection = self._connection
+            stage = self._replace_stage_table
+            if connection is not None and stage is not None:
+                try:
+                    connection.rollback()
+                except Exception:
+                    # DuckDB may already have auto-committed the last stage
+                    # DDL; the TEMP relation is still safe to discard.
+                    pass
+                self._execute(
+                    connection,
+                    f"DROP TABLE IF EXISTS {double_quote_ident_part(stage)}",
+                    sync_options,
+                )
+            self._replace_stage_table = None
+            self._replace_presence_column = None
+            self._replace_aborted = False
+        elif sync_options.mode == "mirror":
+            # Mirror's keyed upserts are live per-batch writes; there is no
+            # physical staging relation to remove.  Clear only the pending
+            # finalization state, so an incomplete run cannot issue its delete.
+            self._mirror_keys = None
+            self._mirror_load_failed = False
+
     def _finalize_mirror(
         self,
         config: DuckDBDestinationConfig,
