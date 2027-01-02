@@ -88,7 +88,10 @@ post-mask group and `group_summary_delivery.type: run_artifact` for validated
 output. Counts and sums belong in source SQL. This is not `sync.ai.narrative`;
 batch, plan/apply, compare/preview, lookups, degraded row delivery, and
 providers without bounded token/schema support are rejected as not supported
-yet. Set `sync.ai.on_error: skip`; `fail` is not supported yet. Group calls are
+yet. Gemini is supported for bounded narratives and group summaries: its
+internal `maxLength`/`maxItems` schema bounds are removed from requests and
+checked locally; violations fail closed and skip the summary. Set
+`sync.ai.on_error: skip`; `fail` is not supported yet. Group calls are
 not automatically retried, and a skipped summary is not retried automatically.
 The run reuses a matching existing artifact before spending; concurrent or
 crashed runs can still pay twice. See `docs/guides/ai-step.md`.

@@ -11,7 +11,7 @@ import pytest
 
 from drt.ai import GeminiAdapter, get_ai_client
 from drt.ai.contract import AiProviderError, AiRequest, AiUsage
-from drt.config.ai import AiConfig
+from drt.config.ai import AiConfig, AiNarrativeConfig
 
 
 def _config(**overrides: Any) -> AiConfig:
@@ -112,6 +112,54 @@ def test_gemini_request_uses_header_and_full_count_request(monkeypatch: pytest.M
     expected_generation_body = dict(count_body["generateContentRequest"])
     expected_generation_body.pop("model")
     assert generated_body == expected_generation_body
+
+
+def test_gemini_bounded_summary_requests_strip_locally_enforced_keywords() -> None:
+    bounded_schema = {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string", "maxLength": 8},
+            "labels": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+        },
+        "required": ["summary", "labels"],
+    }
+    adapter = GeminiAdapter()
+    group_request = adapter.render_request(
+        _config(
+            group_by=["segment"],
+            group_summary_delivery={
+                "type": "run_artifact",
+                "path": "summaries/{sync_name}/{sync_run_id}.json",
+            },
+            output_schema=bounded_schema,
+        ),
+        "group prompt",
+    )
+    narrative = AiNarrativeConfig.model_validate(
+        {
+            "prompt": "narrative prompt",
+            "output_schema": bounded_schema,
+            "order_by": ["id"],
+            "key": "summary",
+        }
+    )
+    narrative_request = adapter.render_narrative_request(_config(), narrative, "narrative prompt")
+
+    for request in (group_request, narrative_request):
+        schema = request.output_schema
+        assert "maxLength" not in schema["properties"]["summary"]
+        assert "maxItems" not in schema["properties"]["labels"]
+
+    adapter.ensure_available(
+        _config(
+            group_by=["segment"],
+            group_summary_delivery={
+                "type": "run_artifact",
+                "path": "summaries/{sync_name}/{sync_run_id}.json",
+            },
+            output_schema=bounded_schema,
+        )
+    )
 
 
 def test_gemini_count_request_includes_system_instruction_exactly_as_generation() -> None:

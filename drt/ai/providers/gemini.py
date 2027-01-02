@@ -35,6 +35,7 @@ from drt.ai.contract import (
     AiUsage,
     parse_ai_output,
 )
+from drt.ai.schema import provider_compatible_schema
 from drt.config.ai import AiConfig
 from drt.config.ai_prompt import context_preamble
 from drt.destinations.retry import parse_retry_after
@@ -356,15 +357,15 @@ class GeminiAdapter(AiClient):
     usage_metadata: dict[str, Any] = field(default_factory=dict, init=False)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        _validate_schema(config.output_schema)
         if config.model is None:
             raise ValueError("sync.ai.model is required for provider 'gemini'.")
         if config.auth is None:
             raise ValueError("sync.ai.auth is required for provider 'gemini'.")
+        schema = self.output_schema(config)
         return AiRequest(
             model=config.model,
             prompt=prompt,
-            output_schema=self.output_schema(config),
+            output_schema=schema,
             max_output_tokens=config.max_output_tokens,
             system_prompt=context_preamble(config),
             api_key_env=config.auth.api_key_env,
@@ -372,13 +373,20 @@ class GeminiAdapter(AiClient):
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
-        _validate_schema(config.output_schema)
-        return config.output_schema
+        schema = (
+            provider_compatible_schema(config.provider, config.output_schema)
+            if config.group_by is not None
+            else config.output_schema
+        )
+        _validate_schema(schema)
+        return schema
 
     def render_narrative_request(self, config: AiConfig, narrative: Any, prompt: str) -> AiRequest:
+        narrative_schema = provider_compatible_schema(config.provider, narrative.output_schema)
+        _validate_schema(narrative_schema)
         return replace(
             self.render_request(config, prompt),
-            output_schema=narrative.output_schema,
+            output_schema=narrative_schema,
             max_output_tokens=narrative.max_output_tokens,
         )
 
@@ -613,7 +621,7 @@ class GeminiAdapter(AiClient):
         return finish(AiOutcome("success", output=output, usage=usage, stop_reason="STOP"))
 
     def ensure_available(self, config: AiConfig) -> None:
-        _validate_schema(config.output_schema)
+        schema = self.output_schema(config)
         if config.model is None:
             raise ValueError("sync.ai.model is required for provider 'gemini'.")
         if config.auth is None:
@@ -621,7 +629,7 @@ class GeminiAdapter(AiClient):
         request = AiRequest(
             model=config.model,
             prompt="",
-            output_schema=config.output_schema,
+            output_schema=schema,
             max_output_tokens=config.max_output_tokens,
             api_key_env=config.auth.api_key_env,
             provider=config.provider,

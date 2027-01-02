@@ -277,16 +277,9 @@ def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("provider", "message"),
-    [
-        ("openai_compatible", "openai_compatible.*not supported yet"),
-        ("gemini", "gemini.*not supported yet"),
-    ],
-)
-def test_narrative_rejects_providers_without_the_required_schema_or_token_contract(
-    provider: str, message: str
-) -> None:
+def test_narrative_rejects_provider_without_the_required_token_contract() -> None:
+    provider = "openai_compatible"
+    message = "openai_compatible.*not supported yet"
     config: dict[str, Any] = {
         "name": "narrative",
         "model": "narrative-model",
@@ -310,6 +303,35 @@ def test_narrative_rejects_providers_without_the_required_schema_or_token_contra
         )
     with pytest.raises(ValueError, match=message):
         SyncConfig.model_validate(config)
+
+
+def test_gemini_narrative_uses_compatible_chunk_schema_and_enforces_bounds_locally() -> None:
+    sync = _sync_with_ai(provider="gemini", auth={"api_key_env": "GEMINI_API_KEY"})
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-28"}, {"report_week": "2026-12-29"}],
+        sync.sync.ai.narrative,
+    )
+    client = _NarrativeSequenceClient(
+        [
+            AiOutcome(
+                "success",
+                output={
+                    "observations": ["x" * (MAX_NARRATIVE_CHUNK_TEXT + 1)],
+                    "source_refs": ["chunk:0"],
+                },
+            )
+        ]
+    )
+
+    plan = build_narrative_request_plan(snapshot, sync, client)
+
+    chunk_schema = plan.chunks[0].request.output_schema
+    assert "maxItems" not in chunk_schema["properties"]["observations"]
+    assert "maxLength" not in chunk_schema["properties"]["observations"]["items"]
+    with pytest.raises(NarrativeEngineError, match="chunk output failed its schema"):
+        execute_narrative_request_plan(plan, sync, client)
+    assert client.generated == 1
 
 
 def test_narrative_rejects_fail_policy_as_not_supported_yet() -> None:

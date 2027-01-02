@@ -16,6 +16,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from drt.ai.contract import AiClient, AiOutcome, AiRequest
+from drt.ai.schema import provider_compatible_schema
 from drt.config.ai import MAX_GROUP_SUMMARY_INPUT_BYTES, AiConfig
 from drt.config.models import SyncConfig
 from drt.templates.renderer import render_sandboxed_template_with_context
@@ -211,7 +212,13 @@ def build_group_summary_plan(
         try:
             prompt = _render_prompt(template, group)
             request = client.render_request(ai_config, prompt)
-            request = replace(request, max_output_tokens=ai_config.max_output_tokens)
+            request = replace(
+                request,
+                output_schema=provider_compatible_schema(
+                    request.provider, ai_config.output_schema
+                ),
+                max_output_tokens=ai_config.max_output_tokens,
+            )
             # Group calls are deliberately one-shot.  The complete request
             # plan is the spend ceiling; retrying estimation or generation
             # would make that reservation misleading.

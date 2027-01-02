@@ -534,9 +534,11 @@ capture stops at the first narrative limit, while normal extraction and
 destination delivery continue for every row. A skipped narrative is not
 retried automatically, even when the normal watermark advances. `skip_unchanged`,
 destination-row delivery, Slack/alert delivery, Claude Code, and batch mode are
-not supported yet. Narrative does not support Gemini or OpenAI-compatible
-providers yet: Gemini rejects the bounded chunk schema, and compatible
-endpoints do not provide the verified token estimate required by preflight.
+not supported yet. OpenAI-compatible endpoints do not provide the verified
+token estimate required by preflight. Gemini is supported for narrative and
+group-summary execution: drt removes the internal `maxLength`/`maxItems`
+keywords from Gemini requests and validates those bounds locally on each
+response; a violation fails closed and skips the summary.
 `on_error: fail` is rejected during configuration validation as not supported
 yet. Before any provider generation, `drt run` requires the artifact writer and
 reuses an existing matching run-scoped artifact without calling the provider
@@ -1401,7 +1403,11 @@ rejects the documented unenforced constraints `minLength`, `maxLength`,
 `minProperties`, `maxProperties`, `uniqueItems`, `contains`, `minContains`,
 and `maxContains`, plus the documented ignored `default` annotation, including
 the snake_case variants where applicable. The complete authored schema is
-still validated against JSON Schema after a response is received.
+still validated against JSON Schema after a response is received. The
+run-level narrative and group-summary paths omit `maxLength` and `maxItems`
+from Gemini requests, then enforce those two limits locally against the
+original schema. Any local schema failure is fail-closed and follows the
+existing `on_error: skip` policy.
 
 `countTokens` receives the full GenerateContent request shape before the first
 generation call. If Gemini cannot return a non-negative input count, the
@@ -1437,7 +1443,8 @@ request, and 429 guidance above were checked against Google's current
 [token guide](https://ai.google.dev/gemini-api/docs/tokens), and
 [troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
 pages. Live model compatibility and billing/account behavior are not claimed
-by the fake-client test suite.
+by the fake-client test suite; Gemini narrative and group-summary support has
+not been verified live.
 
 ## Reviewing AI output before delivery
 

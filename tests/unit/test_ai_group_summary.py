@@ -274,6 +274,36 @@ def test_group_plan_executes_one_schema_validated_summary_per_group(tmp_path: Pa
     assert "Summarize" not in text
 
 
+def test_gemini_group_schema_bounds_are_sent_without_keywords_and_checked_locally() -> None:
+    sync = _sync(
+        provider="gemini",
+        auth={"api_key_env": "GEMINI_API_KEY"},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "maxLength": 8},
+                "labels": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+            },
+            "required": ["summary", "labels"],
+            "additionalProperties": False,
+        },
+    )
+    assert sync.sync.ai is not None
+    snapshot = materialize_group_summary_snapshot([{"segment": "a"}], sync.sync.ai)
+    client = _SequenceClient(
+        [AiOutcome("success", output={"summary": "too long", "labels": ["a", "b"]})]
+    )
+
+    plan = build_group_summary_plan(snapshot, sync, client)
+
+    schema = plan.requests[0].request.output_schema
+    assert "maxLength" not in schema["properties"]["summary"]
+    assert "maxItems" not in schema["properties"]["labels"]
+    with pytest.raises(GroupSummaryError, match="failed output_schema"):
+        execute_group_summary_plan(plan, sync, client)
+    assert client.generated == 1
+
+
 def test_group_invalid_output_is_not_delivered() -> None:
     sync = _sync()
     assert sync.sync.ai is not None

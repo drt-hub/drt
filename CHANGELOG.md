@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Gemini narrative and group-summary schemas**: Gemini now supports the
+  existing bounded chunk/reduce paths. Only Gemini requests omit the internal
+  `maxLength`/`maxItems` keywords; the original bounds are enforced locally and
+  invalid responses fail closed under the unchanged `on_error: skip` policy.
+  Per-run budgets, masking, and other providers are unchanged. Coverage uses
+  fake clients only; this has not been verified live against Gemini.
+
 - **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
   one post-mask snapshot, waits for complete destination finalization, reserves
   all chunk/reduce budgets before provider generation, validates every response,
