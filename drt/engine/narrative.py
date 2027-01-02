@@ -20,6 +20,7 @@ from drt.ai.contract import (
     AiRequest,
     NarrativeCapableAiClient,
 )
+from drt.ai.schema import provider_compatible_schema
 from drt.config.ai import AiNarrativeConfig
 from drt.config.models import SyncConfig
 from drt.templates.renderer import render_sandboxed_template_with_context
@@ -321,7 +322,7 @@ def _request(
     rendered = client.render_narrative_request(ai_config, narrative, prompt)
     return replace(
         rendered,
-        output_schema=output_schema,
+        output_schema=provider_compatible_schema(rendered.provider, output_schema),
         max_output_tokens=narrative.max_output_tokens,
     )
 
