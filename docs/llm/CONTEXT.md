@@ -17,7 +17,7 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - **Tagline:** "Reverse ETL as code — no UI, no lock-in, no per-row bill."
 - **Install:** `pip install drt-core` or `uv add drt-core`
 - **Package name:** `drt-core` (PyPI) — CLI command is `drt`
-- **Current version:** v1.5.1
+- **Current version:** v1.6.0
 
 ## What shipped in v1.5
 
@@ -29,11 +29,17 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 ## What shipped in v1.5.1
 
 - AI output can be mapped to destination columns with `sync.ai.output_columns`, the nested `ai` object can be omitted with `include_ai: false`, and `sync.ai.deliver_if` can filter on an exact validated output value.
-- B1 group summaries use `sync.ai.group_by` for one bounded, masked summary per group and write validated results only to an explicit `group_summary_delivery` run artifact; SQL remains authoritative for counts and sums, and this is distinct from `sync.ai.narrative`.
 - Realtime AI failures can opt into template-only degraded delivery with `on_failure: deliver_without_ai`; cache read/write failures are non-fatal and reported as bounded warnings.
 - `metadata_columns` can record per-row AI provider, model, template hash, and generation time; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
 - `drt_run_sync` preserves delivery counts in partial failures and reports AI filter/degraded-delivery counters. The AI first-run quickstart and warehouse approval recipe document the local and human-gated workflows.
-- `sync.ai.narrative` can run on `drt run` only with an explicit project-relative `run_artifact` delivery. It uses the complete post-mask snapshot after destination finalization, enforces row/chunk/call/input/output budgets, writes only validated output plus bounded metadata, and never puts prompts, input rows or model output in ordinary run results. Dry-run/plan remain provider-free; Gemini and OpenAI-compatible providers, narrative cache sidecars, destination rows, Slack/alerts, batch mode and Claude Code are not supported yet. `on_error: skip` is the only supported narrative policy: narrative budget/provider/artifact failures warn and do not fail the normal row sync; capture stops at a limit and all rows still deliver. A skipped narrative is not retried even when the watermark advances. A matching existing run artifact is reused before provider generation, but concurrent runs with the same run id or a crash between generation and the atomic write can pay for generation twice because there is no separate durable generation ledger.
+
+## What shipped in v1.6.0
+
+- `drt plan --generate-ai` creates a bounded, encrypted review payload and `drt apply --exact` delivers exactly those reviewed rows without another model call. MCP deliberately does not expose exact replay or payload decryption.
+- `sync.ai.lookups` performs bounded static read-only SQL lookups after masking; `sync.ai.group_by` writes bounded validated group summaries to an explicit run artifact; and `sync.ai.narrative` writes a bounded run-level narrative artifact after normal destination finalization.
+- Gemini supports the bounded narrative and group-summary schema paths. Internal length/item bounds are enforced locally; fake-client coverage is not live provider verification.
+- Redshift staged keyed merge, Redis upserts, DuckDB `post_load` hooks, Pipedrive organizations/deals, ClickHouse `update_only`, DuckDB ENUM plan/diff keys, outcome-aware finalization, OTLP/HTTP export, and the DuckDB Parquet example are included.
+- Live AI providers, including Gemini, live Redshift, warehouse-backed lookup queries, and other external services were not verified for this release.
 
 ## What drt is NOT
 
@@ -233,12 +239,12 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. AI results may include `rows_skipped_ai_filter` for `sync.ai.deliver_if` and `ai_rows_delivered_without_ai` for the opt-in degraded delivery policy; a partial failure keeps these delivery counters when available. Cache read/write failures are non-fatal and appear as bounded warnings. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. AI results may include `rows_skipped_ai_filter` for `sync.ai.deliver_if` and `ai_rows_delivered_without_ai` for the opt-in degraded delivery policy; a partial failure keeps these delivery counters when available. Cache read/write failures are non-fatal and appear as bounded warnings. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. AI lookups are supported only with a realtime SQL source, and dry-run performs their static source reads. |
 | `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True`; runtime values and raw errors are removed from the response |
 | `drt_get_status(sync_name=None)` | Returns last run result(s); cursor values and raw errors are redacted |
 | `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
 | `drt_state_reset(...)` | Explicitly resets watermark, run, and/or tracked-mirror state |
-| `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
+| `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values. Generated-AI plans and exact replay remain CLI-only. |
 | `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved. A hook-bearing no-op succeeds without running hooks and says so in `message`; hook templates never receive this call's `vars`. |
 | `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries with cursor values removed and errors reduced to runtime categories |
 | `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |

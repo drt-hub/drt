@@ -79,23 +79,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-  normal logs and run-result surfaces, while safe artifact metadata is reported.
-- **AI group-summary reporting:** successful `sync.ai.group_by` runs now show
+## [1.6.0] - 2027-01-02
+
+- **AI group-summary reporting** (PR #1605): successful `sync.ai.group_by` runs now show
   metadata-only status, artifact path, and provider-call count in text output,
   `--output json`, `target/drt/run_results.json`, and `drt_run_sync`, with
   bounded skipped warnings preserved and no prompts or generated summary text
   exposed. The AI review guide now uses the positional `drt plan <sync>` syntax.
 
-- **Gemini narrative and group-summary schemas**: Gemini now supports the
+- **Gemini narrative and group-summary schemas** (PR #1602): Gemini now supports the
   existing bounded chunk/reduce paths. Only Gemini requests omit the internal
   `maxLength`/`maxItems` keywords; the original bounds are enforced locally and
   invalid responses fail closed under the unchanged `on_error: skip` policy.
   Per-run budgets, masking, and other providers are unchanged. Coverage uses
   fake clients only; this has not been verified live against Gemini.
 
-- **DuckDB destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): local file-backed DuckDB now accepts exactly one single-statement destination hook after finalization and guards, in a fresh explicit transaction. A bounded `Connection.interrupt()` watchdog provides per-statement timeouts; interrupted, failed, and ambiguous commit/connection outcomes fail closed, while hook failures remain partial and leave state promotion retryable. Real-file integration coverage, connector documentation, capability-matrix evidence, and generated schemas are included.
+- **DuckDB destination `post_load` hooks** (PR #1598, [#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): local file-backed DuckDB now accepts exactly one single-statement destination hook after finalization and guards, in a fresh explicit transaction. A bounded `Connection.interrupt()` watchdog provides per-statement timeouts; interrupted, failed, and ambiguous commit/connection outcomes fail closed, while hook failures remain partial and leave state promotion retryable. Real-file integration coverage, connector documentation, capability-matrix evidence, and generated schemas are included.
 
-- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
+- **Redshift staged keyed MERGE (ADR 0029, PR slice 3; PR #1600)**: adds existing-table
   `destination.mode: merge` with a required `upsert_key`. Each batch uses a
   connection-scoped temporary stage, catalog metadata as the target type
   contract, bounded parameterized stage inserts, source and affected-target
@@ -112,7 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compatible local smoke only; this is not verified against a live Redshift
   service.
 
-- **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
+- **Run-level AI narrative artifact execution** (ADR 0032; PR #1596): `drt run` now uses
   one post-mask snapshot, waits for complete destination finalization, reserves
   all chunk/reduce budgets before provider generation, validates every response,
   and atomically writes only the configured run artifact. Optional narrative
@@ -122,13 +123,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output. Narrative caching, destination-row/Slack/alert delivery, batch mode
   and Claude Code remain unsupported.
 
-- **Outcome-aware finalization foundation** ([ADR 0030](docs/adr/0030-finalize-only-after-success.md)): adds the additive `OutcomeAwareFinalizer` capability and an engine-owned completion gate. New-capability destinations commit only after normal, fully consumed, zero-failure runs; incomplete runs use non-destructive `abort_sync()` while `reset_write_state()` remains unconditional cleanup. Legacy `finalize_sync()` destinations retain their complete-run behavior, while destructive `replace`/`mirror` finalizers are blocked after incomplete or failed runs. Existing destinations are not migrated to the new capability in this first PR.
+- **Outcome-aware finalization foundation** (PR #1440, [ADR 0030](docs/adr/0030-finalize-only-after-success.md)): adds the additive `OutcomeAwareFinalizer` capability and an engine-owned completion gate. New-capability destinations commit only after normal, fully consumed, zero-failure runs; incomplete runs use non-destructive `abort_sync()` while `reset_write_state()` remains unconditional cleanup. Legacy `finalize_sync()` destinations retain their complete-run behavior, while destructive `replace`/`mirror` finalizers are blocked after incomplete or failed runs. Existing destinations are not migrated to the new capability in this first PR.
 
-- **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
+- **Redis destination for online feature and cache serving** (PR #1594, PR #1601, [#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and a Docker-backed Redis smoke test when Docker is available.
 
 ### Added
 
-- **ADR 0033 A1 read-only AI lookups:** `sync.ai.lookups` runs each declared
+- **ADR 0033 A1 read-only AI lookups** (PR #1595, [#1552](https://github.com/drt-hub/drt/issues/1552)): `sync.ai.lookups` runs each declared
   static warehouse/database query once through `Source.extract`, bounds and
   indexes its results, and joins them after row masking. `context` values are
   model-only; `output` values are namespaced under `row.ai.tools.<name>`. Query
@@ -137,7 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
 
-- **ADR 0033 B1 group summaries** ([#1553](https://github.com/drt-hub/drt/issues/1553)):
+- **ADR 0033 B1 group summaries** (PR #1597, [#1553](https://github.com/drt-hub/drt/issues/1553)):
   realtime `sync.ai.group_by` produces one bounded, schema-validated summary
   per post-mask group and can write only to an explicit run-artifact target.
   SQL remains authoritative for counts and sums. Complete group, row, byte,
@@ -145,27 +146,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
   row delivery, and unsupported provider contracts fail closed as not supported
   yet. Coverage uses fake providers only; prompts and outputs are excluded from
-  normal logs and run-result surfaces.
+  normal logs and run-result surfaces, while safe artifact metadata is reported.
 
-- **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
+- **Live AI smoke verification reporting** (PR #1587, [#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
-- **ClickHouse `sync.match_policy: update_only`** ([#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.
+- **ClickHouse `sync.match_policy: update_only`** (PR #1592, [#757](https://github.com/drt-hub/drt/issues/757)): ClickHouse now reads existing keys and applies matched rows with synchronous `ALTER TABLE ... UPDATE` mutations; missing keys are skipped and counted in `skipped_no_match`. `create_only` is rejected during config validation because ClickHouse has no atomic keyed insert/uniqueness primitive and `ReplacingMergeTree` resolves duplicate keys only during eventual merges. The default INSERT path and fingerprints are unchanged.
 
-- **Pipedrive organizations and deals** ([#1183](https://github.com/drt-hub/drt/issues/1183)): extends the existing Pipedrive destination with keyed search-then-create/update for `object: organization` (`match_field: name`) and `object: deal` (`match_field: title`). Uses the documented v2 exact-search, create and update endpoints, the existing per-sync key cache, ambiguous-create reconciliation and `retry_creates` safety gate, with PII-safe connector errors. Unsupported object/match-field combinations fail config validation. Persons and their request mappings/fingerprints are unchanged; coverage uses fake HTTP clients only, with no live calls.
+- **Pipedrive organizations and deals** (PR #1589, [#1183](https://github.com/drt-hub/drt/issues/1183)): extends the existing Pipedrive destination with keyed search-then-create/update for `object: organization` (`match_field: name`) and `object: deal` (`match_field: title`). Uses the documented v2 exact-search, create and update endpoints, the existing per-sync key cache, ambiguous-create reconciliation and `retry_creates` safety gate, with PII-safe connector errors. Unsupported object/match-field combinations fail config validation. Persons and their request mappings/fingerprints are unchanged; coverage uses fake HTTP clients only, with no live calls.
 
-- **DuckDB ENUM upsert keys**: exact plan and dry-run diff read-back now accepts
+- **DuckDB ENUM upsert keys** (PR #1585, [#1460](https://github.com/drt-hub/drt/issues/1460)): exact plan and dry-run diff read-back now accepts
   `ENUM` columns as `upsert_key` values when source strings match the target's
   declared labels. Invalid labels remain row errors; JSON and nested types
   remain unavailable for keyed read-back.
 
-- **Opt-in OTLP/HTTP protobuf export**: the OpenTelemetry exporter now supports
+- **Opt-in OTLP/HTTP protobuf export** (PR #1544): the OpenTelemetry exporter now supports
   `http/protobuf` for traces and metrics through the standard global and
   per-signal OTLP protocol, endpoint, and header environment variables, plus
   `observability.otel.protocol`. gRPC remains the default; invalid protocols
   and exporter failures retain the bounded no-op fallback, and header values
   are never logged. Direct Langfuse ingestion is not live-verified.
 
-- **ADR 0028 smallest-first PR — opt-in realtime AI plan generation:** `drt plan`
+- **ADR 0028 smallest-first PR — opt-in realtime AI plan generation** (PR #1558): `drt plan`
   now keeps its default no-spend behavior while `--generate-ai` explicitly
   generates validated `row.ai` output only when an age-encrypted exact-replay
   sidecar is requested. Reviews render bounded `row.ai` values, exact apply
@@ -173,6 +174,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses generated-AI plans. Coverage uses the existing fake provider and
   exact-replay sidecar; batch, narrative, live providers, MCP and new storage
   backends remain out of scope.
+
+### Documentation / MCP
+
+- **Runnable DuckDB Parquet example** (PR #1591): added an offline
+  `read_parquet` walkthrough, project scaffold, and optional AI example while
+  documenting the current boundary around object-store access.
+
+- **Release-surface and MCP documentation alignment** (PR #1599): updated the
+  README, LLM API/context references, AI skills, generated examples, and MCP
+  guidance for lookups, group summaries, narrative artifacts, Redis, Redshift,
+  and the reviewed-plan boundaries. `drt_list_connectors` remains derived from
+  the connector inventory; no separate hand-maintained connector list was
+  introduced.
 
 ## [1.5.1] - 2027-01-01
 
