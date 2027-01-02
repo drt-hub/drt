@@ -307,7 +307,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 | destinations | [#1180](https://github.com/drt-hub/drt/issues/1180) | Kafka destination — merged. |
 | destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` (`update_only` / `create_only`) — merged. |
 | destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — done on `main`; verified with HTTP mocks only, with no live Zendesk account available. |
-| destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals are now merged in the unreleased follow-up line. |
+| destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals shipped in v1.6.0. |
 | ecosystem | [#1372](https://github.com/drt-hub/drt/issues/1372) | dagster-drt resolves `secrets.toml` from the drt project at every boundary — done. |
 
 **Moved to later work:** [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account).
@@ -324,9 +324,25 @@ Released as **v1.5.0** on 2026-12-31. See [CHANGELOG.md](CHANGELOG.md#150---2026
 
 The release still carries the existing evidence caveats. Live AI and warehouse smokes that need owner credentials/accounts are not claims of completion; the v1.4 windowed-backfill live smoke remains outstanding, and the Databricks dwh-smoke leg remains blocked by the inactive workspace. Redshift and BigQuery read-back coverage also retain their changelog caveats where tests are fake-client or PostgreSQL-compatible rather than live-cloud verification.
 
-**v1.5.x:** small follow-ups, shipped as they are ready: **#1544 (OTLP over HTTP)** and records of live checks with the version and date they were run. The AI-output and docs items included in the v1.5.1 release PR are grouped below.
+**v1.5.x:** the remaining follow-up work, including **#1544 (OTLP over HTTP)**,
+is recorded in the v1.6.0 release below rather than left in an unreleased line.
 
 **Priority after v1.5.1:** (1) checks against real services, (2) HubSpot depth, (3) AI for larger workloads, (4) more connectors.
+
+## v1.6.0 — Review AI output before sending ✅ Shipped 2027-01-02
+
+Released as **v1.6.0** on 2027-01-02. See [CHANGELOG.md](CHANGELOG.md#160---2027-01-02) for the release record.
+
+**Theme: make AI-enriched rows reviewable and controllable before delivery.** This release ships reviewed AI plans with exact replay, static read-only AI lookups, bounded group summaries, run-level narrative artifacts, and Gemini support for narrative/group-summary schemas. It also completes the staged Redshift keyed merge slice, Redis destination, DuckDB `post_load` hooks, outcome-aware finalization foundation, Pipedrive organizations/deals, ClickHouse `update_only`, DuckDB ENUM plan/diff keys, OTLP/HTTP export, and the runnable DuckDB Parquet example.
+
+The release evidence is local, fake-client, or PostgreSQL-compatible unless a
+test explicitly says otherwise. No live AI-provider call, including Gemini,
+live Redshift service, AI lookup against a live warehouse, Pipedrive API,
+ClickHouse service, Redis service, OTLP collector, BigQuery, or other external
+service was verified for this release. The Redis container smoke is runnable
+when Docker is available, but it is not a hosted-service verification.
+
+---
 
 ## v1.5.1 — AI output and docs pass ✅ Shipped 2027-01-01
 
@@ -346,19 +362,15 @@ The release remains subject to the existing live-service evidence caveats. BigQu
 was not run for this release work, and Gemini remains unverified. No live-service
 claim is implied by the feature or test entries above.
 
-Since v1.5.1, the unreleased follow-up line also contains the Redis destination,
-Pipedrive organization/deal support, and static read-only `sync.ai.lookups`.
-These are merged capabilities, not upcoming roadmap items.
+## Post-v1.6 backlog — not scheduled
 
-## v1.6.0 — Review AI output before sending (planned)
+The remaining research and evidence work is intentionally outside the shipped
+v1.6.0 scope: Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; further Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
 
-**Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**). The row-filtering slice **#1550** is delivered on `main` and moved to the planned v1.5.1 release section above.
-
-The remaining v1.6 track is the work below that is not done: run-level AI narrative execution and delivery (the v1.5 planning seams are not execution); Delta Lake / Iceberg direct writers ([#1403](https://github.com/drt-hub/drt/issues/1403), [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), local verification first); the optional Athena backend; the remaining Redshift destination work ([#1402](https://github.com/drt-hub/drt/issues/1402), [ADR 0029](docs/adr/0029-redshift-destination.md)); MotherDuck after DuckDB reaches the warehouse tier; and upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), still research-phase).
-
-**Unverified-live caveats:** Redshift needs an AWS account and spend cap for a live smoke and otherwise remains "not verified live"; Athena needs a small AWS account; MotherDuck needs a free-tier account/token and owner approval for a short check; HubSpot needs a free developer account. These are evidence requirements, not promises that the work is already shipped.
-
-**Held back on purpose:** content tracing of prompts and model output (conflicts with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and a self-hosted collector); `claude_code` in CI (the operator confirms with their organisation or Anthropic that scripted use of subscription credentials is covered; docs carry a warning until then).
+Held back on purpose: content tracing of prompts and model output (conflicts
+with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and
+a self-hosted collector); `claude_code` in CI; and live checks that require
+owner-controlled accounts, credentials, or spend approval.
 
 ## v1.7.0 — HubSpot depth (planned)
 

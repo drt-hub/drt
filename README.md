@@ -135,18 +135,15 @@ See [examples/](examples/) for the full collection (Discord, Google
 Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 [docs/connectors/](docs/connectors/) for per-connector reference.
 
-### What's new in v1.5 / v1.5.1
+### What's new in v1.6.0
 
-- `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the configured provider credentials.
-- **Start with the [AI step quickstart](docs/guides/ai-step-quickstart.md)** for a local DuckDB source and destination.
-- **Read the [DuckDB Parquet guide](docs/guides/duckdb-parquet.md)** for an offline `read_parquet` example and the current S3 boundary.
-- `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
-- Project `on_run_start` / `on_run_end` hooks run once around a normal `drt run` invocation; dry-runs skip them, and apply runs supported phases only when the entry point owner opts in. Hook templates use project vars and `DRT_VAR_*`, never per-invocation `--vars` / MCP vars.
-- DuckDB is available as a local keyed-merge destination.
-- SQL Server is available as a keyed-merge destination with env-var credentials.
-- v1.5.1 adds `sync.ai.output_columns` / `include_ai`, exact `sync.ai.deliver_if` filtering, and opt-in template-only `deliver_without_ai` handling with bounded result counters.
-- `metadata_columns` can record AI provider/model/template-hash/timestamp provenance; `drt ai-preview` and CLI-only `drt ai-compare` support bounded prompt evaluation without destination writes.
-- AI cache failures are non-fatal, `drt_run_sync` preserves delivery counts in partial failures, and the [AI approval recipe](docs/guides/ai-warehouse-approval.md) documents a DuckDB enrichment-and-publish workflow. BigQuery and Gemini are not verified by this release work.
+- `drt plan --generate-ai` can produce a bounded, encrypted review payload, and `drt apply --exact` delivers exactly the reviewed rows without another model call.
+- `sync.ai.lookups`, bounded `sync.ai.group_by` summaries, and run-level `sync.ai.narrative` artifacts are available with explicit limits and fail-closed combinations.
+- Gemini supports the bounded narrative and group-summary schema paths; fake-client coverage enforces the local schema bounds.
+- Redshift adds existing-table staged keyed merge; Redis adds standalone JSON/hash upserts with optional TTL; Pipedrive supports organizations and deals; ClickHouse supports `match_policy: update_only`.
+- DuckDB adds `post_load` hooks and ENUM plan/diff keys; outcome-aware finalization and OTLP/HTTP protobuf export are included.
+- **Start with the [AI step quickstart](docs/guides/ai-step-quickstart.md)** or the offline [DuckDB Parquet guide](docs/guides/duckdb-parquet.md).
+- Live AI providers, including Gemini, live Redshift, warehouse-backed lookups, and other external services were not verified for this release. See the [release evidence notes](ROADMAP.md).
 
 ### Customizing your sync
 
@@ -334,7 +331,7 @@ drt mcp run
 | Tool                  | What it does                                                                          |
 | --------------------- | ------------------------------------------------------------------------------------- |
 | `drt_list_syncs`      | List all sync definitions                                                             |
-| `drt_run_sync`        | Run a sync (`dry_run`, `compute_diff`; forced guards require `approved_by`)           |
+| `drt_run_sync`        | Run a sync (`dry_run`, `compute_diff`; AI lookup reads and provider calls require the documented server-owner opt-ins; forced guards require `approved_by`) |
 | `drt_run_test`        | Run post-sync validation tests (mirrors `drt test`)                                   |
 | `drt_get_status`      | Get last run result(s)                                                                |
 | `drt_get_history`     | Get recent sync run history                                                           |
@@ -417,7 +414,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Discord Webhook         | ✅ v0.4.2 | (core)                             | Webhook URL                       |
 | GitHub Actions          | ✅ v0.1   | (core)                             | Token (env var)                   |
 | HubSpot                 | ✅ v0.1   | (core)                             | Token (env var)                   |
-| [Pipedrive](docs/connectors/pipedrive.md) | ✅ unreleased | (core) | API token (env var) |
+| [Pipedrive](docs/connectors/pipedrive.md) | ✅ v1.6.0 | (core) | API token (env var) |
 | Zendesk                 | ✅ v0.7   | (core)                             | Basic (email + API token)         |
 | Amplitude               | ✅ v0.7   | (core)                             | Project API key (env var)         |
 | Klaviyo                 | ✅ v0.8   | (core)                             | Private API key (env var)         |
@@ -426,14 +423,14 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Meta Conversions        | ✅ next   | (core)                             | Long-lived access token (env var) |
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
-| [Redshift (insert / merge)](docs/connectors/redshift.md) | ✅ v1.5.1 | `pip install drt-core[redshift]` | Password or IAM                    |
+| [Redshift (insert / merge)](docs/connectors/redshift.md) | ✅ v1.6.0 | `pip install drt-core[redshift]` | Password or IAM                    |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
 | [SQL Server (insert / merge / replace)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |
 | [Amazon SQS](docs/connectors/sqs.md) | ✅ next | `pip install drt-core[sqs]`       | AWS credential chain / env vars   |
-| [Redis](docs/connectors/redis.md) | ✅ unreleased | `pip install drt-core[redis]` | URL / optional credentials (env vars) |
+| [Redis](docs/connectors/redis.md) | ✅ v1.6.0 | `pip install drt-core[redis]` | URL / optional credentials (env vars) |
 | [Apache Kafka](docs/connectors/kafka.md) | ✅ next | `pip install drt-core[kafka]` | Explicit none / TLS / SASL over TLS |
 | Google Cloud Storage    | ✅ v0.7.9 | `pip install drt-core[gcs]`        | Application Default / Service Account Keyfile |
 | Azure Blob Storage      | ✅ v0.7.9 | `pip install drt-core[azure]`      | Connection string env / DefaultAzureCredential |
@@ -494,8 +491,9 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | **v1.1.0** ✅        | **Warehouse parity** — managed tables · warehouse-backed state/history/DLQ · diff-based incremental · `replace`/`mirror` and `mirror.strategy: diff` across Snowflake, Databricks and BigQuery |
 | **v1.2.0** ✅        | **Reviewable syncs** — `drt plan` / `drt apply` (a saved, redacted change set; apply only if the world still matches) · change guards (`max_deletes` / `max_delete_pct`) at plan, apply and run on every mirror/replace destination · `write_policy: fill_empty` · CI PR review loop (`deploy github-actions --with-plan`) · MCP `drt_plan` / `drt_apply` with human approval · `drt init --from-ossie` · Amazon SQS destination |
 | **v1.5.1** ✅        | **AI output and docs pass** — `sync.ai.output_columns` · exact `deliver_if` filtering · opt-in `deliver_without_ai` for supported template destinations · AI provenance metadata columns · `drt ai-preview` · CLI-only `drt ai-compare` · non-fatal AI cache read/write warnings · MCP partial-delivery counters · AI first-run quickstart · warehouse approval recipe |
+| **v1.6.0** ✅        | **Review AI output before sending** — encrypted AI plan review and exact apply · static AI lookups · bounded group summaries and run-level narrative artifacts · Gemini narrative/group-summary schemas · Redis · Redshift staged merge · DuckDB hooks · Pipedrive organizations/deals · ClickHouse `update_only` |
 
-**Next:** [v1.6.0 — review AI output before sending](ROADMAP.md#v160--review-ai-output-before-sending-planned) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
+**Next:** [v1.7.0 — HubSpot depth](ROADMAP.md#v170--hubspot-depth-planned) → [v1.x Rust Engine](ROADMAP.md#v1x--rust-engine)
 
 ---
 
