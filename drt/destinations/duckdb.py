@@ -94,11 +94,14 @@ def _run_duckdb_hook_operation(
     timed_out = threading.Event()
     callback_finished = threading.Event()
     watchdog_lock = threading.Lock()
+    watchdog_active = True
     callback_running = False
 
     def interrupt() -> None:
         nonlocal callback_running
         with watchdog_lock:
+            if not watchdog_active:
+                return
             callback_running = True
             timed_out.set()
         try:
@@ -113,7 +116,9 @@ def _run_duckdb_hook_operation(
     timer.start()
 
     def stop_watchdog() -> None:
+        nonlocal watchdog_active
         with watchdog_lock:
+            watchdog_active = False
             timer.cancel()
             wait_for_callback = callback_running
         if wait_for_callback:

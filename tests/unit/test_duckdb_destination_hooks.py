@@ -8,7 +8,7 @@ from collections.abc import Callable
 import pytest
 
 from drt.config.models import DuckDBDestinationConfig
-from drt.destinations.duckdb import DuckDBDestination
+from drt.destinations.duckdb import DuckDBDestination, _run_duckdb_hook_operation
 from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 
@@ -242,6 +242,37 @@ def test_duckdb_hook_watchdog_interrupt_is_a_timeout(
     assert connection.interrupted.is_set()
     assert connection.rolled_back is True
     assert connection.closed is True
+
+
+def test_duckdb_hook_watchdog_ignores_callback_queued_after_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timers: list[Callable[[], None]] = []
+
+    class ControlledTimer:
+        def __init__(self, _seconds: float, callback: Callable[[], None]) -> None:
+            timers.append(callback)
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+    connection = _Connection()
+    monkeypatch.setattr("drt.destinations.duckdb.threading.Timer", ControlledTimer)
+
+    _run_duckdb_hook_operation(
+        lambda: None,
+        connection,
+        5.0,
+        delivery_unknown_on_timeout=False,
+    )
+    assert len(timers) == 1
+
+    timers[0]()
+
+    assert connection.interrupted.is_set() is False
 
 
 def test_duckdb_hook_missing_file_fails_before_driver_connect(
