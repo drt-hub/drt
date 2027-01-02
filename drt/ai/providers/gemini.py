@@ -20,7 +20,7 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import httpx
@@ -374,6 +374,13 @@ class GeminiAdapter(AiClient):
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
         _validate_schema(config.output_schema)
         return config.output_schema
+
+    def render_narrative_request(self, config: AiConfig, narrative: Any, prompt: str) -> AiRequest:
+        return replace(
+            self.render_request(config, prompt),
+            output_schema=narrative.output_schema,
+            max_output_tokens=narrative.max_output_tokens,
+        )
 
     @staticmethod
     def _generation_payload(request: AiRequest) -> dict[str, Any]:
