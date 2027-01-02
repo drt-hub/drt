@@ -55,7 +55,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake", "databricks"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake", "databricks", "duckdb"})
 MYSQL_HOOK_DDL_UNSUPPORTED = (
     "MySQL post_load hooks allow one transactional DML or SELECT statement; "
     "DDL and transaction-control statements are not supported because MySQL may "
@@ -224,6 +224,24 @@ def validate_databricks_hook_sql_shape(sql: str) -> None:
     if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
         raise HookSqlValidationError(
             "Databricks hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
+        )
+
+
+def validate_duckdb_hook_sql_shape(sql: str) -> None:
+    """Validate DuckDB's one-statement destination hook contract.
+
+    DuckDB's Python interrupt is a connection-level watchdog. Keep the hook
+    phase to one authored statement so an interrupt cannot leave a later
+    statement in the same submitted string with an ambiguous delivery result.
+    The trusted SQL author may use any statement shape; this is not a DML
+    allowlist.
+    """
+    validate_hook_sql_shape(sql)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon >= 0 and (not stripped[:semicolon].strip() or semicolon != len(stripped) - 1):
+        raise HookSqlValidationError(
+            "DuckDB hook statements must be one statement with at most one trailing ';'."
         )
 
 
@@ -750,6 +768,8 @@ def hook_validation_errors(
                             validate_databricks_hook_sql_shape(rendered_sql)
                         elif sync.destination.type == "mysql":
                             validate_mysql_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "duckdb":
+                            validate_duckdb_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:
@@ -798,6 +818,8 @@ def sync_hook_capability_errors(
             errors.append(f"post_load is not supported for {actual_destination_type} yet.")
         elif actual_destination_type == "databricks" and len(hooks.post_load) != 1:
             errors.append("Databricks post_load requires exactly one hook item.")
+        elif actual_destination_type == "duckdb" and len(hooks.post_load) != 1:
+            errors.append("DuckDB post_load requires exactly one hook item.")
     if (
         hooks.pre_extract
         and source_type is not None

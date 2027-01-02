@@ -38,8 +38,8 @@ jobs:
         run: pip install uv
 
       - name: Install dependencies
-        # SQL extras (postgres / mysql / clickhouse / sqlserver) ensure the
-        # destination test suites actually run in CI rather than being silently
+        # SQL extras (postgres / mysql / clickhouse / sqlserver) plus redis
+        # ensure the destination test suites actually run in CI rather than being silently
         # skipped by their `pytest.importorskip(...)` guards (#596 / #340
         # follow-up). sqlserver joined them in #862: the driver-double fidelity
         # pins are worthless while they skip, and pymssql ships manylinux
@@ -55,7 +55,7 @@ jobs:
         # and target only that backend's integration module (#756).
         # dev supplies testcontainers, so local_sql_smoke/object_store_smoke
         # run against the runner's Docker daemon on every PR without secrets.
-        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver]" pytz
+        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver,redis]" pytz
 
       - name: Dependency vulnerability scan (pip-audit)
         # Pinned version for reproducibility; bump in lockstep with Dependabot.
