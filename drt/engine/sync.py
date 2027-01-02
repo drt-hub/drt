@@ -130,6 +130,11 @@ from drt.engine.contract import (
 )
 from drt.engine.cursor import cursor_gt as _cursor_gt
 from drt.engine.field_mappings import apply_field_mappings
+from drt.engine.group_summary import (
+    GroupSummaryError,
+    materialize_group_summary_snapshot,
+)
+from drt.engine.group_summary_artifact import deliver_group_summary
 from drt.engine.key_safety import backfill_key_safety_error
 from drt.engine.masking import apply_mask
 from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
@@ -1105,6 +1110,27 @@ class _AiCacheWarningReporter:
         self.result.warnings.append(message)
         with contextlib.suppress(Exception):
             self.observer.on_warning(self.sync_name, message)
+
+
+def _record_group_summary_skip(
+    result: SyncResult,
+    observer: SyncObserver,
+    sync_name: str,
+    reason: str = "bounded failure",
+) -> None:
+    """Record an optional group-summary failure without changing the sync."""
+    result.ai_group_summary = {
+        "status": "skipped",
+        "delivery": "run_artifact",
+        "provider_calls": 0,
+        "generation": "unavailable",
+    }
+    # Reasons originate only from bounded engine categories. Keep the warning
+    # short so provider/filesystem details never become an operational leak.
+    message = f"sync.ai.group_summary skipped: {reason[:120]}"
+    result.warnings.append(message)
+    with contextlib.suppress(Exception):
+        observer.on_warning(sync_name, message)
 
 
 def _record_narrative_skip(
@@ -2158,6 +2184,7 @@ def run_sync(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    group_summary_artifact_writer: Callable[..., str] | None = None,
     narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
@@ -2367,6 +2394,21 @@ def run_sync(
             raise ValueError(
                 "sync.ai.narrative cannot be combined with incremental_strategy: diff until "
                 "the complete source snapshot is available to the narrative."
+            )
+    if ai_config is not None and ai_config.group_by is not None:
+        if exact or generate_ai or plan_id is not None:
+            raise ValueError(
+                "sync.ai.group_by is not supported yet by plan/apply or exact replay; "
+                "no provider call was made."
+            )
+        if extract_limit is not None:
+            raise ValueError(
+                "sync.ai.group_by is not supported yet with --limit; a partial group input "
+                "cannot be delivered safely."
+            )
+        if sync.sync.backfill is not None or sync.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "sync.ai.group_by is not supported yet with backfill or snapshot diff."
             )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
@@ -2609,7 +2651,12 @@ def run_sync(
     # Provider startup warnings belong to the run boundary, not the row loop.
     # Resolve the adapter once here so a windowed run also emits one warning.
     run_ai_client = ai_client
-    if sync.sync.ai is not None and allow_ai_execution and (not dry_run or generate_ai):
+    if (
+        sync.sync.ai is not None
+        and sync.sync.ai.group_by is None
+        and allow_ai_execution
+        and (not dry_run or generate_ai)
+    ):
         run_ai_client = ai_client or get_ai_client(sync.sync.ai)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
@@ -2656,6 +2703,7 @@ def run_sync(
             try:
                 if (
                     sync.sync.ai is not None
+                    and sync.sync.ai.group_by is None
                     and allow_ai_execution
                     and (not dry_run or generate_ai)
                     and not exact
@@ -2678,6 +2726,7 @@ def run_sync(
                         ai_batch=ai_batch,
                         ai_batch_clock=ai_batch_clock,
                         ai_batch_sleep=ai_batch_sleep,
+                        group_summary_artifact_writer=group_summary_artifact_writer,
                         narrative_artifact_writer=narrative_artifact_writer,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
@@ -2718,6 +2767,7 @@ def run_sync(
                     ai_batch=ai_batch,
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
+                    group_summary_artifact_writer=group_summary_artifact_writer,
                     narrative_artifact_writer=narrative_artifact_writer,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
@@ -3169,6 +3219,7 @@ def _run_backfill_body(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    group_summary_artifact_writer: Callable[..., str] | None = None,
     narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
@@ -3413,6 +3464,7 @@ def _run_backfill_body(
                     ai_parent_context=ai_parent_context,
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
+                    group_summary_artifact_writer=group_summary_artifact_writer,
                     narrative_artifact_writer=narrative_artifact_writer,
                     cache_warning_reporter=cache_warning_reporter,
                 )
@@ -3859,6 +3911,7 @@ def _run_sync_body(
     ai_batch: AiBatchStore | None = None,
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
+    group_summary_artifact_writer: Callable[..., str] | None = None,
     narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
@@ -4249,6 +4302,8 @@ def _run_sync_body(
     dry_run_records: list[dict[str, Any]] = []
     narrative_snapshot_records: list[dict[str, Any]] = []
     narrative_snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
+    group_summary_records: list[dict[str, Any]] = []
+    group_summary_capture_skip_reason: str | None = None
     narrative_capture_skip_reason: str | None = None
     # Exact replay (#1221) needs the full destination-facing snapshot. It is captured only
     # when the CLI planner opts in through this private in-memory signal.
@@ -4283,10 +4338,10 @@ def _run_sync_body(
     ai_batch_lease_error: AiBatchLeaseError | None = None
     if ai_config is not None:
         input_token_limit_enabled = False
-        if ai_config.narrative is None:
+        if ai_config.narrative is None and ai_config.group_by is None:
             input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
             ai_adapter = ai_client or get_ai_client(ai_config)
-        elif allow_ai_execution and not dry_run:
+        elif ai_config.narrative is not None and allow_ai_execution and not dry_run:
             ai_adapter = ai_client or get_ai_client(ai_config)
         if ai_adapter is not None and allow_ai_execution and (not dry_run or generate_ai):
             ensure_available = getattr(ai_adapter, "ensure_available", None)
@@ -4433,7 +4488,7 @@ def _run_sync_body(
                         "Resumed the pending AI batch; no new batch was submitted. Rows that "
                         "changed since then are picked up by the next run."
                     )
-            if narrative_config is None:
+            if narrative_config is None and ai_config.group_by is None:
                 assert ai_adapter is not None
                 (
                     records_iter,
@@ -4778,6 +4833,16 @@ def _run_sync_body(
                             )
                             break
 
+            if ai_config is not None and ai_config.group_by is not None:
+                # Group-summary capture is best effort.  Its bounds only
+                # control optional summaries; they never stop normal delivery.
+                if group_summary_capture_skip_reason is None:
+                    for record in record_batch:
+                        if len(group_summary_records) >= ai_config.max_rows:
+                            group_summary_capture_skip_reason = "capture budget exceeded"
+                            break
+                        group_summary_records.append(dict(record))
+
             # AI prompt rendering and guard evaluation happen in one complete
             # preflight before this loop, so no batch can spend past a limit.
             # Generation is deliberately after masking and before metadata or
@@ -4787,6 +4852,7 @@ def _run_sync_body(
             if (
                 ai_config is not None
                 and ai_config.narrative is None
+                and ai_config.group_by is None
                 and (not dry_run or generate_ai)
                 and not exact
             ):
@@ -6084,6 +6150,73 @@ def _run_sync_body(
             )
     elif ai_config is not None and ai_config.narrative is not None and not dry_run:
         total_result.ai_narrative = {
+            "status": "skipped",
+            "delivery": "run_artifact",
+            "provider_calls": 0,
+            "generation": "unavailable",
+            "reason": "incomplete_run",
+        }
+
+    if (
+        ai_config is not None
+        and ai_config.group_by is not None
+        and stream_consumed
+        and not contract_failed
+        and not total_result.interrupted
+        and total_result.failed == 0
+    ):
+        if group_summary_capture_skip_reason is not None:
+            _record_group_summary_skip(
+                total_result,
+                observer,
+                sync.name,
+                group_summary_capture_skip_reason,
+            )
+        else:
+            try:
+                group_snapshot = materialize_group_summary_snapshot(
+                    group_summary_records, ai_config
+                )
+                total_result.ai_group_summary = {
+                    "status": "dry_run" if dry_run else "complete",
+                    "delivery": "run_artifact",
+                    "group_by": list(ai_config.group_by),
+                    "groups": len(group_snapshot.groups),
+                    "rows": group_snapshot.row_count,
+                    "digest": group_snapshot.digest,
+                    "provider_calls": 0,
+                }
+                if not dry_run:
+                    total_result.ai_group_summary.update(
+                        deliver_group_summary(
+                            project_dir,
+                            sync_name=sync.name,
+                            sync_run_id=total_result.sync_run_id,
+                            config=ai_config,
+                            snapshot=group_snapshot,
+                            client=ai_client,
+                            client_factory=lambda: get_ai_client(ai_config),
+                            sync_config=sync,
+                            prompt_template=ai_prompt_template,
+                            artifact_writer=group_summary_artifact_writer,
+                        )
+                    )
+            except GroupSummaryError:
+                _record_group_summary_skip(
+                    total_result,
+                    observer,
+                    sync.name,
+                    "budget, preflight, provider, or schema error",
+                )
+            except Exception:  # noqa: BLE001 - optional artifact delivery is non-fatal
+                _record_group_summary_skip(
+                    total_result,
+                    observer,
+                    sync.name,
+                    "artifact or unexpected bounded error",
+                )
+    elif ai_config is not None and ai_config.group_by is not None and not dry_run:
+        total_result.ai_group_summary = {
             "status": "skipped",
             "delivery": "run_artifact",
             "provider_calls": 0,

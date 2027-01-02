@@ -79,6 +79,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
+  `destination.mode: merge` with a required `upsert_key`. Each batch uses a
+  connection-scoped temporary stage, catalog metadata as the target type
+  contract, bounded parameterized stage inserts, source and affected-target
+  duplicate preflights, quoted identifiers, and a parameter-free `MERGE` in an
+  explicit transaction. Whole-batch rollback and delivery-unknown commit
+  handling remain terminal; no row-level skip or automatic replay is added.
+  Replace, mirror, read-back plans, diff, managed tables, hooks, and backfill
+  remain refused at validation. Driver doubles and a PostgreSQL-compatible
+  smoke cover generic SQL mechanics only; this is not verified against a live
+  Redshift service.
+
+  Replace, mirror, plans/dry-run read-back, diff, backfill, managed tables, and
+  hooks remain fail-closed. Coverage uses driver doubles and a PostgreSQL-
+  compatible local smoke only; this is not verified against a live Redshift
+  service.
+
 - **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
   one post-mask snapshot, waits for complete destination finalization, reserves
   all chunk/reduce budgets before provider generation, validates every response,
@@ -103,6 +120,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed before model spend. Lookup values participate in input-token guards
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
+
+- **ADR 0033 B1 group summaries** ([#1553](https://github.com/drt-hub/drt/issues/1553)):
+  realtime `sync.ai.group_by` produces one bounded, schema-validated summary
+  per post-mask group and can write only to an explicit run-artifact target.
+  SQL remains authoritative for counts and sums. Complete group, row, byte,
+  input-token, and reserved output-token budgets are checked before model
+  generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
+  row delivery, and unsupported provider contracts fail closed as not supported
+  yet. Coverage uses fake providers only; prompts and outputs are excluded from
+  normal logs and run-result surfaces.
 
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
@@ -247,18 +274,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
 
-- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
-  `destination.mode: merge` with a required `upsert_key`. Each batch uses a
-  connection-scoped temporary stage, catalog metadata as the target type
-  contract, bounded parameterized stage inserts, source and affected-target
-  duplicate preflights, quoted identifiers, and a parameter-free `MERGE` in an
-  explicit transaction. Whole-batch rollback and delivery-unknown commit
-  handling remain terminal; no row-level skip or automatic replay is added.
-  Replace, mirror, read-back plans, diff, managed tables, hooks, and backfill
-  remain refused at validation. Driver doubles and a PostgreSQL-compatible
-  smoke cover generic SQL mechanics only; this is not verified against a live
-  Redshift service.
-
 - **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
   `destination.mode: insert` for `sync.mode: full` and `incremental`
   using quoted, parameterized batches with explicit transactions, rollback,
@@ -268,10 +283,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Redshift INSERT failure, so missing-table and permission errors cannot be
   skipped to advance the watermark. Cursor/connection close failures after the
   load now log warnings without replacing success or delivery-unknown outcomes.
-  Replace, mirror, plans/dry-run read-back, diff, backfill, managed tables, and
-  hooks remain fail-closed. Coverage uses driver doubles and a PostgreSQL-
-  compatible local smoke only; this is not verified against a live Redshift
-  service.
+  Merge, replace, mirror, plans/dry-run read-back, diff, backfill, managed
+  tables, and hooks remain fail-closed. Coverage uses driver doubles and a
+  PostgreSQL-compatible local smoke only; this is not verified against a live
+  Redshift service.
 - **Native query tagging for PostgreSQL and MySQL**: in addition to drt's
   universal SQL-comment tag, PostgreSQL connections built from individual
   parameters set a bounded `application_name` (a connection string, or

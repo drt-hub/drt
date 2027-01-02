@@ -1,0 +1,42 @@
+name: enrich_customers
+description: Add a static DuckDB lookup to each AI prompt
+model: ref('customers')
+
+destination:
+  type: duckdb
+  database: ./data/lookup_example.duckdb
+  table: enriched_customers
+  mode: merge
+  upsert_key: [customer_id]
+
+sync:
+  mode: full
+  on_error: fail
+  ai:
+    provider: openai_compatible
+    mode: realtime
+    model: example-model
+    base_url: https://api.example.invalid/v1
+    auth:
+      api_key_env: AI_API_KEY
+    compatible_profile:
+      strict_json_schema: true
+    prompt: >-
+      Classify this customer using the supplied reference data. Return a short
+      rationale. Customer: {{ row | tojson_safe }}
+    output_schema:
+      type: object
+      properties:
+        label:
+          type: string
+        rationale:
+          type: string
+      required: [label, rationale]
+      additionalProperties: false
+    lookups:
+      - name: segment_reference
+        query: SELECT segment_id, tier, guidance FROM segments
+        match: {segment_id: segment_id}
+        columns: [tier, guidance]
+        use: context
+        on_missing: error

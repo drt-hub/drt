@@ -1,0 +1,8085 @@
+{
+  "$defs": {
+    "AcceptedValuesTest": {
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "column",
+        "values"
+      ],
+      "title": "AcceptedValuesTest",
+      "type": "object"
+    },
+    "AiAuthConfig": {
+      "additionalProperties": false,
+      "description": "Secret reference for an AI provider.",
+      "properties": {
+        "api_key_env": {
+          "default": "ANTHROPIC_API_KEY",
+          "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "title": "Api Key Env",
+          "type": "string"
+        }
+      },
+      "title": "AiAuthConfig",
+      "type": "object"
+    },
+    "AiBatchConfig": {
+      "additionalProperties": false,
+      "description": "Bounded operator controls for Anthropic Message Batches.",
+      "properties": {
+        "max_requests": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 100000,
+          "title": "Max Requests",
+          "type": "integer"
+        },
+        "poll_interval": {
+          "default": "60s",
+          "title": "Poll Interval",
+          "type": "string"
+        }
+      },
+      "title": "AiBatchConfig",
+      "type": "object"
+    },
+    "AiCompatibleProfileConfig": {
+      "additionalProperties": false,
+      "description": "Verified capabilities for one OpenAI-compatible endpoint.",
+      "properties": {
+        "strict_json_schema": {
+          "default": false,
+          "title": "Strict Json Schema",
+          "type": "boolean"
+        }
+      },
+      "title": "AiCompatibleProfileConfig",
+      "type": "object"
+    },
+    "AiConfig": {
+      "additionalProperties": false,
+      "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "prompt_file"
+            ]
+          },
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "prompt"
+            ]
+          },
+          "properties": {
+            "prompt_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt_file"
+          ]
+        }
+      ],
+      "properties": {
+        "provider": {
+          "default": "anthropic",
+          "enum": [
+            "anthropic",
+            "gemini",
+            "openai",
+            "openai_compatible",
+            "claude_code"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "mode": {
+          "default": "realtime",
+          "enum": [
+            "realtime",
+            "batch"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "on_failure": {
+          "default": "error",
+          "description": "Row failure policy. deliver_without_ai is limited to slack, discord, teams, email_smtp, and twilio destinations with template-produced payloads.",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "allow_private_hosts": {
+          "default": false,
+          "title": "Allow Private Hosts",
+          "type": "boolean"
+        },
+        "compatible_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiCompatibleProfileConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "prompt_file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt File"
+        },
+        "context": {
+          "items": {
+            "$ref": "#/$defs/AiContextBlock"
+          },
+          "maxItems": 32,
+          "title": "Context",
+          "type": "array"
+        },
+        "lookups": {
+          "items": {
+            "$ref": "#/$defs/AiLookupConfig"
+          },
+          "maxItems": 32,
+          "title": "Lookups",
+          "type": "array"
+        },
+        "output_schema": {
+          "additionalProperties": true,
+          "title": "Output Schema",
+          "type": "object"
+        },
+        "deliver_if": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDeliverIfConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "output_columns": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Output Columns",
+          "type": "object"
+        },
+        "include_ai": {
+          "default": true,
+          "title": "Include Ai",
+          "type": "boolean"
+        },
+        "narrative": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiNarrativeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "group_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group By"
+        },
+        "max_groups": {
+          "default": 100,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Groups",
+          "type": "integer"
+        },
+        "max_rows_per_group": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Rows Per Group",
+          "type": "integer"
+        },
+        "max_group_input_bytes": {
+          "default": 262144,
+          "exclusiveMinimum": 0,
+          "title": "Max Group Input Bytes",
+          "type": "integer"
+        },
+        "max_total_output_tokens": {
+          "default": 25600,
+          "exclusiveMinimum": 0,
+          "title": "Max Total Output Tokens",
+          "type": "integer"
+        },
+        "group_summary_delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiGroupSummaryDeliveryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "on_error": {
+          "const": "skip",
+          "default": "skip",
+          "title": "On Error",
+          "type": "string"
+        },
+        "max_rows": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "title": "Max Rows",
+          "type": "integer"
+        },
+        "max_input_tokens": {
+          "default": 200000,
+          "exclusiveMinimum": 0,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "skip_unchanged": {
+          "default": false,
+          "title": "Skip Unchanged",
+          "type": "boolean"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key"
+        },
+        "cache_ttl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Ttl"
+        },
+        "prompt_cache": {
+          "default": false,
+          "title": "Prompt Cache",
+          "type": "boolean"
+        },
+        "concurrency": {
+          "default": 4,
+          "exclusiveMinimum": 0,
+          "maximum": 32,
+          "title": "Concurrency",
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "default": 1024,
+          "exclusiveMinimum": 0,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "acknowledge_experimental": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Acknowledge Experimental"
+        },
+        "binary": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Binary"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort"
+        },
+        "max_budget_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget Usd"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout"
+        },
+        "env_passthrough": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Env Passthrough",
+          "type": "array"
+        },
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiBatchConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "output_schema"
+      ],
+      "title": "AiConfig",
+      "type": "object"
+    },
+    "AiContextBlock": {
+      "additionalProperties": false,
+      "description": "One literal, repository-owned static context block.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "file"
+            ]
+          },
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "text"
+            ]
+          },
+          "required": [
+            "file"
+          ]
+        }
+      ],
+      "properties": {
+        "name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "AiContextBlock",
+      "type": "object"
+    },
+    "AiDeliverIfConfig": {
+      "additionalProperties": false,
+      "description": "Exact match against one required top-level per-row AI output property.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "equals": {
+          "title": "Equals"
+        }
+      },
+      "required": [
+        "path",
+        "equals"
+      ],
+      "title": "AiDeliverIfConfig",
+      "type": "object"
+    },
+    "AiGroupSummaryDeliveryConfig": {
+      "additionalProperties": false,
+      "description": "The only delivery target supported by the first group-summary slice.",
+      "properties": {
+        "type": {
+          "const": "run_artifact",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "AiGroupSummaryDeliveryConfig",
+      "type": "object"
+    },
+    "AiLookupConfig": {
+      "additionalProperties": false,
+      "description": "One static, read-only warehouse query used by the row AI step.",
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "query": {
+          "maxLength": 256000,
+          "minLength": 1,
+          "title": "Query",
+          "type": "string"
+        },
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 8,
+          "minProperties": 1,
+          "title": "Match",
+          "type": "object"
+        },
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "title": "Columns",
+          "type": "array"
+        },
+        "use": {
+          "enum": [
+            "context",
+            "output"
+          ],
+          "title": "Use",
+          "type": "string"
+        },
+        "max_result_rows": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 1000000,
+          "title": "Max Result Rows",
+          "type": "integer"
+        },
+        "on_missing": {
+          "default": "null",
+          "enum": [
+            "null",
+            "error"
+          ],
+          "title": "On Missing",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "query",
+        "match",
+        "columns",
+        "use"
+      ],
+      "title": "AiLookupConfig",
+      "type": "object"
+    },
+    "AiNarrativeConfig": {
+      "additionalProperties": false,
+      "description": "Strict, configuration-only boundary for a run-level AI narrative.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "prompt_file"
+            ]
+          },
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "prompt"
+            ]
+          },
+          "properties": {
+            "prompt_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt_file"
+          ]
+        }
+      ],
+      "properties": {
+        "input": {
+          "const": "prepared_rows",
+          "default": "prepared_rows",
+          "title": "Input",
+          "type": "string"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "prompt_file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt File"
+        },
+        "output_schema": {
+          "additionalProperties": true,
+          "title": "Output Schema",
+          "type": "object"
+        },
+        "order_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 128,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Order By"
+        },
+        "snapshot_key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Snapshot Key"
+        },
+        "max_rows": {
+          "default": 5000,
+          "exclusiveMinimum": 0,
+          "maximum": 100000,
+          "title": "Max Rows",
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 50,
+          "exclusiveMinimum": 0,
+          "title": "Max Chunks",
+          "type": "integer"
+        },
+        "max_calls": {
+          "default": 51,
+          "exclusiveMinimum": 0,
+          "title": "Max Calls",
+          "type": "integer"
+        },
+        "max_input_tokens": {
+          "default": 100000,
+          "exclusiveMinimum": 0,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "default": 512,
+          "exclusiveMinimum": 0,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
+        "max_total_output_tokens": {
+          "default": 25600,
+          "exclusiveMinimum": 0,
+          "title": "Max Total Output Tokens",
+          "type": "integer"
+        },
+        "skip_unchanged": {
+          "default": false,
+          "title": "Skip Unchanged",
+          "type": "boolean"
+        },
+        "key": {
+          "minLength": 1,
+          "title": "Key",
+          "type": "string"
+        },
+        "on_error": {
+          "default": "skip",
+          "enum": [
+            "skip",
+            "fail"
+          ],
+          "title": "On Error",
+          "type": "string"
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NarrativeDeliveryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "output_schema",
+        "key"
+      ],
+      "title": "AiNarrativeConfig",
+      "type": "object"
+    },
+    "AirtableDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "airtable",
+          "title": "Type",
+          "type": "string"
+        },
+        "access_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Access Token"
+        },
+        "access_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "AIRTABLE_TOKEN",
+          "title": "Access Token Env"
+        },
+        "base_id": {
+          "title": "Base Id",
+          "type": "string"
+        },
+        "table_name": {
+          "title": "Table Name",
+          "type": "string"
+        },
+        "primary_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Key"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "base_id",
+        "table_name"
+      ],
+      "title": "AirtableDestinationConfig",
+      "type": "object"
+    },
+    "AlertsConfig": {
+      "properties": {
+        "on_failure": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "slack": "#/$defs/SlackAlertConfig",
+                "webhook": "#/$defs/WebhookAlertConfig"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SlackAlertConfig"
+              },
+              {
+                "$ref": "#/$defs/WebhookAlertConfig"
+              }
+            ]
+          },
+          "title": "On Failure",
+          "type": "array"
+        },
+        "on_stale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnStaleConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "on_degraded": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnDegradedConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "AlertsConfig",
+      "type": "object"
+    },
+    "AmplitudeDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "amplitude",
+          "title": "Type",
+          "type": "string"
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "AMPLITUDE_API_KEY",
+          "title": "Api Key Env"
+        },
+        "region": {
+          "default": "default",
+          "enum": [
+            "default",
+            "eu"
+          ],
+          "title": "Region",
+          "type": "string"
+        },
+        "endpoint": {
+          "default": "identify",
+          "enum": [
+            "identify",
+            "event"
+          ],
+          "title": "Endpoint",
+          "type": "string"
+        },
+        "user_id_field": {
+          "default": "user_id",
+          "title": "User Id Field",
+          "type": "string"
+        },
+        "device_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Device Id Field"
+        },
+        "event_type_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Type Field"
+        },
+        "event_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Type"
+        },
+        "time_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Field"
+        },
+        "insert_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Insert Id Field"
+        },
+        "properties_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Properties Template"
+        },
+        "batch_size": {
+          "default": 1000,
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "min_id_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Id Length"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "AmplitudeDestinationConfig",
+      "type": "object"
+    },
+    "ApiKeyAuth": {
+      "properties": {
+        "type": {
+          "const": "api_key",
+          "title": "Type",
+          "type": "string"
+        },
+        "header": {
+          "default": "X-API-Key",
+          "title": "Header",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        },
+        "value_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Env"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "ApiKeyAuth",
+      "type": "object"
+    },
+    "AzureBlobDestinationConfig": {
+      "description": "Azure Blob destination \u2014 upload records as CSV / JSON / JSONL / Parquet.",
+      "properties": {
+        "type": {
+          "const": "azure_blob",
+          "title": "Type",
+          "type": "string"
+        },
+        "container": {
+          "title": "Container",
+          "type": "string"
+        },
+        "prefix": {
+          "default": "",
+          "title": "Prefix",
+          "type": "string"
+        },
+        "format": {
+          "default": "csv",
+          "enum": [
+            "csv",
+            "json",
+            "jsonl",
+            "parquet"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "compression": {
+          "default": "none",
+          "enum": [
+            "none",
+            "gzip"
+          ],
+          "title": "Compression",
+          "type": "string"
+        },
+        "parquet_compression": {
+          "default": "snappy",
+          "enum": [
+            "snappy",
+            "gzip",
+            "zstd",
+            "none"
+          ],
+          "title": "Parquet Compression",
+          "type": "string"
+        },
+        "connection_string_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connection String Env"
+        },
+        "account_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Account Url"
+        },
+        "key_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Template"
+        }
+      },
+      "required": [
+        "type",
+        "container"
+      ],
+      "title": "AzureBlobDestinationConfig",
+      "type": "object"
+    },
+    "BackfillConfig": {
+      "description": "Fixed-width cursor windows for an incremental backfill (ADR 0021).\n\nMode, incremental strategy, and watermark.default_value eligibility are\nenforced at validation time by ``drt validate``.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "window": {
+              "description": "Positive compact or long duration.",
+              "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+              "type": "string"
+            },
+            "start": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "window",
+            "start"
+          ],
+          "title": "Timestamp backfill",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "window": {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "window",
+            "start"
+          ],
+          "title": "Integer backfill",
+          "type": "object"
+        }
+      ],
+      "title": "BackfillConfig"
+    },
+    "BasicAuth": {
+      "properties": {
+        "type": {
+          "const": "basic",
+          "title": "Type",
+          "type": "string"
+        },
+        "username_env": {
+          "title": "Username Env",
+          "type": "string"
+        },
+        "password_env": {
+          "title": "Password Env",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "username_env",
+        "password_env"
+      ],
+      "title": "BasicAuth",
+      "type": "object"
+    },
+    "BearerAuth": {
+      "properties": {
+        "type": {
+          "const": "bearer",
+          "title": "Type",
+          "type": "string"
+        },
+        "token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Token"
+        },
+        "token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Token Env"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "BearerAuth",
+      "type": "object"
+    },
+    "BigQueryDestinationConfig": {
+      "description": "BigQuery destination \u2014 write data back to BigQuery tables.\n\nAuth mirrors the BigQuery source: Application Default Credentials by\ndefault, or a service-account ``keyfile``. The principal needs\n``bigquery.tables.updateData`` on the target (plus ``bigquery.tables.create``\n/ ``bigquery.jobs.create`` for the merge-path temp table).",
+      "properties": {
+        "type": {
+          "const": "bigquery",
+          "title": "Type",
+          "type": "string"
+        },
+        "project": {
+          "title": "Project",
+          "type": "string"
+        },
+        "dataset": {
+          "title": "Dataset",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Location"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "method": {
+          "default": "application_default",
+          "enum": [
+            "application_default",
+            "keyfile"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "keyfile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keyfile"
+        }
+      },
+      "required": [
+        "type",
+        "project",
+        "dataset",
+        "table"
+      ],
+      "title": "BigQueryDestinationConfig",
+      "type": "object"
+    },
+    "ClickHouseDestinationConfig": {
+      "properties": {
+        "connection_string_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connection String Env"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "host_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Env"
+        },
+        "port": {
+          "default": 8123,
+          "title": "Port",
+          "type": "integer"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        },
+        "user_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "lookups": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/LookupConfig"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lookups"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "clickhouse",
+          "title": "Type",
+          "type": "string"
+        },
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database"
+        },
+        "database_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database Env"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "version_column": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional monotonic UInt/Int/DateTime column passed to ReplacingMergeTree; without it, duplicate-key replacement is merge-time and nondeterministic.",
+          "title": "Version Column"
+        },
+        "secure": {
+          "default": false,
+          "title": "Secure",
+          "type": "boolean"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "table"
+      ],
+      "title": "ClickHouseDestinationConfig",
+      "type": "object"
+    },
+    "ColumnConfig": {
+      "additionalProperties": false,
+      "description": "One portable source column declared by a sync (#761).",
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "string",
+            "number",
+            "integer",
+            "boolean",
+            "timestamp",
+            "date",
+            "json"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "ColumnConfig",
+      "type": "object"
+    },
+    "ConditionThreshold": {
+      "description": "One comparison for a degraded-sync condition (#784).\n\nExactly one operator is set \u2014 ``{gt: 1}``, ``{eq: 0}``, etc. The metric it\napplies to is the key it sits under in ``on_degraded.conditions``.",
+      "properties": {
+        "gt": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gt"
+        },
+        "lt": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lt"
+        },
+        "gte": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gte"
+        },
+        "lte": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lte"
+        },
+        "eq": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Eq"
+        }
+      },
+      "title": "ConditionThreshold",
+      "type": "object"
+    },
+    "ContractConfig": {
+      "additionalProperties": false,
+      "description": "Run-time enforcement policy for a sync's declared columns (#761).",
+      "properties": {
+        "enforced": {
+          "title": "Enforced",
+          "type": "boolean"
+        },
+        "on_extra_columns": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "drop"
+          ],
+          "title": "On Extra Columns",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "const": "dbt",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source"
+        }
+      },
+      "required": [
+        "enforced"
+      ],
+      "title": "ContractConfig",
+      "type": "object"
+    },
+    "CursorPaginationConfig": {
+      "properties": {
+        "type": {
+          "const": "cursor",
+          "title": "Type",
+          "type": "string"
+        },
+        "limit": {
+          "default": 100,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "cursor_param": {
+          "default": "cursor",
+          "title": "Cursor Param",
+          "type": "string"
+        },
+        "limit_param": {
+          "default": "limit",
+          "title": "Limit Param",
+          "type": "string"
+        },
+        "cursor_field": {
+          "title": "Cursor Field",
+          "type": "string"
+        },
+        "max_pages": {
+          "default": 100,
+          "title": "Max Pages",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "cursor_field"
+      ],
+      "title": "CursorPaginationConfig",
+      "type": "object"
+    },
+    "DLQConfig": {
+      "description": "Dead Letter Queue \u2014 persist per-record load failures for replay (#278).\n\nOpt-in: when ``enabled``, each record that fails during ``destination.load()``\nis written verbatim to ``.drt/dlq/<sync_name>.jsonl`` so ``drt retry <sync>``\ncan re-send just the failures. Off by default because it writes full record\npayloads to disk (a PII decision the operator makes explicitly).",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_records": {
+          "default": 10000,
+          "title": "Max Records",
+          "type": "integer"
+        }
+      },
+      "title": "DLQConfig",
+      "type": "object"
+    },
+    "DatabricksDestinationConfig": {
+      "description": "Databricks Delta Lake destination \u2014 write data back to Databricks tables.\n\nAuth via the Databricks SQL Connector: a SQL warehouse HTTP path\nplus a personal access token (PAT). The token-bearing user needs\nUSAGE on the catalog + schema and INSERT/MODIFY on the target\ntable.",
+      "properties": {
+        "type": {
+          "const": "databricks",
+          "title": "Type",
+          "type": "string"
+        },
+        "host_env": {
+          "title": "Host Env",
+          "type": "string"
+        },
+        "http_path_env": {
+          "title": "Http Path Env",
+          "type": "string"
+        },
+        "token_env": {
+          "title": "Token Env",
+          "type": "string"
+        },
+        "catalog": {
+          "title": "Catalog",
+          "type": "string"
+        },
+        "schema": {
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "host_env",
+        "http_path_env",
+        "token_env",
+        "catalog",
+        "schema",
+        "table"
+      ],
+      "title": "DatabricksDestinationConfig",
+      "type": "object"
+    },
+    "DegradedConditions": {
+      "description": "Post-sync degradation thresholds (#784) \u2014 a mapping metric -> threshold.\n\nA mapping (not a list) forbids duplicate metrics for free. Every field is\noptional; an unset metric is simply not evaluated. Evaluated at the CLI seam\nfrom data already in ``SyncResult`` + the DLQ store \u2014 no new collection.",
+      "properties": {
+        "row_errors_pct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConditionThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConditionThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rows_extracted": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConditionThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dlq_depth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConditionThreshold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "DegradedConditions",
+      "type": "object"
+    },
+    "DiffConfig": {
+      "description": "``sync.diff`` \u2014 options for ``incremental_strategy: diff`` (#755).\n\nWarehouse-side snapshot diff: each run's full model result is snapshotted\ninto a drt-managed table in the *source* warehouse and compared against\nthe previous run's snapshot via a server-side SQL JOIN, classifying every\nrow as added / changed / removed. The fit for curated marts with no\n``updated_at`` column (no cursor to filter on) and no way for\ncursor-based incremental to ever detect a delete.\n\nDeliberately no ``schema`` field here \u2014 the managed schema name is the\nsource profile's own ``managed_schema`` (#960, currently\n``PostgresProfile`` and ``SnowflakeProfile``), not a second,\nindependently-settable knob that could disagree with it.\nLikewise no ``state`` field: the snapshot always lives in the source\nwarehouse (the only warehouse #960's ``ManagedTableCapable`` primitive\ncan reach) \u2014 there is nowhere else for it to live until a destination-side\nmanaged-table primitive exists, which is out of scope (see #960's own\ndocstring on why that's a deliberately separate feature).",
+      "properties": {
+        "hash_columns": {
+          "anyOf": [
+            {
+              "const": "all",
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "default": "all",
+          "title": "Hash Columns"
+        }
+      },
+      "title": "DiffConfig",
+      "type": "object"
+    },
+    "DiscordDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "discord",
+          "title": "Type",
+          "type": "string"
+        },
+        "webhook_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url"
+        },
+        "webhook_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url Env"
+        },
+        "message_template": {
+          "default": "{{ row }}",
+          "title": "Message Template",
+          "type": "string"
+        },
+        "embeds": {
+          "default": false,
+          "title": "Embeds",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "DiscordDestinationConfig",
+      "type": "object"
+    },
+    "DuckDBDestinationConfig": {
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config.",
+      "properties": {
+        "type": {
+          "const": "duckdb",
+          "title": "Type",
+          "type": "string"
+        },
+        "database": {
+          "title": "Database",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "database",
+        "table"
+      ],
+      "title": "DuckDBDestinationConfig",
+      "type": "object"
+    },
+    "ElasticsearchDestinationConfig": {
+      "description": "Elasticsearch / OpenSearch destination \u2014 bulk-index records via the ``_bulk`` API.",
+      "properties": {
+        "type": {
+          "const": "elasticsearch",
+          "title": "Type",
+          "type": "string"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "index": {
+          "title": "Index",
+          "type": "string"
+        },
+        "id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id Field"
+        },
+        "op_type": {
+          "default": "index",
+          "enum": [
+            "index",
+            "create"
+          ],
+          "title": "Op Type",
+          "type": "string"
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key Env"
+        },
+        "username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username Env"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "verify_tls": {
+          "default": true,
+          "title": "Verify Tls",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "url",
+        "index"
+      ],
+      "title": "ElasticsearchDestinationConfig",
+      "type": "object"
+    },
+    "EmailSmtpDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "email_smtp",
+          "default": "email_smtp",
+          "title": "Type",
+          "type": "string"
+        },
+        "host": {
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "default": 587,
+          "title": "Port",
+          "type": "integer"
+        },
+        "sender": {
+          "title": "Sender",
+          "type": "string"
+        },
+        "recipients": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Recipients",
+          "type": "array"
+        },
+        "subject_template": {
+          "title": "Subject Template",
+          "type": "string"
+        },
+        "body_template": {
+          "title": "Body Template",
+          "type": "string"
+        },
+        "use_tls": {
+          "default": true,
+          "title": "Use Tls",
+          "type": "boolean"
+        },
+        "username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username"
+        },
+        "username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "host",
+        "sender",
+        "recipients",
+        "subject_template",
+        "body_template"
+      ],
+      "title": "EmailSmtpDestinationConfig",
+      "type": "object"
+    },
+    "FileDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "file",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "format": {
+          "default": "csv",
+          "enum": [
+            "csv",
+            "json",
+            "jsonl"
+          ],
+          "title": "Format",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "FileDestinationConfig",
+      "type": "object"
+    },
+    "FreshnessTest": {
+      "properties": {
+        "column": {
+          "title": "Column",
+          "type": "string"
+        },
+        "max_age": {
+          "title": "Max Age",
+          "type": "string"
+        }
+      },
+      "required": [
+        "column",
+        "max_age"
+      ],
+      "title": "FreshnessTest",
+      "type": "object"
+    },
+    "GCSDestinationConfig": {
+      "description": "GCS destination \u2014 upload records as CSV / JSON / JSONL / Parquet to Google Cloud Storage.",
+      "properties": {
+        "type": {
+          "const": "gcs",
+          "title": "Type",
+          "type": "string"
+        },
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "prefix": {
+          "default": "",
+          "title": "Prefix",
+          "type": "string"
+        },
+        "format": {
+          "default": "csv",
+          "enum": [
+            "csv",
+            "json",
+            "jsonl",
+            "parquet"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "compression": {
+          "default": "none",
+          "enum": [
+            "none",
+            "gzip"
+          ],
+          "title": "Compression",
+          "type": "string"
+        },
+        "parquet_compression": {
+          "default": "snappy",
+          "enum": [
+            "snappy",
+            "gzip",
+            "zstd",
+            "none"
+          ],
+          "title": "Parquet Compression",
+          "type": "string"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "credentials_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Path"
+        },
+        "key_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Template"
+        }
+      },
+      "required": [
+        "type",
+        "bucket"
+      ],
+      "title": "GCSDestinationConfig",
+      "type": "object"
+    },
+    "GenericDestinationConfig": {
+      "additionalProperties": true,
+      "description": "A destination type provided by a third-party connector package.",
+      "properties": {
+        "type": {
+          "description": "Connector type registered by a third-party package. Built-in types are validated against their own schema instead.",
+          "enum": [],
+          "type": "string"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "GenericDestinationConfig",
+      "type": "object"
+    },
+    "GitHubActionsDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "github_actions",
+          "title": "Type",
+          "type": "string"
+        },
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "workflow_id": {
+          "title": "Workflow Id",
+          "type": "string"
+        },
+        "ref": {
+          "default": "main",
+          "title": "Ref",
+          "type": "string"
+        },
+        "inputs_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Inputs Template"
+        },
+        "auth": {
+          "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "owner",
+        "repo",
+        "workflow_id"
+      ],
+      "title": "GitHubActionsDestinationConfig",
+      "type": "object"
+    },
+    "GoogleAdsDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "google_ads",
+          "title": "Type",
+          "type": "string"
+        },
+        "customer_id": {
+          "title": "Customer Id",
+          "type": "string"
+        },
+        "conversion_action": {
+          "title": "Conversion Action",
+          "type": "string"
+        },
+        "gclid_field": {
+          "default": "gclid",
+          "title": "Gclid Field",
+          "type": "string"
+        },
+        "conversion_time_field": {
+          "default": "conversion_time",
+          "title": "Conversion Time Field",
+          "type": "string"
+        },
+        "conversion_value_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Conversion Value Field"
+        },
+        "currency_code": {
+          "default": "USD",
+          "title": "Currency Code",
+          "type": "string"
+        },
+        "developer_token_env": {
+          "default": "GOOGLE_ADS_DEVELOPER_TOKEN",
+          "title": "Developer Token Env",
+          "type": "string"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "api_key": "#/$defs/ApiKeyAuth",
+                  "basic": "#/$defs/BasicAuth",
+                  "bearer": "#/$defs/BearerAuth",
+                  "oauth2_client_credentials": "#/$defs/OAuth2ClientCredentialsAuth"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/BearerAuth"
+                },
+                {
+                  "$ref": "#/$defs/ApiKeyAuth"
+                },
+                {
+                  "$ref": "#/$defs/BasicAuth"
+                },
+                {
+                  "$ref": "#/$defs/OAuth2ClientCredentialsAuth"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        },
+        "cloud_project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cloud Project Id"
+        }
+      },
+      "required": [
+        "type",
+        "customer_id",
+        "conversion_action"
+      ],
+      "title": "GoogleAdsDestinationConfig",
+      "type": "object"
+    },
+    "GoogleSheetsDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "google_sheets",
+          "title": "Type",
+          "type": "string"
+        },
+        "spreadsheet_id": {
+          "title": "Spreadsheet Id",
+          "type": "string"
+        },
+        "sheet": {
+          "default": "Sheet1",
+          "title": "Sheet",
+          "type": "string"
+        },
+        "mode": {
+          "default": "overwrite",
+          "enum": [
+            "overwrite",
+            "append"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "credentials_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Path"
+        },
+        "credentials_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Env"
+        }
+      },
+      "required": [
+        "type",
+        "spreadsheet_id"
+      ],
+      "title": "GoogleSheetsDestinationConfig",
+      "type": "object"
+    },
+    "GuardsConfig": {
+      "additionalProperties": false,
+      "description": "``sync.guards`` \u2014 limits on how much one run may change (#1218).\n\nEvaluated against the change set a plan computes: ``drt plan`` reports a\ntrip and ``drt apply`` refuses to write (``--force-guards`` overrides,\nloudly). Run-time finalization (PostgreSQL, MySQL, Snowflake, Databricks,\nBigQuery, ClickHouse) also enforces the two delete-side guards immediately\nbefore a mirror DELETE or replace swap.\n\n- ``max_creates`` \u2014 rows to be created (including append-only inserts).\n- ``max_deletes`` \u2014 rows to be deleted (mirror / replace).\n- ``max_delete_pct`` \u2014 deletes as a percentage of the rows the delete pass\n  looked at (destination keys, tracked keys, or the table for ``replace``).\n  A strategy that cannot report that total trips the guard rather than\n  silently passing.\n- ``max_updates_pct`` \u2014 updates as a percentage of the source rows.",
+      "properties": {
+        "max_creates": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Creates"
+        },
+        "max_deletes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Deletes"
+        },
+        "max_delete_pct": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Delete Pct"
+        },
+        "max_updates_pct": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Updates Pct"
+        }
+      },
+      "title": "GuardsConfig",
+      "type": "object"
+    },
+    "HookStatement": {
+      "additionalProperties": false,
+      "description": "One ordered SQL statement in a hook phase.",
+      "properties": {
+        "sql": {
+          "maxLength": 65536,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Sql",
+          "type": "string"
+        },
+        "timeout": {
+          "default": "5m",
+          "description": "Positive per-statement duration, at most 1 hour.",
+          "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+          "title": "Timeout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "title": "HookStatement",
+      "type": "object"
+    },
+    "HubSpotDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "hubspot",
+          "title": "Type",
+          "type": "string"
+        },
+        "object_type": {
+          "default": "contacts",
+          "title": "Object Type",
+          "type": "string"
+        },
+        "id_property": {
+          "default": "email",
+          "title": "Id Property",
+          "type": "string"
+        },
+        "properties_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Properties Template"
+        },
+        "auth": {
+          "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "HubSpotDestinationConfig",
+      "type": "object"
+    },
+    "IntercomDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "intercom",
+          "title": "Type",
+          "type": "string"
+        },
+        "auth": {
+          "discriminator": {
+            "mapping": {
+              "api_key": "#/$defs/ApiKeyAuth",
+              "basic": "#/$defs/BasicAuth",
+              "bearer": "#/$defs/BearerAuth",
+              "oauth2_client_credentials": "#/$defs/OAuth2ClientCredentialsAuth"
+            },
+            "propertyName": "type"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/BearerAuth"
+            },
+            {
+              "$ref": "#/$defs/ApiKeyAuth"
+            },
+            {
+              "$ref": "#/$defs/BasicAuth"
+            },
+            {
+              "$ref": "#/$defs/OAuth2ClientCredentialsAuth"
+            }
+          ],
+          "title": "Auth"
+        },
+        "properties_template": {
+          "title": "Properties Template",
+          "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "auth",
+        "properties_template"
+      ],
+      "title": "IntercomDestinationConfig",
+      "type": "object"
+    },
+    "JiraDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "jira",
+          "title": "Type",
+          "type": "string"
+        },
+        "base_url_env": {
+          "title": "Base Url Env",
+          "type": "string"
+        },
+        "email_env": {
+          "title": "Email Env",
+          "type": "string"
+        },
+        "token_env": {
+          "title": "Token Env",
+          "type": "string"
+        },
+        "project_key": {
+          "title": "Project Key",
+          "type": "string"
+        },
+        "issue_type": {
+          "default": "Task",
+          "title": "Issue Type",
+          "type": "string"
+        },
+        "summary_template": {
+          "title": "Summary Template",
+          "type": "string"
+        },
+        "description_template": {
+          "title": "Description Template",
+          "type": "string"
+        },
+        "issue_id_field": {
+          "default": "issue_id",
+          "title": "Issue Id Field",
+          "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "base_url_env",
+        "email_env",
+        "token_env",
+        "project_key",
+        "summary_template",
+        "description_template"
+      ],
+      "title": "JiraDestinationConfig",
+      "type": "object"
+    },
+    "KafkaAuthConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "none",
+            "sasl_plain",
+            "sasl_scram",
+            "ssl"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username Env"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "scram_mechanism": {
+          "default": "SCRAM-SHA-512",
+          "enum": [
+            "SCRAM-SHA-256",
+            "SCRAM-SHA-512"
+          ],
+          "title": "Scram Mechanism",
+          "type": "string"
+        },
+        "ca_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ca Env"
+        },
+        "cert_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cert Env"
+        },
+        "key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Env"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "KafkaAuthConfig",
+      "type": "object"
+    },
+    "KafkaDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "kafka",
+          "title": "Type",
+          "type": "string"
+        },
+        "bootstrap_servers_env": {
+          "minLength": 1,
+          "title": "Bootstrap Servers Env",
+          "type": "string"
+        },
+        "topic": {
+          "minLength": 1,
+          "title": "Topic",
+          "type": "string"
+        },
+        "key_field": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Field"
+        },
+        "value_format": {
+          "const": "json",
+          "default": "json",
+          "title": "Value Format",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Headers",
+          "type": "object"
+        },
+        "auth": {
+          "$ref": "#/$defs/KafkaAuthConfig"
+        },
+        "delivery_timeout_s": {
+          "default": 30.0,
+          "maximum": 2147483.647,
+          "minimum": 0.001,
+          "title": "Delivery Timeout S",
+          "type": "number"
+        },
+        "enable_idempotence": {
+          "default": true,
+          "title": "Enable Idempotence",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "bootstrap_servers_env",
+        "topic",
+        "auth"
+      ],
+      "title": "KafkaDestinationConfig",
+      "type": "object"
+    },
+    "KlaviyoDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "klaviyo",
+          "title": "Type",
+          "type": "string"
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "KLAVIYO_API_KEY",
+          "title": "Api Key Env"
+        },
+        "endpoint": {
+          "default": "profile",
+          "enum": [
+            "profile",
+            "event"
+          ],
+          "title": "Endpoint",
+          "type": "string"
+        },
+        "email_field": {
+          "default": "email",
+          "title": "Email Field",
+          "type": "string"
+        },
+        "metric_name_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric Name Field"
+        },
+        "metric_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric Name"
+        },
+        "time_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Field"
+        },
+        "value_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Field"
+        },
+        "unique_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unique Id Field"
+        },
+        "properties_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Properties Template"
+        },
+        "list_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "List Id"
+        },
+        "list_id_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "List Id Env"
+        },
+        "revision": {
+          "default": "2026-07-15",
+          "title": "Revision",
+          "type": "string"
+        },
+        "backfill": {
+          "default": false,
+          "title": "Backfill",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "KlaviyoDestinationConfig",
+      "type": "object"
+    },
+    "LinearDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "linear",
+          "title": "Type",
+          "type": "string"
+        },
+        "team_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Team Id"
+        },
+        "team_id_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Team Id Env"
+        },
+        "title_template": {
+          "title": "Title Template",
+          "type": "string"
+        },
+        "description_template": {
+          "title": "Description Template",
+          "type": "string"
+        },
+        "label_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Label Ids",
+          "type": "array"
+        },
+        "assignee_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Assignee Id"
+        },
+        "auth": {
+          "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "title_template",
+        "description_template"
+      ],
+      "title": "LinearDestinationConfig",
+      "type": "object"
+    },
+    "LinkHeaderPaginationConfig": {
+      "properties": {
+        "type": {
+          "const": "link_header",
+          "title": "Type",
+          "type": "string"
+        },
+        "max_pages": {
+          "default": 100,
+          "title": "Max Pages",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "LinkHeaderPaginationConfig",
+      "type": "object"
+    },
+    "LookupConfig": {
+      "description": "Resolve a column value by querying the destination DB.\n\nUsed to resolve foreign key values when syncing related tables.\nThe destination DB is queried once per lookup to build an in-memory\nmapping, then each source row is enriched with the resolved value.\n\nExample YAML::\n\n    lookups:\n      interviewer_profile_id:\n        table: interviewer_profiles\n        match: { user_id: user_id }\n        select: id\n        on_miss: skip",
+      "properties": {
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Match",
+          "type": "object"
+        },
+        "select": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Select"
+        },
+        "on_miss": {
+          "default": "skip",
+          "enum": [
+            "skip",
+            "fail",
+            "null"
+          ],
+          "title": "On Miss",
+          "type": "string"
+        },
+        "drop_match_columns": {
+          "default": true,
+          "title": "Drop Match Columns",
+          "type": "boolean"
+        },
+        "check_only": {
+          "default": false,
+          "title": "Check Only",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "table",
+        "match"
+      ],
+      "title": "LookupConfig",
+      "type": "object"
+    },
+    "MaskRule": {
+      "description": "Object form of a mask rule, for strategies that take a parameter (#660).\n\nThe flat form (``field: \"hash\" | \"redact\"``) covers parameter-less strategies.\nThis object form is used when a strategy needs options, for example\n``{strategy: \"truncate\", length: 2}``.",
+      "properties": {
+        "strategy": {
+          "enum": [
+            "hash",
+            "redact",
+            "truncate"
+          ],
+          "title": "Strategy",
+          "type": "string"
+        },
+        "length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Length"
+        }
+      },
+      "required": [
+        "strategy"
+      ],
+      "title": "MaskRule",
+      "type": "object"
+    },
+    "MetaConversionsDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "meta_conversions",
+          "title": "Type",
+          "type": "string"
+        },
+        "pixel_id": {
+          "title": "Pixel Id",
+          "type": "string"
+        },
+        "access_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Access Token"
+        },
+        "access_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "META_CONVERSIONS_ACCESS_TOKEN",
+          "title": "Access Token Env"
+        },
+        "api_version": {
+          "default": "v25.0",
+          "title": "Api Version",
+          "type": "string"
+        },
+        "action_source": {
+          "default": "website",
+          "title": "Action Source",
+          "type": "string"
+        },
+        "event_name_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Name Field"
+        },
+        "event_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Name"
+        },
+        "event_time_field": {
+          "title": "Event Time Field",
+          "type": "string"
+        },
+        "event_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Id Field"
+        },
+        "event_source_url_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Source Url Field"
+        },
+        "email_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Email Field"
+        },
+        "phone_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Phone Field"
+        },
+        "client_ip_address_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client Ip Address Field"
+        },
+        "client_user_agent_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client User Agent Field"
+        },
+        "fbc_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fbc Field"
+        },
+        "fbp_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fbp Field"
+        },
+        "value_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Field"
+        },
+        "currency": {
+          "default": "USD",
+          "title": "Currency",
+          "type": "string"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "pixel_id",
+        "event_time_field"
+      ],
+      "title": "MetaConversionsDestinationConfig",
+      "type": "object"
+    },
+    "MetadataColumnsConfig": {
+      "description": "``sync.metadata_columns`` \u2014 opt-in engine-injected bookkeeping columns (#762).\n\nEach field is ``None`` (not added) or the destination column name to add\nit as. Unlike ``computed_fields``, values here are never user templates \u2014\nthey're engine-owned facts about the run itself (dlt's ``_dlt_load_id``\nis the ecosystem-familiar precedent):\n\n- ``synced_at`` \u2014 the run's UTC start timestamp (one value per\n  ``run_sync()`` call, not per-record or per-batch, so every row a run\n  writes shares it \u2014 matching a load-id's \"one per load\" semantics).\n- ``run_id`` \u2014 the CLI-invocation-level id, ``None`` for library callers\n  that don't pass one to ``run_sync()`` (same nullability as\n  ``SyncResult.run_id``).\n- ``sync_name`` \u2014 the sync's own name, off by default; useful once\n  multiple syncs write into a shared table and rows need to name their\n  owner.\n- ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /\n  ``ai_generated_at`` \u2014 per-row provenance for ``sync.ai`` output. These\n  are null for legacy cache entries whose sidecar predates provenance.\n\nRequires the target column to already exist on the destination \u2014 this\nis dict enrichment, not DDL. A destination without that column fails the\nwrite normally (governed by ``on_error``, like any other column mismatch).",
+      "properties": {
+        "synced_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Synced At"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "sync_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sync Name"
+        },
+        "ai_provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Provider"
+        },
+        "ai_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Model"
+        },
+        "ai_template_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Template Hash"
+        },
+        "ai_generated_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Generated At"
+        }
+      },
+      "title": "MetadataColumnsConfig",
+      "type": "object"
+    },
+    "MirrorConfig": {
+      "description": "``sync.mirror`` \u2014 mirror-mode delete behaviour (#686).\n\n- ``strategy: destination`` (default) \u2014 the original #340 behaviour:\n  DELETE destination rows whose ``upsert_key`` was not observed this\n  run. Correct only when drt exclusively owns the table.\n- ``strategy: tracked`` \u2014 DELETE only rows drt itself previously\n  synced, tracked per sync in a drt-managed ``_drt_synced_keys`` side\n  table in the destination. Safe on tables the application also\n  writes to (Census-style semantics: first run baselines without\n  deleting; lost state re-baselines with a warning).\n- ``strategy: diff`` (#1110) \u2014 DELETE exactly the keys\n  ``sync.incremental_strategy: diff`` (#755) classified as removed this\n  run, instead of scanning the whole destination (``destination``) or\n  maintaining separate tracked-key state (``tracked``). Requires\n  ``incremental_strategy: diff`` \u2014 meaningless (and rejected) otherwise.\n  ``scope`` is also rejected with this strategy: the removed-key list is\n  already exact, row-level output of the source-side diff, so a scope\n  restriction on top of it has nothing left to narrow.\n- ``scope`` (#687) \u2014 restrict deletes to rows whose scope-column values\n  appeared in this run's source. The fit for 1:N regeneration (parent +\n  child link rows): stale children under observed parents are deleted,\n  rows under unobserved parents are untouched. With ``strategy:\n  destination`` this narrows the whole-table diff; with ``strategy:\n  tracked`` (#694) it additionally prunes the state read/rewrite to\n  the observed scope, so a run touching one parent's children never\n  re-baselines (or loses) tracked state for every other parent.\n\n``scope`` + ``strategy: tracked`` requires ``scope`` to be a subset of\n``destination.upsert_key`` (checked in\n``BaseSqlDestination._validate_mirror_scope``, which also needs\n``upsert_key`` \u2014 not visible from this model alone). Scope values are\nthen derived positionally from the already-tracked key tuple rather\nthan persisted separately, so no state-table schema change (and no\nmigration story for tables created before #694) is needed.",
+      "properties": {
+        "strategy": {
+          "default": "destination",
+          "enum": [
+            "destination",
+            "tracked",
+            "diff"
+          ],
+          "title": "Strategy",
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope"
+        }
+      },
+      "title": "MirrorConfig",
+      "type": "object"
+    },
+    "MixpanelDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "mixpanel",
+          "title": "Type",
+          "type": "string"
+        },
+        "endpoint": {
+          "default": "people_set",
+          "enum": [
+            "people_set",
+            "import_events"
+          ],
+          "title": "Endpoint",
+          "type": "string"
+        },
+        "region": {
+          "default": "default",
+          "enum": [
+            "default",
+            "eu"
+          ],
+          "title": "Region",
+          "type": "string"
+        },
+        "project_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Token"
+        },
+        "project_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "MIXPANEL_TOKEN",
+          "title": "Project Token Env"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "service_account_username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Service Account Username"
+        },
+        "service_account_username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "MIXPANEL_SA_USERNAME",
+          "title": "Service Account Username Env"
+        },
+        "service_account_secret": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Service Account Secret"
+        },
+        "service_account_secret_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "MIXPANEL_SA_SECRET",
+          "title": "Service Account Secret Env"
+        },
+        "distinct_id_field": {
+          "default": "distinct_id",
+          "title": "Distinct Id Field",
+          "type": "string"
+        },
+        "event_name_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Name Field"
+        },
+        "event_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Name"
+        },
+        "time_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Field"
+        },
+        "insert_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Insert Id Field"
+        },
+        "properties_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Properties Template"
+        },
+        "batch_size": {
+          "default": 2000,
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "MixpanelDestinationConfig",
+      "type": "object"
+    },
+    "MySQLDestinationConfig": {
+      "properties": {
+        "connection_string_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connection String Env"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "host_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Env"
+        },
+        "port": {
+          "default": 3306,
+          "title": "Port",
+          "type": "integer"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        },
+        "user_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "lookups": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/LookupConfig"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lookups"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "mysql",
+          "title": "Type",
+          "type": "string"
+        },
+        "dbname": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dbname"
+        },
+        "dbname_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dbname Env"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "upsert_key": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Upsert Key",
+          "type": "array"
+        },
+        "ssl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SslConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "json_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Columns"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "table",
+        "upsert_key"
+      ],
+      "title": "MySQLDestinationConfig",
+      "type": "object"
+    },
+    "NarrativeDeliveryConfig": {
+      "additionalProperties": false,
+      "description": "Explicit delivery target for a future run-level narrative.",
+      "properties": {
+        "type": {
+          "const": "run_artifact",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "NarrativeDeliveryConfig",
+      "type": "object"
+    },
+    "NotNullTest": {
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Columns",
+          "type": "array"
+        }
+      },
+      "required": [
+        "columns"
+      ],
+      "title": "NotNullTest",
+      "type": "object"
+    },
+    "NotionDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "notion",
+          "title": "Type",
+          "type": "string"
+        },
+        "database_id": {
+          "title": "Database Id",
+          "type": "string"
+        },
+        "properties_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Properties Template"
+        },
+        "auth": {
+          "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "database_id"
+      ],
+      "title": "NotionDestinationConfig",
+      "type": "object"
+    },
+    "OAuth2ClientCredentialsAuth": {
+      "properties": {
+        "type": {
+          "const": "oauth2_client_credentials",
+          "title": "Type",
+          "type": "string"
+        },
+        "token_url": {
+          "title": "Token Url",
+          "type": "string"
+        },
+        "client_id_env": {
+          "title": "Client Id Env",
+          "type": "string"
+        },
+        "client_secret_env": {
+          "title": "Client Secret Env",
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope"
+        }
+      },
+      "required": [
+        "type",
+        "token_url",
+        "client_id_env",
+        "client_secret_env"
+      ],
+      "title": "OAuth2ClientCredentialsAuth",
+      "type": "object"
+    },
+    "OffsetPaginationConfig": {
+      "properties": {
+        "type": {
+          "const": "offset",
+          "title": "Type",
+          "type": "string"
+        },
+        "limit": {
+          "default": 100,
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset_param": {
+          "default": "offset",
+          "title": "Offset Param",
+          "type": "string"
+        },
+        "limit_param": {
+          "default": "limit",
+          "title": "Limit Param",
+          "type": "string"
+        },
+        "max_pages": {
+          "default": 100,
+          "title": "Max Pages",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "OffsetPaginationConfig",
+      "type": "object"
+    },
+    "OnDegradedConfig": {
+      "description": "``alerts.on_degraded`` (#784) \u2014 thresholds + the channels they notify.\n\nSeparate from ``on_failure`` (hard failure): degradation is partial \u2014 a\ncreeping error rate, a duration SLA breach, an empty source, an accumulating\nDLQ. ``channels`` defaults to empty, so conditions can be JSON-only (surfaced\nin ``--output json`` for CI) without wiring a Slack/webhook target.",
+      "properties": {
+        "channels": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "slack": "#/$defs/SlackAlertConfig",
+                "webhook": "#/$defs/WebhookAlertConfig"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SlackAlertConfig"
+              },
+              {
+                "$ref": "#/$defs/WebhookAlertConfig"
+              }
+            ]
+          },
+          "title": "Channels",
+          "type": "array"
+        },
+        "conditions": {
+          "$ref": "#/$defs/DegradedConditions"
+        }
+      },
+      "title": "OnDegradedConfig",
+      "type": "object"
+    },
+    "OnStaleConfig": {
+      "additionalProperties": false,
+      "description": "``alerts.on_stale`` (#1224) \u2014 sync-level freshness, judged from run history.\n\nUnlike ``on_failure`` / ``on_degraded`` this is not evaluated while a run is\nhappening: a sync that silently stopped running never fires those. It is\nevaluated by whoever calls ``drt status --check`` (cron, CI, ``drt serve``);\ndrt stays daemon-free (ADR 0004). It measures the *sync's* last successful\nrun, so it works for every destination, including SaaS and file ones.",
+      "properties": {
+        "max_age": {
+          "title": "Max Age",
+          "type": "string"
+        },
+        "never_run": {
+          "default": "warn",
+          "enum": [
+            "warn",
+            "error"
+          ],
+          "title": "Never Run",
+          "type": "string"
+        },
+        "channels": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "slack": "#/$defs/SlackAlertConfig",
+                "webhook": "#/$defs/WebhookAlertConfig"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SlackAlertConfig"
+              },
+              {
+                "$ref": "#/$defs/WebhookAlertConfig"
+              }
+            ]
+          },
+          "title": "Channels",
+          "type": "array"
+        }
+      },
+      "required": [
+        "max_age"
+      ],
+      "title": "OnStaleConfig",
+      "type": "object"
+    },
+    "ParquetDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "parquet",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "partition_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Partition By"
+        },
+        "compression": {
+          "default": "snappy",
+          "enum": [
+            "snappy",
+            "gzip",
+            "zstd",
+            "none"
+          ],
+          "title": "Compression",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "ParquetDestinationConfig",
+      "type": "object"
+    },
+    "PipedriveDestinationConfig": {
+      "description": "Pipedrive CRM destination: search by match_field, then create or update.",
+      "properties": {
+        "type": {
+          "const": "pipedrive",
+          "title": "Type",
+          "type": "string"
+        },
+        "api_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Token"
+        },
+        "api_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "PIPEDRIVE_API_TOKEN",
+          "title": "Api Token Env"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "object": {
+          "default": "person",
+          "enum": [
+            "person",
+            "organization",
+            "deal"
+          ],
+          "title": "Object",
+          "type": "string"
+        },
+        "match_field": {
+          "default": "email",
+          "enum": [
+            "email",
+            "name",
+            "phone",
+            "title"
+          ],
+          "title": "Match Field",
+          "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "PipedriveDestinationConfig",
+      "type": "object"
+    },
+    "PostgresDestinationConfig": {
+      "properties": {
+        "connection_string_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connection String Env"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "host_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Env"
+        },
+        "port": {
+          "default": 5432,
+          "title": "Port",
+          "type": "integer"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        },
+        "user_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "lookups": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/LookupConfig"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lookups"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "postgres",
+          "title": "Type",
+          "type": "string"
+        },
+        "dbname": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dbname"
+        },
+        "dbname_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dbname Env"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "upsert_key": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Upsert Key",
+          "type": "array"
+        },
+        "ssl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SslConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "json_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Columns"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "table",
+        "upsert_key"
+      ],
+      "title": "PostgresDestinationConfig",
+      "type": "object"
+    },
+    "RateLimitConfig": {
+      "description": "Request pacing for a destination or a whole sync (#769).\n\nLives here beside :class:`RetryConfig` rather than in ``sync_options``\nbecause the destination configs now carry a ``rate_limit`` override and\n``sync_options`` imports *them* \u2014 defining it there would close an import\ncycle. ``sync_options`` re-exports it, so ``drt.config.models`` and every\nexisting import path are unchanged.",
+      "properties": {
+        "requests_per_second": {
+          "default": 10,
+          "title": "Requests Per Second",
+          "type": "number"
+        },
+        "burst": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Burst"
+        }
+      },
+      "title": "RateLimitConfig",
+      "type": "object"
+    },
+    "RedshiftDestinationConfig": {
+      "additionalProperties": false,
+      "description": "Redshift destination configuration (ADR 0029, PR slice 2).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 2 supports existing-table append INSERT; merge and\nother advanced capabilities remain fail-closed in ``SyncConfig``.",
+      "properties": {
+        "type": {
+          "const": "redshift",
+          "title": "Type",
+          "type": "string"
+        },
+        "host": {
+          "minLength": 1,
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "default": 5439,
+          "exclusiveMinimum": 0,
+          "maximum": 65535,
+          "title": "Port",
+          "type": "integer"
+        },
+        "database": {
+          "minLength": 1,
+          "title": "Database",
+          "type": "string"
+        },
+        "user": {
+          "minLength": 1,
+          "title": "User",
+          "type": "string"
+        },
+        "schema": {
+          "default": "public",
+          "minLength": 1,
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "minLength": 1,
+          "title": "Table",
+          "type": "string"
+        },
+        "auth": {
+          "default": "password",
+          "enum": [
+            "password",
+            "iam"
+          ],
+          "title": "Auth",
+          "type": "string"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "cluster_identifier": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cluster Identifier"
+        },
+        "workgroup_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workgroup Name"
+        },
+        "ssl": {
+          "const": true,
+          "default": true,
+          "title": "Ssl",
+          "type": "boolean"
+        },
+        "sslmode": {
+          "default": "verify-full",
+          "enum": [
+            "verify-full",
+            "verify-ca"
+          ],
+          "title": "Sslmode",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        }
+      },
+      "required": [
+        "type",
+        "host",
+        "database",
+        "user",
+        "table"
+      ],
+      "title": "RedshiftDestinationConfig",
+      "type": "object"
+    },
+    "RestApiDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "rest_api",
+          "title": "Type",
+          "type": "string"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "method": {
+          "default": "POST",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Headers",
+          "type": "object"
+        },
+        "body_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body Template"
+        },
+        "body_mode": {
+          "default": "record",
+          "enum": [
+            "record",
+            "batch"
+          ],
+          "title": "Body Mode",
+          "type": "string"
+        },
+        "batch_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Batch Template"
+        },
+        "max_records_per_request": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Records Per Request"
+        },
+        "error_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Path"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "api_key": "#/$defs/ApiKeyAuth",
+                  "basic": "#/$defs/BasicAuth",
+                  "bearer": "#/$defs/BearerAuth",
+                  "oauth2_client_credentials": "#/$defs/OAuth2ClientCredentialsAuth"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/BearerAuth"
+                },
+                {
+                  "$ref": "#/$defs/ApiKeyAuth"
+                },
+                {
+                  "$ref": "#/$defs/BasicAuth"
+                },
+                {
+                  "$ref": "#/$defs/OAuth2ClientCredentialsAuth"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth"
+        },
+        "pagination": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "cursor": "#/$defs/CursorPaginationConfig",
+                  "link_header": "#/$defs/LinkHeaderPaginationConfig",
+                  "offset": "#/$defs/OffsetPaginationConfig"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/OffsetPaginationConfig"
+                },
+                {
+                  "$ref": "#/$defs/CursorPaginationConfig"
+                },
+                {
+                  "$ref": "#/$defs/LinkHeaderPaginationConfig"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pagination"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        },
+        "native_idempotency_header": {
+          "default": "Idempotency-Key",
+          "title": "Native Idempotency Header",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "url"
+      ],
+      "title": "RestApiDestinationConfig",
+      "type": "object"
+    },
+    "RetryConfig": {
+      "properties": {
+        "max_attempts": {
+          "default": 3,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "initial_backoff": {
+          "default": 1.0,
+          "title": "Initial Backoff",
+          "type": "number"
+        },
+        "backoff_multiplier": {
+          "default": 2.0,
+          "title": "Backoff Multiplier",
+          "type": "number"
+        },
+        "max_backoff": {
+          "default": 60.0,
+          "title": "Max Backoff",
+          "type": "number"
+        },
+        "retryable_status_codes": {
+          "default": [
+            429,
+            500,
+            502,
+            503,
+            504
+          ],
+          "items": {
+            "type": "integer"
+          },
+          "title": "Retryable Status Codes",
+          "type": "array"
+        }
+      },
+      "title": "RetryConfig",
+      "type": "object"
+    },
+    "RowCountTest": {
+      "properties": {
+        "min": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min"
+        },
+        "max": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max"
+        }
+      },
+      "title": "RowCountTest",
+      "type": "object"
+    },
+    "S3DestinationConfig": {
+      "description": "S3 destination \u2014 upload records as CSV / JSON / JSONL / Parquet to S3.",
+      "properties": {
+        "type": {
+          "const": "s3",
+          "title": "Type",
+          "type": "string"
+        },
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "prefix": {
+          "default": "",
+          "title": "Prefix",
+          "type": "string"
+        },
+        "format": {
+          "default": "csv",
+          "enum": [
+            "csv",
+            "json",
+            "jsonl",
+            "parquet"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "compression": {
+          "default": "none",
+          "enum": [
+            "none",
+            "gzip"
+          ],
+          "title": "Compression",
+          "type": "string"
+        },
+        "parquet_compression": {
+          "default": "snappy",
+          "enum": [
+            "snappy",
+            "gzip",
+            "zstd",
+            "none"
+          ],
+          "title": "Parquet Compression",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "aws_profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aws Profile"
+        },
+        "aws_access_key_id_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aws Access Key Id Env"
+        },
+        "aws_secret_access_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aws Secret Access Key Env"
+        },
+        "aws_session_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aws Session Token Env"
+        },
+        "endpoint_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint Url"
+        },
+        "key_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Template"
+        }
+      },
+      "required": [
+        "type",
+        "bucket"
+      ],
+      "title": "S3DestinationConfig",
+      "type": "object"
+    },
+    "SQLServerDestinationConfig": {
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.\n\n``sync.mode: mirror`` is supported by the destination implementation with\na staged destination diff; it requires ``upsert_key`` and uses the\ndestination strategy without scope.",
+      "properties": {
+        "type": {
+          "const": "sqlserver",
+          "title": "Type",
+          "type": "string"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "host_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Env"
+        },
+        "port": {
+          "default": 1433,
+          "title": "Port",
+          "type": "integer"
+        },
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database"
+        },
+        "database_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database Env"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        },
+        "user_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "schema": {
+          "default": "dbo",
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        },
+        "json_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Columns"
+        }
+      },
+      "required": [
+        "type",
+        "table"
+      ],
+      "title": "SQLServerDestinationConfig",
+      "type": "object"
+    },
+    "SQSDestinationConfig": {
+      "description": "Amazon SQS destination using the standard boto3 credential chain.",
+      "properties": {
+        "type": {
+          "const": "sqs",
+          "title": "Type",
+          "type": "string"
+        },
+        "queue_url_env": {
+          "title": "Queue Url Env",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "message_group_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message Group Id Field"
+        },
+        "deduplication_id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Deduplication Id Field"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "queue_url_env"
+      ],
+      "title": "SQSDestinationConfig",
+      "type": "object"
+    },
+    "SalesforceBulkDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "salesforce_bulk",
+          "title": "Type",
+          "type": "string"
+        },
+        "instance_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Instance Url"
+        },
+        "instance_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Instance Url Env"
+        },
+        "object_name": {
+          "title": "Object Name",
+          "type": "string"
+        },
+        "operation": {
+          "default": "upsert",
+          "enum": [
+            "insert",
+            "update",
+            "upsert",
+            "delete"
+          ],
+          "title": "Operation",
+          "type": "string"
+        },
+        "external_id_field": {
+          "default": "Id",
+          "title": "External Id Field",
+          "type": "string"
+        },
+        "poll_timeout_seconds": {
+          "default": 3600,
+          "title": "Poll Timeout Seconds",
+          "type": "integer"
+        },
+        "poll_interval_seconds": {
+          "default": 30,
+          "title": "Poll Interval Seconds",
+          "type": "integer"
+        },
+        "client_id_env": {
+          "title": "Client Id Env",
+          "type": "string"
+        },
+        "client_secret_env": {
+          "title": "Client Secret Env",
+          "type": "string"
+        },
+        "username_env": {
+          "title": "Username Env",
+          "type": "string"
+        },
+        "password_env": {
+          "title": "Password Env",
+          "type": "string"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type",
+        "object_name",
+        "client_id_env",
+        "client_secret_env",
+        "username_env",
+        "password_env"
+      ],
+      "title": "SalesforceBulkDestinationConfig",
+      "type": "object"
+    },
+    "SendGridDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "sendgrid",
+          "title": "Type",
+          "type": "string"
+        },
+        "from_email": {
+          "title": "From Email",
+          "type": "string"
+        },
+        "from_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From Name"
+        },
+        "subject_template": {
+          "title": "Subject Template",
+          "type": "string"
+        },
+        "body_template": {
+          "title": "Body Template",
+          "type": "string"
+        },
+        "to_email_field": {
+          "default": "email",
+          "title": "To Email Field",
+          "type": "string"
+        },
+        "list_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "List Ids"
+        },
+        "auth": {
+          "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "from_email",
+        "subject_template",
+        "body_template"
+      ],
+      "title": "SendGridDestinationConfig",
+      "type": "object"
+    },
+    "SlackAlertConfig": {
+      "properties": {
+        "type": {
+          "const": "slack",
+          "title": "Type",
+          "type": "string"
+        },
+        "webhook_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url"
+        },
+        "webhook_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url Env"
+        },
+        "message": {
+          "default": "drt sync `{sync_name}` failed: {error}",
+          "title": "Message",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "SlackAlertConfig",
+      "type": "object"
+    },
+    "SlackDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "slack",
+          "title": "Type",
+          "type": "string"
+        },
+        "webhook_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url"
+        },
+        "webhook_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url Env"
+        },
+        "message_template": {
+          "default": "{{ row }}",
+          "title": "Message Template",
+          "type": "string"
+        },
+        "block_kit": {
+          "default": false,
+          "title": "Block Kit",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "SlackDestinationConfig",
+      "type": "object"
+    },
+    "SnowflakeDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "snowflake",
+          "title": "Type",
+          "type": "string"
+        },
+        "account_env": {
+          "title": "Account Env",
+          "type": "string"
+        },
+        "user_env": {
+          "title": "User Env",
+          "type": "string"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "private_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Private Key Env"
+        },
+        "private_key_passphrase_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Private Key Passphrase Env"
+        },
+        "database": {
+          "title": "Database",
+          "type": "string"
+        },
+        "schema": {
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "warehouse": {
+          "title": "Warehouse",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "lookups": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/LookupConfig"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lookups"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "account_env",
+        "user_env",
+        "database",
+        "schema",
+        "table",
+        "warehouse"
+      ],
+      "title": "SnowflakeDestinationConfig",
+      "type": "object"
+    },
+    "SslConfig": {
+      "description": "SSL/TLS connection options for DB destinations.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "ca_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ca Env"
+        },
+        "cert_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cert Env"
+        },
+        "key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Env"
+        }
+      },
+      "title": "SslConfig",
+      "type": "object"
+    },
+    "StagedUploadDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "staged_upload",
+          "title": "Type",
+          "type": "string"
+        },
+        "stage": {
+          "$ref": "#/$defs/StagedUploadPhaseConfig"
+        },
+        "trigger": {
+          "$ref": "#/$defs/StagedUploadPhaseConfig"
+        },
+        "poll": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StagedUploadPollConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "format": {
+          "default": "csv",
+          "enum": [
+            "csv",
+            "json",
+            "jsonl"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit_key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rate Limit Key"
+        }
+      },
+      "required": [
+        "type",
+        "stage",
+        "trigger"
+      ],
+      "title": "StagedUploadDestinationConfig",
+      "type": "object"
+    },
+    "StagedUploadPhaseConfig": {
+      "properties": {
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "method": {
+          "default": "POST",
+          "title": "Method",
+          "type": "string"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Headers"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "api_key": "#/$defs/ApiKeyAuth",
+                  "basic": "#/$defs/BasicAuth",
+                  "bearer": "#/$defs/BearerAuth",
+                  "oauth2_client_credentials": "#/$defs/OAuth2ClientCredentialsAuth"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/BearerAuth"
+                },
+                {
+                  "$ref": "#/$defs/ApiKeyAuth"
+                },
+                {
+                  "$ref": "#/$defs/BasicAuth"
+                },
+                {
+                  "$ref": "#/$defs/OAuth2ClientCredentialsAuth"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth"
+        },
+        "body_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body Template"
+        },
+        "response_extract": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Response Extract"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "StagedUploadPhaseConfig",
+      "type": "object"
+    },
+    "StagedUploadPollConfig": {
+      "properties": {
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "method": {
+          "default": "GET",
+          "title": "Method",
+          "type": "string"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Headers"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "api_key": "#/$defs/ApiKeyAuth",
+                  "basic": "#/$defs/BasicAuth",
+                  "bearer": "#/$defs/BearerAuth",
+                  "oauth2_client_credentials": "#/$defs/OAuth2ClientCredentialsAuth"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/BearerAuth"
+                },
+                {
+                  "$ref": "#/$defs/ApiKeyAuth"
+                },
+                {
+                  "$ref": "#/$defs/BasicAuth"
+                },
+                {
+                  "$ref": "#/$defs/OAuth2ClientCredentialsAuth"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth"
+        },
+        "status_field": {
+          "default": "status",
+          "title": "Status Field",
+          "type": "string"
+        },
+        "success_values": {
+          "default": [
+            "SUCCEEDED",
+            "COMPLETED"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "title": "Success Values",
+          "type": "array"
+        },
+        "failure_values": {
+          "default": [
+            "FAILED",
+            "ERROR"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "title": "Failure Values",
+          "type": "array"
+        },
+        "interval_seconds": {
+          "default": 30,
+          "title": "Interval Seconds",
+          "type": "integer"
+        },
+        "timeout_seconds": {
+          "default": 3600,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "StagedUploadPollConfig",
+      "type": "object"
+    },
+    "SyncHooksConfig": {
+      "additionalProperties": false,
+      "description": "Per-sync source and destination hook phases.",
+      "properties": {
+        "pre_extract": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/HookStatement"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pre Extract"
+        },
+        "post_load": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/HookStatement"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Post Load"
+        }
+      },
+      "title": "SyncHooksConfig",
+      "type": "object"
+    },
+    "SyncMetaConfig": {
+      "additionalProperties": false,
+      "description": "``meta`` on a sync (#1226): who owns it and how much to trust it.\n\nCatalog metadata for ``drt docs`` and ``drt docs generate --format dbt-exposures``;\nit never changes how a sync runs. ``owner`` and ``maturity`` are authored for\ndisplay, so they appear in the default manifest; ``owner_email`` is personal data\nand is emitted only with ``--full-labels`` (#696).",
+      "properties": {
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Owner"
+        },
+        "owner_email": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Owner Email"
+        },
+        "maturity": {
+          "default": "high",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Maturity",
+          "type": "string"
+        }
+      },
+      "title": "SyncMetaConfig",
+      "type": "object"
+    },
+    "SyncOptions": {
+      "properties": {
+        "mode": {
+          "default": "full",
+          "enum": [
+            "full",
+            "incremental",
+            "upsert",
+            "replace",
+            "mirror"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "replace_strategy": {
+          "default": "truncate",
+          "enum": [
+            "truncate",
+            "swap"
+          ],
+          "title": "Replace Strategy",
+          "type": "string"
+        },
+        "match_policy": {
+          "default": "upsert",
+          "enum": [
+            "upsert",
+            "update_only",
+            "create_only"
+          ],
+          "title": "Match Policy",
+          "type": "string"
+        },
+        "write_policy": {
+          "default": "overwrite",
+          "enum": [
+            "overwrite",
+            "fill_empty"
+          ],
+          "title": "Write Policy",
+          "type": "string"
+        },
+        "write_policy_overrides": {
+          "additionalProperties": {
+            "enum": [
+              "overwrite",
+              "fill_empty"
+            ],
+            "type": "string"
+          },
+          "title": "Write Policy Overrides",
+          "type": "object"
+        },
+        "cursor_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cursor Field"
+        },
+        "incremental_strategy": {
+          "default": "cursor",
+          "enum": [
+            "cursor",
+            "diff"
+          ],
+          "title": "Incremental Strategy",
+          "type": "string"
+        },
+        "diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "watermark": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WatermarkConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "backfill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackfillConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hooks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SyncHooksConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "batch_size": {
+          "default": 100,
+          "exclusiveMinimum": 0,
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitConfig"
+        },
+        "retry": {
+          "$ref": "#/$defs/RetryConfig"
+        },
+        "on_error": {
+          "default": "fail",
+          "enum": [
+            "skip",
+            "fail"
+          ],
+          "title": "On Error",
+          "type": "string"
+        },
+        "computed_fields": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Computed Fields"
+        },
+        "field_mappings": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Field Mappings"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "hash",
+                      "redact"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/MaskRule"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mask"
+        },
+        "ai": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metadata_columns": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MetadataColumnsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dlq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DLQConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mirror": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MirrorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "guards": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuardsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Idempotency Key"
+        }
+      },
+      "title": "SyncOptions",
+      "type": "object"
+    },
+    "SyncTest": {
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "row_count": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowCountTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "not_null": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotNullTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "freshness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FreshnessTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unique": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UniqueTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "accepted_values": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AcceptedValuesTest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "query": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Query"
+        },
+        "severity": {
+          "default": "error",
+          "enum": [
+            "warn",
+            "error"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "title": "SyncTest",
+      "type": "object"
+    },
+    "TeamsDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "teams",
+          "title": "Type",
+          "type": "string"
+        },
+        "webhook_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url"
+        },
+        "webhook_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Webhook Url Env"
+        },
+        "message_template": {
+          "default": "{{ row }}",
+          "title": "Message Template",
+          "type": "string"
+        },
+        "adaptive_card": {
+          "default": false,
+          "title": "Adaptive Card",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "TeamsDestinationConfig",
+      "type": "object"
+    },
+    "TwilioDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "twilio",
+          "title": "Type",
+          "type": "string"
+        },
+        "account_sid": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Account Sid"
+        },
+        "account_sid_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Account Sid Env"
+        },
+        "auth_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Token"
+        },
+        "auth_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auth Token Env"
+        },
+        "from_number": {
+          "title": "From Number",
+          "type": "string"
+        },
+        "to_template": {
+          "title": "To Template",
+          "type": "string"
+        },
+        "message_template": {
+          "title": "Message Template",
+          "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "native_idempotency_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Native Idempotency Key"
+        }
+      },
+      "required": [
+        "type",
+        "from_number",
+        "to_template",
+        "message_template"
+      ],
+      "title": "TwilioDestinationConfig",
+      "type": "object"
+    },
+    "UniqueTest": {
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Columns",
+          "type": "array"
+        }
+      },
+      "required": [
+        "columns"
+      ],
+      "title": "UniqueTest",
+      "type": "object"
+    },
+    "UnitTest": {
+      "description": "Offline transform-pipeline test \u2014 fixture rows in, expected rows out (#780).\n\nUnlike ``SyncTest`` (which queries the *destination* after a real sync),\na ``UnitTest`` never touches a destination or the network: ``given`` rows\nare run through the same ``computed_fields`` -> ``field_mappings`` ->\n``mask`` -> ``metadata_columns`` chain ``run_sync()`` applies in\nproduction (via ``drt.engine.unit_test_runner``), and the result is\ncompared against ``expect``. dbt unit-tests analog; Census/Hightouch\nmapper previews.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "given": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "Given",
+          "type": "array"
+        },
+        "expect": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "Expect",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "given",
+        "expect"
+      ],
+      "title": "UnitTest",
+      "type": "object"
+    },
+    "WatermarkConfig": {
+      "description": "Configuration for remote watermark storage.",
+      "properties": {
+        "storage": {
+          "default": "local",
+          "enum": [
+            "local",
+            "gcs",
+            "bigquery"
+          ],
+          "title": "Storage",
+          "type": "string"
+        },
+        "bucket": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bucket"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project"
+        },
+        "dataset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dataset"
+        },
+        "default_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Value"
+        },
+        "lag": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lag"
+        }
+      },
+      "title": "WatermarkConfig",
+      "type": "object"
+    },
+    "WebhookAlertConfig": {
+      "properties": {
+        "type": {
+          "const": "webhook",
+          "title": "Type",
+          "type": "string"
+        },
+        "url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url Env"
+        },
+        "method": {
+          "default": "POST",
+          "enum": [
+            "POST",
+            "PUT"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Headers",
+          "type": "object"
+        },
+        "body_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body Template"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "WebhookAlertConfig",
+      "type": "object"
+    },
+    "ZendeskDestinationConfig": {
+      "properties": {
+        "type": {
+          "const": "zendesk",
+          "title": "Type",
+          "type": "string"
+        },
+        "subdomain": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subdomain"
+        },
+        "subdomain_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subdomain Env"
+        },
+        "email": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Email"
+        },
+        "email_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Email Env"
+        },
+        "api_token": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Token"
+        },
+        "api_token_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Token Env"
+        },
+        "object": {
+          "default": "user",
+          "enum": [
+            "user",
+            "organization"
+          ],
+          "title": "Object",
+          "type": "string"
+        },
+        "id_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id Field"
+        },
+        "custom_fields_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Custom Fields Template"
+        },
+        "poll_timeout_seconds": {
+          "default": 120,
+          "exclusiveMinimum": 0,
+          "title": "Poll Timeout Seconds",
+          "type": "integer"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "ZendeskDestinationConfig",
+      "type": "object"
+    }
+  },
+  "if": {
+    "properties": {
+      "contract": {
+        "not": {
+          "properties": {
+            "source": {
+              "const": "dbt"
+            }
+          },
+          "required": [
+            "source"
+          ]
+        }
+      }
+    },
+    "required": [
+      "contract"
+    ]
+  },
+  "properties": {
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "tags": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Tags",
+      "type": "array"
+    },
+    "model": {
+      "title": "Model",
+      "type": "string"
+    },
+    "destination": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RestApiDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SlackDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SQSDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/KafkaDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/DiscordDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/GitHubActionsDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/HubSpotDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/PipedriveDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/ZendeskDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/AmplitudeDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/MixpanelDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SendGridDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/LinearDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/GoogleSheetsDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/PostgresDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/RedshiftDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/MySQLDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SQLServerDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/TeamsDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/JiraDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/ClickHouseDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/ParquetDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/GoogleAdsDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/MetaConversionsDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/FileDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/S3DestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/GCSDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/AzureBlobDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/EmailSmtpDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/NotionDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/IntercomDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/StagedUploadDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SalesforceBulkDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/TwilioDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SnowflakeDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/DatabricksDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/DuckDBDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/ElasticsearchDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/BigQueryDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/AirtableDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/KlaviyoDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/GenericDestinationConfig"
+        }
+      ],
+      "title": "Destination"
+    },
+    "sync": {
+      "$ref": "#/$defs/SyncOptions"
+    },
+    "tests": {
+      "items": {
+        "$ref": "#/$defs/SyncTest"
+      },
+      "title": "Tests",
+      "type": "array"
+    },
+    "unit_tests": {
+      "items": {
+        "$ref": "#/$defs/UnitTest"
+      },
+      "title": "Unit Tests",
+      "type": "array"
+    },
+    "alerts": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AlertsConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "meta": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SyncMetaConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "columns": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/ColumnConfig"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Portable source columns. Names must be unique; JSON Schema cannot express property-level uniqueness, so drt validate enforces it.",
+      "title": "Columns"
+    },
+    "contract": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContractConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "name",
+    "model",
+    "destination"
+  ],
+  "then": {
+    "properties": {
+      "columns": {
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "columns"
+    ]
+  },
+  "title": "SyncConfig",
+  "type": "object",
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}
