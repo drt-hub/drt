@@ -1,5 +1,27 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2027-01-02 (DuckDB destination post_load)
+
+Local file-backed DuckDB now joins the destination hook capability. This is a
+follow-up to the initial destination slice, not support for the ephemeral
+DuckDB connections used by Delta Lake or Iceberg sources. DuckDB destination
+hooks accept exactly one authored statement per `post_load` phase, with any SQL
+shape and at most one final semicolon. The connector opens a fresh file
+connection, explicitly begins one phase transaction, commits only after the
+statement succeeds, and rolls back on failure.
+
+DuckDB has no server-side statement timeout. Its Python connection's
+`interrupt()` is a safe connection-level cancellation primitive, so drt uses
+the shared bounded interrupt watchdog for `BEGIN`, the authored statement, and
+`COMMIT`. A confirmed interrupt during the statement is reported as a timeout;
+an interrupt or exception during `COMMIT` is always delivery-unknown because
+the commit may have taken effect. The best-effort rollback after that does not
+make the outcome known. The hook remains after destination finalization/guards
+and before state promotion, so a failure is partial and retry is at-least-once.
+The local real-file smoke proves success, rollback/failure classification, and
+bounded timeout behavior. DuckDB has no native query-history tags; the
+universal SQL comment is its only query attribution.
+
 ## Status amendment — 2026-12-30 (PR 5: apply and exact replay)
 
 `drt plan` and every apply verification replan remain hook-free. They validate
@@ -431,7 +453,10 @@ does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
 semantics are implemented by the BigQuery job executor above. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
 `QueryableDestination` and a new hook executor capability. The built-in
-destination implementations are PostgreSQL, MySQL, and Snowflake.
+destination implementations are PostgreSQL, MySQL, Snowflake, and local
+file-backed DuckDB. DuckDB is limited to one statement because its timeout
+contract is a client-side interrupt watchdog; ephemeral Delta Lake and Iceberg
+DuckDB adapters remain outside the destination capability.
 Snowflake is limited to single DML statements because its other statement
 shapes cannot join this executor's timeout and transaction contract without
 weakening it. ClickHouse, Databricks, BigQuery and every SaaS/file/queue
@@ -815,7 +840,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete.** Add `SqlHookSource`, implement the cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery adds job-level server timeout, client timeout cancellation, terminal-state confirmation, and non-retryable unknown outcomes. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, cancellation behavior, and MySQL cancellation. |
-| 3 | Destination capability and partial failure | **Complete (3a + 3b + Snowflake).** Add `SqlHookDestination` for PostgreSQL, MySQL, and Snowflake, with PostgreSQL transaction-local `statement_timeout`, MySQL's bounded second-session `KILL QUERY` watchdog, and Snowflake's server-side statement timeout for single DML statements; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover transaction, rollback, DDL/shape rejection, and timeout cases. Other destination implementations remain follow-ups. |
+| 3 | Destination capability and partial failure | **Complete (3a + 3b + Snowflake + DuckDB follow-up).** Add `SqlHookDestination` for PostgreSQL, MySQL, Snowflake, and local file-backed DuckDB, with PostgreSQL transaction-local `statement_timeout`, MySQL's bounded second-session `KILL QUERY` watchdog, Snowflake's server-side statement timeout for single DML statements, and DuckDB's bounded `Connection.interrupt()` watchdog for one statement; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover transaction, rollback, shape rejection, and timeout cases. |
 | 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
 | 5 | Apply and exact replay | **Complete.** Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, bind hook digests without storing SQL, and require explicit CLI/MCP hook opt-in before a hook-bearing apply. |
 | 6 | Safe observability and docs | **Complete.** Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
