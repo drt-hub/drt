@@ -85,6 +85,13 @@ destination-row target can follow once its write and replay contract is
 specified. Slack-style messages and alerts remain later targets because they
 are human-visible external side effects with no generic deduplication proof.
 
+For the first implementation, Gemini and OpenAI-compatible providers are
+explicitly rejected. Gemini does not accept the bounded chunk schema's
+`maxLength`/`maxItems` constraints, while OpenAI-compatible endpoints do not
+provide the verified token estimate needed to reserve narrative spend. The
+simplest safe boundary is configuration validation rather than provider-
+specific schema translation or a guessed tokenizer.
+
 This is a proposed design, not an implementation promise. The ordinary-sync
 recipe at the end of this ADR is usable today and should be documented even if
 the full narrative lifecycle is not immediately implemented.
@@ -240,17 +247,14 @@ outcome is visible to history and state persistence. Budget failure happens
 before destination load; generation and delivery happen only after a complete
 source and successful destination finalization.
 
-The narrative has an explicit `on_error` policy:
-
-- `skip` is recommended by default for an informational narrative. A provider
-  refusal, invalid output, delivery-unknown result or delivery failure records
-  a bounded warning and leaves the successfully delivered table run
-  successful. No automatic model replay occurs.
-- `fail` is available when the narrative is part of the run's required
-  contract. The destination may already have committed, so drt marks the run
-  partial/failed and does not advance the watermark. It does not roll back a
-  generic destination and does not submit the same narrative again
-  automatically.
+The narrative supports only `on_error: skip`. A provider refusal, invalid
+output, budget error, delivery-unknown result or delivery failure records a
+bounded warning and leaves the successfully delivered table run successful.
+When a max-row, snapshot-byte or other narrative budget is exceeded during
+extraction, capture stops and all ordinary destination rows continue to be
+delivered. The narrative is not automatically retried, even when the normal
+watermark advances. `on_error: fail` is rejected during configuration
+validation as not supported yet.
 
 If extraction, row AI, destination load or destination finalization is partial
 or failed, the narrative is skipped, not generated from partial data, and no
@@ -275,6 +279,12 @@ request may have been accepted makes the narrative outcome
 logical narrative automatically. A known successful model result may be
 reused for an idempotent artifact or keyed table delivery, but the model call
 and the delivery call are separate commit boundaries.
+
+Before any provider generation, the supported run path requires its artifact
+writer and checks the run-scoped artifact. A valid matching artifact is reused
+without another provider call. This is deliberately not a durable generation
+ledger: concurrent runs with the same `sync_run_id`, or a crash after
+generation but before the atomic artifact write, can pay for generation twice.
 
 ### 8. Masking and privacy
 
@@ -396,8 +406,8 @@ Tests must cover:
 - cache hit/miss, changed prompt/schema/model/order, pending-result recovery,
   atomic sidecar behavior and secure pruning;
 - load/finalize-before-narrative ordering, skip on partial destination runs,
-  required versus optional narrative failure, watermark behavior and
-  observer completion ordering;
+  skip-only narrative failure, watermark behavior and observer completion
+  ordering;
 - ADR 0023 pre-send retry versus commit-then-drop delivery-unknown, with an
   assertion that no second logical model call is submitted after ambiguity;
 - artifact idempotent writes, keyed-table delivery rejection without a
@@ -428,10 +438,9 @@ provider billing, retention or model compatibility.
   readable explanation rather than silently performing analytics.
 - A narrative is bounded and auditable, but it adds latency, cost and another
   post-finalize failure boundary.
-- A required narrative can leave a successfully written destination with no
-  advanced watermark because drt cannot roll back an arbitrary destination.
-  The default informational policy therefore skips narrative failure without
-  pretending the narrative exists.
+- Narrative failure is deliberately non-fatal: the normal destination and
+  watermark outcome are independent of narrative delivery, and a skipped
+  narrative is not retried automatically.
 - Snapshot materialization and protected pending sidecars add storage and
   retention obligations. They are safer than re-extracting a moving source or
   regenerating a billed nondeterministic answer.
@@ -488,10 +497,10 @@ optional rather than becoming a large abstraction without evidence.
 3. **Where should the snapshot live?** **Recommendation:** start with a
    bounded protected run-local/sidecar snapshot whose cleanup is observable;
    add warehouse-native materialization only with dialect-specific evidence.
-4. **Should an optional narrative failure advance the watermark?**
-   **Recommendation:** yes, when the normal destination completed and
-   `on_error: skip` is selected; record the bounded failure and do not cache or
-   deliver a narrative. `on_error: fail` must not advance it.
+4. **Should a narrative failure advance the watermark?**
+   **Decision:** yes, when the normal destination completed. Narrative failure
+   is always skipped in this slice; record the bounded warning and do not
+   automatically retry or deliver a narrative.
 5. **Should cached output be sent to Slack or alerts?** **Recommendation:**
    no by default. Require `replay_cached: true` and a stable delivery key after
    a target-specific duplicate-safety review.
