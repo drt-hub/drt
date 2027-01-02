@@ -1441,7 +1441,7 @@ by the fake-client test suite.
 
 ## Reviewing AI output before delivery
 
-`drt plan --select <sync> --include-values --recipient <age key> --generate-ai --out plan.json`
+`drt plan <sync> --include-values --recipient <age key> --generate-ai --out plan.json`
 calls the model (it spends), prints the generated `row.ai` values for changed
 rows, and seals the reviewed rows in the encrypted payload. `drt apply --exact`
 delivers those rows without calling the model again.

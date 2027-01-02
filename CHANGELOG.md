@@ -131,7 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
   row delivery, and unsupported provider contracts fail closed as not supported
   yet. Coverage uses fake providers only; prompts and outputs are excluded from
-  normal logs and run-result surfaces.
+  normal logs and run-result surfaces, while safe artifact metadata is reported.
 
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
@@ -425,6 +425,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Interrupted staged syncs replay their buffered rows** ([#1482](https://github.com/drt-hub/drt/pull/1482)): if shutdown interrupts `staged_upload` or `salesforce_bulk` before `finalize()`, drt does not upload the buffered part and keeps the watermark at the durable pre-run position. The next run replays those rows.
 
 ### Fixed
+
+- **AI group-summary reporting:** successful `sync.ai.group_by` runs now show
+  metadata-only status, artifact path, and provider-call count in text output,
+  `--output json`, `target/drt/run_results.json`, and `drt_run_sync`, with
+  bounded skipped warnings preserved and no prompts or generated summary text
+  exposed. The AI review guide now uses the positional `drt plan <sync>` syntax.
 
 - **Claude Code no longer refuses current binaries that hide `--max-turns` from `claude --help`**: the flag remains in every invocation, while help validation checks the other required flags. If Claude Code rejects a passed option as unknown, drt reports a fatal pre-send configuration error instead of retrying it as an ambiguous process failure.
 - **`claude_code` rows no longer fail for lack of a second turn**: the per-row turn limit is now 3 instead of 1. A row may use more of the subscription usage limit.

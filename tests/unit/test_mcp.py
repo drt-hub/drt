@@ -1280,6 +1280,66 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_forwards_safe_ai_artifact_metadata(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    from drt.config.models import SyncConfig
+    from drt.engine.sync import SyncResult
+
+    ai_sync = SyncConfig.model_validate(
+        {
+            "name": "notify",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.com/hook"},
+            "sync": {
+                "ai": {
+                    "provider": "anthropic",
+                    "model": "fake-model",
+                    "prompt": "Summarize {{ row | tojson_safe }}",
+                    "output_schema": {"type": "object"},
+                    "group_by": ["segment"],
+                    "group_summary_delivery": {
+                        "type": "run_artifact",
+                        "path": "summaries/{sync_name}/{sync_run_id}.json",
+                    },
+                }
+            },
+        }
+    )
+    monkeypatch.setattr("drt.mcp._context.McpContext.find_sync", lambda *_args, **_kwargs: ai_sync)
+
+    def fake_run_sync(*_args: Any, **_kwargs: Any) -> SyncResult:
+        result = SyncResult(success=1)
+        result.ai_narrative = {
+            "status": "delivered",
+            "artifact_path": "narratives/notify/run-1.json",
+            "provider_calls": 1,
+        }
+        result.ai_group_summary = {
+            "status": "complete",
+            "artifact_path": "summaries/notify/run-1.json",
+            "provider_calls": 2,
+            "generated_summary": "must not cross this boundary",
+        }
+        return result
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run_sync)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(
+        create_server(project_dir, allow_ai_execution=True),
+        "drt_run_sync",
+        sync_name="notify",
+    )
+
+    assert result["ai_narrative"]["artifact_path"] == "narratives/notify/run-1.json"
+    assert result["ai_group_summary"]["provider_calls"] == 2
+    assert "generated_summary" not in result["ai_group_summary"]
+
+
+@pytest.mark.asyncio
 async def test_run_sync_dry_run_without_compute_diff_omits_diff_field(
     project_dir: Path, monkeypatch: Any
 ) -> None:

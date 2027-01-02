@@ -93,6 +93,67 @@ def test_matches_output_json_syncs_entries(project: Path) -> None:
     assert artifact_data["invocation"]["duration_seconds"] == stdout_data["total_duration_seconds"]
 
 
+def test_group_summary_metadata_is_in_json_and_artifact_without_content(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.destinations.base import SyncResult
+    from drt.engine import sync as sync_module
+
+    (project / "syncs" / "users.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "users",
+                "model": "SELECT 1 AS id",
+                "destination": {
+                    "type": "file",
+                    "format": "csv",
+                    "path": str(project / "out.csv"),
+                },
+                "sync": {
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "fake-model",
+                        "prompt": "never persist {{ row | tojson_safe }}",
+                        "output_schema": {"type": "object"},
+                        "group_by": ["segment"],
+                        "group_summary_delivery": {
+                            "type": "run_artifact",
+                            "path": "summaries/{sync_name}/{sync_run_id}.json",
+                        },
+                    }
+                },
+            }
+        )
+    )
+    result_metadata = {
+        "status": "complete",
+        "delivery": "run_artifact",
+        "artifact_path": "summaries/users/run-1.json",
+        "provider_calls": 2,
+        "generation": "validated",
+        "generated_summary": "never persist this text",
+    }
+    result = SyncResult(rows_extracted=1, success=1, ai_group_summary=result_metadata)
+    monkeypatch.setattr(sync_module, "run_sync", lambda *_a, **_k: result, raising=False)
+
+    invoked = runner.invoke(app, ["run", "--select", "users", "--output", "json"])
+    assert invoked.exit_code == 0, invoked.output
+    stdout_data = json.loads(invoked.output)
+    artifact_data = json.loads((project / "target" / "drt" / "run_results.json").read_text())
+
+    expected = {
+        "status": "complete",
+        "delivery": "run_artifact",
+        "artifact_path": "summaries/users/run-1.json",
+        "provider_calls": 2,
+        "generation": "validated",
+    }
+    assert stdout_data["syncs"][0]["ai_group_summary"] == expected
+    assert artifact_data["results"][0]["ai_group_summary"] == expected
+    assert "never persist" not in invoked.output
+    assert "never persist" not in (project / "target" / "drt" / "run_results.json").read_text()
+
+
 def test_verbose_ai_prompt_preview_is_console_only(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
