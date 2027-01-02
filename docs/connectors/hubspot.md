@@ -108,6 +108,61 @@ destination:
 
 `hs_object_id` is the record ID HubSpot assigns, and HubSpot treats it as read-only, so it can only address records that already exist: pair it with `match_policy: update_only`. Every update is addressed by `id_property` (in the PATCH URL, or by the object ID found after an ambiguous create), and drt leaves `id_property` out of the PATCH body because [HubSpot rejects read-only properties in an update](https://developers.hubspot.com/docs/api-reference/legacy/crm/objects/objects/update-object). Creates still send every rendered property, `id_property` included. A record with nothing to update beyond `id_property` sends no empty PATCH: under `update_only` it is skipped without a request (counted in `skipped`, not as no match), and under `upsert` a POST answered with 409 completes the write.
 
+## Associations
+
+`object_type: associations` links records that already exist. It does not create
+records or delete links.
+
+```yaml
+destination:
+  type: hubspot
+  object_type: associations
+  from: {object_type: contacts, id: "{{ row.contact_id }}"}
+  to: {object_type: companies, id: "{{ row.company_id }}"}
+  only_if_none: true
+  auth:
+    type: bearer
+    token_env: HUBSPOT_TOKEN
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `from`, `to` | required | Object type and a template that renders to a numeric HubSpot record ID. Lookup by email or domain is not supported |
+| `only_if_none` | `true` | Skip a source record that already has any link to the `to` object type |
+| `association_type` | null | Numeric association type ID. Omit for the default association. Requires `only_if_none: true` |
+| `association_category` | `HUBSPOT_DEFINED` | `HUBSPOT_DEFINED`, `USER_DEFINED` or `INTEGRATOR_DEFINED`; used with `association_type` |
+
+`sync.match_policy`, `sync.write_policy`, `sync.write_policy_overrides` and
+`properties_template` are rejected.
+
+drt calls HubSpot's date-based (`2026-09`) association endpoints.
+
+**`only_if_none` is best effort, not a guarantee.** drt reads the existing links
+and then writes. Overlapping runs can both see an unlinked record and both write,
+and a link that a person adds between the two calls is not seen. With
+`association_type`, a write in that window can replace the pair's existing label.
+Do not run overlapping syncs on the same records.
+
+At most one link is written for each source record in a `load()` call. If the
+first row for a record is not confirmed, drt reads the links again and tries the
+next row. Once a link exists, the remaining rows are counted as skipped. If the
+read does not clearly say whether a record has a link, the row fails and nothing
+is written for it.
+
+**`association_type` with `only_if_none: false` is refused.** HubSpot replaces a
+pair's existing label when only a new one is sent, and drt does not yet read and
+resend existing labels.
+
+**Failures.** A row counts as written only if HubSpot returns the expected status
+(200 for default links, 201 for typed ones, or 207), reports the batch
+`COMPLETE`, and lists the row's pair in `results`; the others become row errors. If the whole request
+is rejected, every row in that batch fails.
+
+**Dry run.** An ordinary `--dry-run` does not call the destination, so it counts
+source rows and does not subtract links that `only_if_none` would skip.
+
+This behavior is verified against HTTP mocks only, not a live HubSpot account.
+
 ## Errors and retries
 
 - Batch reads, exact reconciliation searches, and ID-addressed `PATCH` updates keep ordinary configured retries. A create also retries HTTP 429 and proven connection-establishment failures because the operation was not accepted or no request bytes were sent.

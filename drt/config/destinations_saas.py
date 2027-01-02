@@ -354,6 +354,16 @@ class GoogleSheetsDestinationConfig(DescribableConfig):
         return f"{self.sheet}"
 
 
+class HubSpotAssociationEnd(BaseModel):
+    """One side of a HubSpot association: object type plus record ID template."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    object_type: str = Field(min_length=1)
+    # Jinja2 template that renders to a HubSpot record ID.
+    id: str = Field(min_length=1)
+
+
 class HubSpotDestinationConfig(DescribableConfig):
     _detail_is_public = True  # object identity only (#696) — safe for hosted docs
     type: Literal["hubspot"]
@@ -364,11 +374,52 @@ class HubSpotDestinationConfig(DescribableConfig):
     # Jinja2 template → JSON object of HubSpot properties
     # Example: '{"email": "{{ row.email }}", "firstname": "{{ row.name }}"}'
     properties_template: str | None = None
+    # The next four apply only to object_type: associations.
+    # "from" is a Python keyword, hence the alias.
+    from_: HubSpotAssociationEnd | None = Field(default=None, alias="from")
+    to: HubSpotAssociationEnd | None = None
+    # Omitted means HubSpot's default association.
+    association_type: int | None = None
+    # Who defined association_type; HubSpot needs both to identify a type.
+    association_category: Literal["HUBSPOT_DEFINED", "USER_DEFINED", "INTEGRATOR_DEFINED"] = (
+        "HUBSPOT_DEFINED"
+    )
+    # Skip a record that already has a link to the target object type (best effort).
+    only_if_none: bool = True
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
     # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
     retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
+
+    @model_validator(mode="after")
+    def _check_associations(self) -> HubSpotDestinationConfig:
+        if self.object_type == "associations":
+            if self.from_ is None or self.to is None:
+                raise ValueError("object_type: associations requires both 'from' and 'to'.")
+            if self.properties_template is not None:
+                raise ValueError("properties_template is not used with object_type: associations.")
+            if "association_category" in self.model_fields_set and self.association_type is None:
+                raise ValueError("association_category requires association_type.")
+            if self.association_type is not None and not self.only_if_none:
+                # HubSpot replaces a pair's existing label when only a new one is sent.
+                raise ValueError(
+                    "association_type cannot be used with only_if_none: false, "
+                    "because it can remove a pair's existing labels."
+                )
+        else:
+            association_only = {
+                "from_",
+                "to",
+                "association_type",
+                "association_category",
+                "only_if_none",
+            }
+            if association_only & self.model_fields_set:
+                raise ValueError(
+                    "from, to, association_type and only_if_none require object_type: associations."
+                )
+        return self
 
     def _describe_detail(self) -> str:
         return f"{self.object_type}"
