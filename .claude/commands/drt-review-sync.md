@@ -86,6 +86,12 @@ For a minimal local setup, point the human to `docs/guides/ai-step-quickstart.md
 
 ## Things to know
 
+- `sync.ai.group_by` is a separate B1 mode: inspect its group and token/output
+  budgets and artifact path, confirm that SQL owns counts and sums, and remember
+  that group prompts, rows, and outputs are never printed or included in normal
+  run artifacts. Batch, plan/apply, compare/preview, and narrative combinations
+  are fail-closed as not supported yet.
+
 - A plan is a **guard in front of a normal run**, not a transaction: apply recomputes the plan and refuses on any difference, then runs the sync, which writes every extracted row. The source can still change in the short window after verification.
 - Run-time delete guards are judged on the destructive step's own numbers: where the
   destination has transactions (PostgreSQL/MySQL/Snowflake) the DELETE's affected-row

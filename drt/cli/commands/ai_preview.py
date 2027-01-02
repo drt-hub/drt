@@ -139,6 +139,16 @@ def ai_preview(
             output=output,
         )
         raise typer.Exit(1)
+    if getattr(sync.sync.ai, "group_by", None) is not None:
+        _print_preview_error(
+            ValueError(
+                "AI preview does not support sync.ai.group_by; group summaries are supported "
+                "only by realtime drt run and dry-run in this slice."
+            ),
+            stage="config",
+            output=output,
+        )
+        raise typer.Exit(1)
 
     try:
         state_manager = None

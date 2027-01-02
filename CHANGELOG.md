@@ -79,6 +79,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **DuckDB destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): local file-backed DuckDB now accepts exactly one single-statement destination hook after finalization and guards, in a fresh explicit transaction. A bounded `Connection.interrupt()` watchdog provides per-statement timeouts; interrupted, failed, and ambiguous commit/connection outcomes fail closed, while hook failures remain partial and leave state promotion retryable. Real-file integration coverage, connector documentation, capability-matrix evidence, and generated schemas are included.
+
+- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
+  `destination.mode: merge` with a required `upsert_key`. Each batch uses a
+  connection-scoped temporary stage, catalog metadata as the target type
+  contract, bounded parameterized stage inserts, source and affected-target
+  duplicate preflights, quoted identifiers, and a parameter-free `MERGE` in an
+  explicit transaction. Whole-batch rollback and delivery-unknown commit
+  handling remain terminal; no row-level skip or automatic replay is added.
+  Replace, mirror, read-back plans, diff, managed tables, hooks, and backfill
+  remain refused at validation. Driver doubles and a PostgreSQL-compatible
+  smoke cover generic SQL mechanics only; this is not verified against a live
+  Redshift service.
+
+  Replace, mirror, plans/dry-run read-back, diff, backfill, managed tables, and
+  hooks remain fail-closed. Coverage uses driver doubles and a PostgreSQL-
+  compatible local smoke only; this is not verified against a live Redshift
+  service.
+
 - **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
   one post-mask snapshot, waits for complete destination finalization, reserves
   all chunk/reduce budgets before provider generation, validates every response,
@@ -95,8 +114,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **DuckDB destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): local file-backed DuckDB now accepts exactly one single-statement destination hook after finalization and guards, in a fresh explicit transaction. A bounded `Connection.interrupt()` watchdog provides per-statement timeouts; interrupted, failed, and ambiguous commit/connection outcomes fail closed, while hook failures remain partial and leave state promotion retryable. Real-file integration coverage, connector documentation, capability-matrix evidence, and generated schemas are included.
-
 - **ADR 0033 A1 read-only AI lookups:** `sync.ai.lookups` runs each declared
   static warehouse/database query once through `Source.extract`, bounds and
   indexes its results, and joins them after row masking. `context` values are
@@ -105,6 +122,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed before model spend. Lookup values participate in input-token guards
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
+
+- **ADR 0033 B1 group summaries** ([#1553](https://github.com/drt-hub/drt/issues/1553)):
+  realtime `sync.ai.group_by` produces one bounded, schema-validated summary
+  per post-mask group and can write only to an explicit run-artifact target.
+  SQL remains authoritative for counts and sums. Complete group, row, byte,
+  input-token, and reserved output-token budgets are checked before model
+  generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
+  row delivery, and unsupported provider contracts fail closed as not supported
+  yet. Coverage uses fake providers only; prompts and outputs are excluded from
+  normal logs and run-result surfaces.
 
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 

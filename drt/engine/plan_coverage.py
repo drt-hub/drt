@@ -117,7 +117,7 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "redshift": PlanCoverage(
         "unavailable",
-        "Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run "
+        "Redshift INSERT and staged MERGE are write-only in ADR 0029 PR slice 3; plans and dry-run "
         "read-back remain refused because the destination has no target-read capability.",
     ),
     "airtable": PlanCoverage("needs-api-diff", _API),
