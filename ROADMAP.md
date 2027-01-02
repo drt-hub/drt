@@ -229,7 +229,7 @@ Released as **v1.1.0** on 2026-10-06. See [CHANGELOG.md](CHANGELOG.md#110---2026
 
 **Also in scope — complete:** [#1134](https://github.com/drt-hub/drt/issues/1134) is closed across every leg: ClickHouse and the SQL base ([#1091](https://github.com/drt-hub/drt/issues/1091)); CSV, blob, and `staged_upload` ([#1193](https://github.com/drt-hub/drt/pull/1193)); BigQuery ([#1213](https://github.com/drt-hub/drt/pull/1213)); and Google Sheets ([#1144](https://github.com/drt-hub/drt/issues/1144)), with its positional column-set behavior documented in [#1214](https://github.com/drt-hub/drt/pull/1214). `sync.mirror.strategy: diff` now covers every mirror-capable SQL destination, including BigQuery's source/destination pair.
 
-**Community-welcome (unscheduled, no milestone):** new destinations and recipes open for contribution, not v1.1 commitments — tested `rest_api` recipes for long-tail SaaS ([#1179](https://github.com/drt-hub/drt/issues/1179), recipes first per ADR 0011; a connector only where `rest_api` cannot express the semantics), Kafka ([#1180](https://github.com/drt-hub/drt/issues/1180)), Pub/Sub ([#1181](https://github.com/drt-hub/drt/issues/1181)), SQS ([#1182](https://github.com/drt-hub/drt/issues/1182)), Pipedrive ([#1183](https://github.com/drt-hub/drt/issues/1183)), MongoDB ([#1184](https://github.com/drt-hub/drt/issues/1184)), Redis ([#1185](https://github.com/drt-hub/drt/issues/1185)), TikTok Events API ([#1186](https://github.com/drt-hub/drt/issues/1186)) and LinkedIn Conversions API ([#1187](https://github.com/drt-hub/drt/issues/1187)).
+**Community-welcome (unscheduled, no milestone):** new destinations and recipes open for contribution, not v1.1 commitments — tested `rest_api` recipes for long-tail SaaS ([#1179](https://github.com/drt-hub/drt/issues/1179), recipes first per ADR 0011; a connector only where `rest_api` cannot express the semantics), Kafka ([#1180](https://github.com/drt-hub/drt/issues/1180)), Pub/Sub ([#1181](https://github.com/drt-hub/drt/issues/1181)), SQS ([#1182](https://github.com/drt-hub/drt/issues/1182)), MongoDB ([#1184](https://github.com/drt-hub/drt/issues/1184)), TikTok Events API ([#1186](https://github.com/drt-hub/drt/issues/1186)) and LinkedIn Conversions API ([#1187](https://github.com/drt-hub/drt/issues/1187)).
 
 **Patch lane (v1.0.x):** correctness fixes found after launch ship as patch releases without waiting for v1.1.
 
@@ -307,10 +307,10 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 | destinations | [#1180](https://github.com/drt-hub/drt/issues/1180) | Kafka destination — merged. |
 | destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` (`update_only` / `create_only`) — merged. |
 | destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — done on `main`; verified with HTTP mocks only, with no live Zendesk account available. |
-| destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals (#1183) move to v1.5. |
+| destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals are now merged in the unreleased follow-up line. |
 | ecosystem | [#1372](https://github.com/drt-hub/drt/issues/1372) | dagster-drt resolves `secrets.toml` from the drt project at every boundary — done. |
 
-**Moved to later work:** [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account), [#1183](https://github.com/drt-hub/drt/issues/1183) (Pipedrive organizations/deals).
+**Moved to later work:** [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account).
 
 Released as **v1.4.0** on 2026-12-04. See [CHANGELOG.md](CHANGELOG.md#140---2026-12-04) for the release record. The v1.4.x patch releases followed on the same release line; later work is grouped under v1.5.
 
@@ -346,6 +346,10 @@ The release remains subject to the existing live-service evidence caveats. BigQu
 was not run for this release work, and Gemini remains unverified. No live-service
 claim is implied by the feature or test entries above.
 
+Since v1.5.1, the unreleased follow-up line also contains the Redis destination,
+Pipedrive organization/deal support, and static read-only `sync.ai.lookups`.
+These are merged capabilities, not upcoming roadmap items.
+
 ## v1.6.0 — Review AI output before sending (planned)
 
 **Theme: make AI-enriched rows reviewable and controllable before delivery.** Planned slices are **#1549 plan review** (proposal **#1545**), **#1552 external information per row**, and **#1553 group summaries** (proposal **#1546**). The row-filtering slice **#1550** is delivered on `main` and moved to the planned v1.5.1 release section above.
@@ -372,8 +376,7 @@ The remaining v1.6 track is the work below that is not done: run-level AI narrat
 | [#1307](https://github.com/drt-hub/drt/issues/1307) retry-safety audit (lost response on a committed create) | policy and the listed destination coverage are on `main`; no v1.5 slot remains for this completed coverage |
 | [#757](https://github.com/drt-hub/drt/issues/757) `match_policy` remaining destinations | DuckDB and SQL Server coverage is on `main`; remaining destinations stay in the warehouse-tier completeness bucket |
 | [#1254](https://github.com/drt-hub/drt/issues/1254) `drt init --from-ossie` | stage A spike merged; later stages unscheduled |
-| [#1183](https://github.com/drt-hub/drt/issues/1183) Pipedrive organizations and deals (persons shipped) | community backlog |
-| [#1181](https://github.com/drt-hub/drt/issues/1181), [#1184](https://github.com/drt-hub/drt/issues/1184), [#1185](https://github.com/drt-hub/drt/issues/1185), [#1186](https://github.com/drt-hub/drt/issues/1186), [#1187](https://github.com/drt-hub/drt/issues/1187) Pub/Sub, MongoDB, Redis, TikTok, LinkedIn destinations | community backlog (help wanted): contribution slots, not scheduled by the maintainer; each needs the usual retry-safety and evidence tier before merge |
+| [#1181](https://github.com/drt-hub/drt/issues/1181), [#1184](https://github.com/drt-hub/drt/issues/1184), [#1186](https://github.com/drt-hub/drt/issues/1186), [#1187](https://github.com/drt-hub/drt/issues/1187) Pub/Sub, MongoDB, TikTok, LinkedIn destinations | community backlog (help wanted): contribution slots, not scheduled by the maintainer; each needs the usual retry-safety and evidence tier before merge |
 | [#1179](https://github.com/drt-hub/drt/issues/1179) rest_api recipes for long-tail SaaS | community / docs backlog |
 | [#1282](https://github.com/drt-hub/drt/issues/1282) test-infra ideas (fork-gated live tests) | CI-evidence follow-up after the capability matrix landed |
 | [#425](https://github.com/drt-hub/drt/issues/425) fan-out guide | docs backlog (ADR 0025) |
