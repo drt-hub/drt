@@ -30,7 +30,3 @@
 # check_cli_mcp_parity.py for why each is structurally inapplicable to a
 # single-sync tool rather than a gap. This section is empty; keep it
 # that way — add a line only for an intentional, short-lived gap.
-# Redshift is configuration-only (ADR 0029 slice 1): load() fails closed. Do not
-# advertise it until writes ship; remove these two lines in that change.
-dest-skill:redshift
-dest-readme:redshift

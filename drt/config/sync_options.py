@@ -1540,6 +1540,15 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_post_load_cardinality(self) -> SyncConfig:
+        """Keep DuckDB's interruptible post_load phase to one statement."""
+        hooks = self.sync.hooks
+        if self.destination.type == "duckdb" and hooks is not None and hooks.post_load:
+            if len(hooks.post_load) != 1:
+                raise ValueError("DuckDB post_load requires exactly one hook item.")
+        return self
+
+    @model_validator(mode="after")
     def _check_ai_namespace_and_identity(self) -> SyncConfig:
         """Reserve the nested ``row.ai`` output namespace before extraction."""
         ai = self.sync.ai
@@ -1841,18 +1850,31 @@ class SyncConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_redshift_supported_shape(self) -> SyncConfig:
-        """Admit only the append-only Redshift slice before extraction."""
+        """Admit only the verified Redshift write shapes before extraction."""
         if not isinstance(self.destination, RedshiftDestinationConfig):
             return self
-        if self.destination.mode != "insert":
-            raise ValueError(
-                "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
-                "only destination.mode: insert."
-            )
-        if self.sync.mode not in {"full", "incremental"}:
+        if self.sync.mode not in {"full", "incremental", "upsert"}:
             raise ValueError(
                 f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
-                "PR slice 2 appends rows and supports only full and incremental syncs."
+                "Redshift supports only full, incremental, and upsert writes; replace and "
+                "mirror remain refused."
+            )
+        if self.sync.mirror is not None:
+            raise ValueError("Redshift sync.mirror is not supported; mirror writes remain refused.")
+        if self.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "Redshift sync.incremental_strategy: diff is not supported; target read-back "
+                "and snapshot state remain unavailable."
+            )
+        if self.sync.match_policy != "upsert":
+            raise ValueError(
+                "Redshift sync.match_policy supports only 'upsert'; create_only and "
+                "update_only require target read-back."
+            )
+        if self.sync.uses_fill_empty:
+            raise ValueError(
+                "Redshift sync.write_policy: fill_empty is not supported; it requires "
+                "target read-back or a Redshift-specific merge expression."
             )
         if self.sync.backfill is not None:
             raise ValueError(

@@ -62,6 +62,17 @@ universal SQL comment remains available for attribution. This capability is
 not live-verified in the current release; use the credential-gated smoke test
 for workspace verification.
 
+DuckDB destination hooks accept exactly one authored statement per `post_load`
+phase, with any SQL shape and at most one final semicolon. They run on a fresh
+file-backed connection inside one explicit transaction. DuckDB has no native
+statement timeout, so drt starts a bounded interrupt watchdog and calls the
+connection's `interrupt()` at the deadline. A confirmed interrupt is reported as
+`timeout`; a driver or commit/connection failure is failed or unknown and is
+never treated as success. The hook transaction rolls back on failure, but the
+destination write and hook are separate commit boundaries, so a failed
+`post_load` remains partial and retry is at-least-once. DuckDB's SQL comment is
+the only query attribution surface.
+
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
 `sync_run_id`; connectors with a native query-tag mechanism receive the same
@@ -281,7 +292,7 @@ The accepted connector matrix is deliberately narrow:
   refuse them before execution. Dagster runs both phases once around one
   `DagsterDrtResource.run()` invocation, even when that invocation selects
   multiple sync assets.
-- `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations that declare the
+- `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, DuckDB, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
  REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.

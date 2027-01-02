@@ -97,7 +97,15 @@ Relative destination paths resolve against the project directory. Empty and
 support lands only after the live verification planned in ADR 0026 PR 7. The
 destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
 DDL, staged replace, and destination-strategy mirror, but not tracked/diff mirror
-strategies, mirror scope, backfill, hooks, `fill_empty`, or
+strategies, mirror scope, or backfill. A destination `post_load` hook may contain
+exactly one statement, with an optional final semicolon. DuckDB has no server-side
+statement timeout, so drt uses the Python connection's `interrupt()` from a
+bounded watchdog; timeout, driver failure, and commit uncertainty are never
+reported as success. The hook runs on a fresh file connection in one explicit
+transaction and rolls back on failure. Hooks are at-least-once: a retry may repeat
+a committed side effect, so use idempotent SQL keyed by `run_id` or `sync_run_id`.
+DuckDB has no native query-history tags; the universal SQL comment is the only
+drt-level attribution. `fill_empty`, or
 non-default `match_policy`. `replace_strategy: swap` is refused because the
 local implementation never renames the target. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a

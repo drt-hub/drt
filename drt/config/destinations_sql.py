@@ -31,7 +31,8 @@ class DuckDBDestinationConfig(DescribableConfig):
 
     ``sync.mode: mirror`` uses this destination's keyed merge path and requires
     ``upsert_key``; unsupported mirror strategies and scopes are rejected by
-    the enclosing sync config.
+    the enclosing sync config. A destination ``post_load`` hook is supported
+    for a local file when it contains exactly one single statement.
     """
 
     _detail_is_public = True
@@ -306,11 +307,12 @@ class PostgresDestinationConfig(BaseSqlDestinationConfig):
 
 
 class RedshiftDestinationConfig(DescribableConfig):
-    """Redshift destination configuration (ADR 0029, PR slice 2).
+    """Redshift destination configuration (ADR 0029, PR slice 3).
 
     The destination uses ``redshift_connector`` rather than the PostgreSQL
-    source driver. Slice 2 supports existing-table append INSERT; merge and
-    other advanced capabilities remain fail-closed in ``SyncConfig``.
+    source driver. Slice 3 supports existing-table append INSERT and staged
+    keyed MERGE; destructive and target-read capabilities remain fail-closed
+    in ``SyncConfig``.
     """
 
     _detail_is_public = True

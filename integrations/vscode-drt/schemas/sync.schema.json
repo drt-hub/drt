@@ -2152,7 +2152,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config.",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config. A destination ``post_load`` hook is supported\nfor a local file when it contains exactly one single statement.",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -5275,7 +5275,7 @@
     },
     "RedshiftDestinationConfig": {
       "additionalProperties": false,
-      "description": "Redshift destination configuration (ADR 0029, PR slice 2).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 2 supports existing-table append INSERT; merge and\nother advanced capabilities remain fail-closed in ``SyncConfig``.",
+      "description": "Redshift destination configuration (ADR 0029, PR slice 3).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 3 supports existing-table append INSERT and staged\nkeyed MERGE; destructive and target-read capabilities remain fail-closed\nin ``SyncConfig``.",
       "properties": {
         "type": {
           "const": "redshift",
