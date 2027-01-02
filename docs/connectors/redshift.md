@@ -88,19 +88,21 @@ Redshift specifically, watch WLM queue timeouts and any idle-session limits on l
 destination now keeps the Redshift session open for the duration, where previously the extract
 finished and disconnected first.
 
-## Destination (ADR 0029, PR slice 2)
+## Destination (ADR 0029, PR slice 3)
 
-The destination supports append-only `destination.mode: insert` into an
-operator-created existing table. It uses the Redshift-specific
-`redshift_connector` driver, quoted identifiers, parameterized multi-row
-`INSERT` statements, conservative statement/parameter limits, and explicit
-transactions. The first destination slice has no row-level skip or replay: any
-`INSERT` failure rolls back the whole transaction and raises a batch-level
-error, regardless of `on_error`. Therefore `on_error: skip` is accepted for
-the sync but is not honoured for Redshift write failures; it cannot skip a
-missing table, permission error, or other failed batch and advance the
-watermark. A lost commit response is surfaced as delivery-unknown and is never
-automatically replayed.
+The destination supports append-only `destination.mode: insert` and keyed
+`destination.mode: merge` into an operator-created existing table. It uses the
+Redshift-specific `redshift_connector` driver, quoted identifiers, catalog
+metadata as the type contract, bounded parameterized staging inserts, and an
+explicit transaction. Merge creates a connection-scoped temporary table,
+rejects duplicate source keys, rejects duplicate affected target keys, and
+executes a parameter-free `MERGE`. Redshift constraints are informational and
+are not treated as duplicate protection.
+
+There is no row-level skip or replay: any INSERT or staged MERGE failure rolls
+back the whole transaction and raises a batch-level error, regardless of
+`on_error`. A lost commit response is surfaced as delivery-unknown and is
+never automatically replayed.
 
 After a successful commit, cursor or connection close failures only log a
 warning and do not change the successful result. The same cleanup rule keeps a
@@ -122,15 +124,24 @@ IAM authentication requires `region` and exactly one of
 `cluster_identifier` or `workgroup_name`; it must not set `password_env`.
 TLS is mandatory: omit `ssl` (or set it to `true`); `ssl: false` is rejected.
 The default `sslmode` is `verify-full`, with `verify-ca` also available.
-Only `sync.mode: full` and `incremental` are supported (`upsert` is refused because rows are appended), with
-`destination.mode: insert`. `destination.mode: merge`, `sync.mode: replace` or
-`mirror`, incremental `diff`, backfill, managed-table settings, hooks, and
-plans/dry-run read-back are rejected before extraction or execution.
+`sync.mode: full`, `incremental`, and `upsert` are supported. `sync.mode:
+replace` or `mirror`, incremental `diff`, backfill, managed-table settings,
+hooks, non-default match policies, and `fill_empty` are rejected before
+extraction or execution. `destination.mode: merge` requires a non-empty
+`upsert_key`.
+
+For keyed MERGE, drt stages the batch, takes `LOCK TABLE` on the quoted target
+within the same transaction, then runs the source and affected-target duplicate
+preflights followed by Redshift's target-unaliased `MERGE` form. `TIMESTAMP`
+columns require naive Python `datetime` values; `TIMESTAMPTZ` columns require
+timezone-aware values. A mismatch fails the whole batch.
 
 This slice is covered by unit driver doubles and a PostgreSQL-compatible local
-container smoke. It is **not verified against a live Redshift service**; the
-PostgreSQL smoke does not establish Redshift connector, authentication, TLS,
-type, identifier-folding, or warehouse-limit compatibility.
+container smoke for generic transaction and MERGE mechanics only. It is **not
+verified against a live Redshift service**; the PostgreSQL smoke does not
+establish Redshift MERGE grammar, connector authentication/TLS/binding,
+identifier-folding, `SUPER`/`JSON_PARSE`, duplicate-match behavior, or
+warehouse-limit compatibility. Plans and dry-run read-back remain unavailable.
 
 - [Amazon Redshift documentation](https://docs.aws.amazon.com/redshift/)
 - [ADR 0029 — Redshift destination](../adr/0029-redshift-destination.md)

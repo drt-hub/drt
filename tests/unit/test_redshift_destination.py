@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import sys
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -13,6 +15,7 @@ from drt.config.models import RedshiftDestinationConfig, SyncConfig, SyncOptions
 from drt.connectors.registry import get_destination
 from drt.destinations.redshift import (
     RedshiftDestination,
+    _TargetColumn,
     redshift_quote_ident,
     redshift_quote_ident_part,
 )
@@ -97,15 +100,331 @@ def test_merge_requires_a_non_empty_key() -> None:
         _password_config(mode="merge")
 
 
-def test_direct_load_rejects_merge_before_connecting() -> None:
+def test_direct_load_dispatches_merge_after_connecting() -> None:
     destination = RedshiftDestination()
     config = _password_config(mode="merge", upsert_key=["id"])
+    conn = _DriverConnection()
+    conn.cur.metadata_rows = [("id", "integer", None, None, None)]
 
-    with patch.object(destination, "_connect") as connect:
-        with pytest.raises(ValueError, match="only 'insert' is supported"):
-            destination.load([{"id": 1}], config, SyncOptions())
+    with patch.object(destination, "_connect", return_value=conn):
+        result = destination.load([{"id": 1}], config, SyncOptions())
 
-    connect.assert_not_called()
+    assert result.success == 1
+    assert conn.commits == 1
+
+
+def _merge_config(**overrides: object) -> RedshiftDestinationConfig:
+    values: dict[str, Any] = {
+        "mode": "merge",
+        "upsert_key": ["id"],
+    }
+    values.update(overrides)
+    return _password_config(**values)
+
+
+def _merge_connection() -> _DriverConnection:
+    conn = _DriverConnection()
+    conn.cur.metadata_rows = [
+        ("id", "integer", None, None, None),
+        ("name", "character varying", 40, None, None),
+        ("payload", "super", None, None, None),
+    ]
+    return conn
+
+
+def test_merge_stages_quoted_rows_and_executes_parameter_free_merge() -> None:
+    conn = _merge_connection()
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        result = destination.load(
+            [{"id": 1, "name": "Ada", "payload": {"active": True}}],
+            _merge_config(),
+            SyncOptions(mode="upsert"),
+        )
+
+    assert result.success == 1
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+    statements = [statement for statement, _ in conn.cur.calls]
+    assert statements[0] == "BEGIN"
+    assert statements[1].startswith("SELECT column_name")
+    assert statements[2].startswith('CREATE TEMP TABLE "__drt_merge_stage_0"')
+    stage_insert = conn.cur.calls[3]
+    assert "JSON_PARSE(%s)" in stage_insert[0]
+    assert stage_insert[1] == (1, "Ada", '{"active":true}')
+    assert statements[4] == 'LOCK TABLE "public"."scores"'
+    assert statements[5].startswith(
+        'SELECT "id", COUNT(*) AS "__drt_count" FROM "__drt_merge_stage_0"'
+    )
+    assert statements[6].startswith(
+        'SELECT target."id", COUNT(*) AS "__drt_count" FROM "public"."scores" AS target'
+    )
+    assert statements[7] == (
+        'MERGE INTO "public"."scores" USING "__drt_merge_stage_0" AS source '
+        'ON "public"."scores"."id" = source."id" '
+        'WHEN MATCHED THEN UPDATE SET "name" = source."name", '
+        '"payload" = source."payload" '
+        'WHEN NOT MATCHED THEN INSERT ("id", "name", "payload") '
+        'VALUES (source."id", source."name", source."payload")'
+    )
+    assert " AS target USING " not in statements[7]
+    assert conn.cur.calls[-1][1] is None
+
+
+def test_merge_catalog_metadata_is_the_type_contract() -> None:
+    conn = _merge_connection()
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(OverflowError, match="would overflow"):
+            destination.load(
+                [{"id": 2**40, "name": "too wide", "payload": {}}],
+                _merge_config(),
+                SyncOptions(),
+            )
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert any(statement == "BEGIN" for statement, _ in conn.cur.calls)
+
+
+def test_merge_rejects_duplicate_source_keys_before_writing() -> None:
+    conn = _merge_connection()
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(ValueError, match="duplicate upsert_key"):
+            destination.load(
+                [{"id": 1, "name": "Ada"}, {"id": 1, "name": "Ada again"}],
+                _merge_config(),
+                SyncOptions(),
+            )
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+
+
+def test_merge_rejects_affected_target_duplicates_and_rolls_back() -> None:
+    conn = _merge_connection()
+    conn.cur.fetchone_results = [None, (1, 2)]
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(ValueError, match="target contains duplicate"):
+            destination.load([{"id": 1, "name": "Ada"}], _merge_config(), SyncOptions())
+
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert not any(statement.startswith("MERGE") for statement, _ in conn.cur.calls)
+
+
+def test_merge_commit_response_loss_is_delivery_unknown_without_replay() -> None:
+    conn = _merge_connection()
+    conn.fail_commit = True
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "Ada"}], _merge_config(), SyncOptions())
+
+    assert conn.commits == 1
+    assert conn.rollbacks == 1
+    assert len([call for call in conn.cur.calls if call[0].startswith("MERGE")]) == 1
+
+
+def test_merge_catalog_and_identifier_fail_closed_paths() -> None:
+    destination = RedshiftDestination()
+    assert destination._table_parts(_merge_config(table="analytics.scores")) == (
+        "analytics",
+        "scores",
+    )
+    with pytest.raises(ValueError, match="catalog.schema.table"):
+        destination._table_parts(_merge_config(table="catalog.analytics.scores"))
+    with pytest.raises(ValueError, match="does not exist"):
+        destination._resolve_column("missing", [_TargetColumn("id", "integer")])
+    with pytest.raises(ValueError, match="ambiguous"):
+        destination._resolve_column(
+            "ID", [_TargetColumn("id", "integer"), _TargetColumn("ID", "integer")]
+        )
+    assert destination._metadata_value({"column_name": "id"}, 0, "column_name") == "id"
+    with pytest.raises(ValueError, match="non-integer"):
+        destination._as_int("not-a-number")
+
+
+def test_merge_catalog_rejects_missing_and_case_colliding_targets() -> None:
+    destination = RedshiftDestination()
+    conn = _DriverConnection()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(ValueError, match="does not exist"):
+            destination.load([{"id": 1}], _merge_config(), SyncOptions())
+
+    conn = _DriverConnection()
+    conn.cur.metadata_rows = [
+        ("id", "integer", None, None, None),
+        ("ID", "integer", None, None, None),
+    ]
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(ValueError, match="case-colliding"):
+            destination.load([{"id": 1}], _merge_config(), SyncOptions())
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "expected"),
+    [
+        (_TargetColumn("flag", "boolean"), True, True),
+        (
+            _TargetColumn("amount", "numeric", numeric_precision=6, numeric_scale=2),
+            Decimal("1.20"),
+            Decimal("1.20"),
+        ),
+        (_TargetColumn("when", "date"), dt.date(2027, 1, 2), dt.date(2027, 1, 2)),
+        (
+            _TargetColumn("at", "timestamp without time zone"),
+            dt.datetime(2027, 1, 2),
+            dt.datetime(2027, 1, 2),
+        ),
+        (
+            _TargetColumn("at", "timestamp with time zone"),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+        ),
+        (_TargetColumn("blob", "varbyte"), bytearray(b"x"), b"x"),
+        (_TargetColumn("nullable", "integer"), None, None),
+    ],
+)
+def test_merge_type_contract_accepts_supported_values(
+    column: _TargetColumn, value: Any, expected: Any
+) -> None:
+    assert RedshiftDestination._bind_value(value, column) == expected
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "message"),
+    [
+        (_TargetColumn("flag", "boolean"), 1, "boolean"),
+        (_TargetColumn("amount", "numeric"), "1", "numeric"),
+        (_TargetColumn("when", "date"), dt.datetime(2027, 1, 2), "DATE"),
+        (_TargetColumn("at", "timestamp"), dt.date(2027, 1, 2), "TIMESTAMP"),
+        (
+            _TargetColumn("at", "timestamp"),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+            "naive datetime",
+        ),
+        (
+            _TargetColumn("at", "timestamptz"),
+            dt.datetime(2027, 1, 2),
+            "timezone-aware datetime",
+        ),
+        (_TargetColumn("name", "varchar", character_length=3), "long", "truncated"),
+        (_TargetColumn("blob", "varbyte"), "bytes", "binary"),
+        (_TargetColumn("other", "geography"), "x", "not in the supported"),
+        (_TargetColumn("payload", "super"), "json", "SUPER"),
+    ],
+)
+def test_merge_type_contract_rejects_incompatible_values(
+    column: _TargetColumn, value: Any, message: str
+) -> None:
+    with pytest.raises((TypeError, ValueError), match=message):
+        RedshiftDestination._bind_value(value, column)
+
+
+def test_merge_type_contract_rejects_invalid_json_and_numeric_overflow() -> None:
+    with pytest.raises(TypeError, match="non-JSON"):
+        RedshiftDestination._bind_value({"bad": float("nan")}, _TargetColumn("payload", "super"))
+    with pytest.raises(OverflowError, match="lose scale"):
+        RedshiftDestination._bind_value(
+            Decimal("1.234"),
+            _TargetColumn("amount", "numeric", numeric_precision=6, numeric_scale=2),
+        )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_merge_type_contract_rejects_non_finite_decimal_floats(value: float) -> None:
+    with pytest.raises(OverflowError, match="finite"):
+        RedshiftDestination._bind_value(
+            value, _TargetColumn("amount", "decimal", numeric_precision=6, numeric_scale=2)
+        )
+
+
+def test_merge_rejects_decimal_float_rounding_before_staging() -> None:
+    conn = _merge_connection()
+    conn.cur.metadata_rows = [
+        ("id", "integer", None, None, None),
+        ("amount", "numeric", None, 6, 2),
+    ]
+    destination = RedshiftDestination()
+
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(OverflowError, match="lose scale"):
+            destination.load(
+                [{"id": 1, "amount": 1.234}],
+                _merge_config(),
+                SyncOptions(mode="upsert"),
+            )
+
+    assert conn.rollbacks == 1
+    assert not any(statement.startswith("CREATE TEMP TABLE") for statement, _ in conn.cur.calls)
+
+
+def test_merge_datetime_kind_mismatch_is_a_batch_error() -> None:
+    conn = _DriverConnection()
+    conn.cur.metadata_rows = [("at", "timestamp with time zone", None, None, None)]
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(TypeError, match="TIMESTAMPTZ.*timezone-aware datetime"):
+            destination.load(
+                [{"at": dt.datetime(2027, 1, 2)}],
+                _merge_config(upsert_key=["at"]),
+                SyncOptions(),
+            )
+
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert not any(statement.startswith("CREATE TEMP TABLE") for statement, _ in conn.cur.calls)
+
+
+def test_merge_sql_builders_and_limits_fail_closed() -> None:
+    columns = [_TargetColumn("id", "integer"), _TargetColumn("name", "varchar", 10)]
+    assert RedshiftDestination._stage_type(_TargetColumn("code", "char", 4)) == "CHAR(4)"
+    assert (
+        RedshiftDestination._stage_type(
+            _TargetColumn("amount", "decimal", numeric_precision=8, numeric_scale=2)
+        )
+        == "DECIMAL(8,2)"
+    )
+    assert (
+        RedshiftDestination._stage_type(_TargetColumn("at", "timestamp with time zone"))
+        == "TIMESTAMPTZ"
+    )
+    assert RedshiftDestination._build_stage_ddl("stage", columns).startswith(
+        'CREATE TEMP TABLE "stage"'
+    )
+    assert "JSON_PARSE(%s)" in RedshiftDestination._build_stage_insert_sql(
+        "stage", [_TargetColumn("payload", "super")], 1
+    )
+    with pytest.raises(ValueError, match="at least one column"):
+        RedshiftDestination._build_stage_ddl("stage", [])
+    with pytest.raises(ValueError, match="row_count"):
+        RedshiftDestination._build_stage_insert_sql("stage", columns, 0)
+    with pytest.raises(ValueError, match="at least one column"):
+        RedshiftDestination._rows_per_stage_statement([], "stage")
+    with patch.object(RedshiftDestination, "PARAMETER_BUDGET", 1):
+        with pytest.raises(ValueError, match="parameters per row"):
+            RedshiftDestination._rows_per_stage_statement(columns, "stage")
+
+
+def test_merge_source_duplicate_preflight_and_transport_failure_paths() -> None:
+    conn = _merge_connection()
+    conn.cur.fetchone_results = [(1, 2)]
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(ValueError, match="source contains duplicate"):
+            destination.load([{"id": 1, "name": "Ada"}], _merge_config(), SyncOptions())
+
+    conn = _merge_connection()
+    conn.cur.fail_if = lambda statement, _params: (
+        ConnectionError("socket lost during stage")
+        if statement.startswith("INSERT INTO")
+        else False
+    )
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "Ada"}], _merge_config(), SyncOptions())
+    assert conn.rollbacks == 1
 
 
 def test_redshift_identifiers_are_quoted_component_wise() -> None:
@@ -133,6 +452,8 @@ class _DriverCursor:
         self.calls: list[tuple[str, Any]] = []
         self.fail_if: Any = None
         self.fail_close = False
+        self.metadata_rows: list[Any] = []
+        self.fetchone_results: list[Any] = []
 
     def execute(self, statement: str, params: Any = None) -> None:
         self.calls.append((statement, params))
@@ -145,6 +466,12 @@ class _DriverCursor:
     def close(self) -> None:
         if self.fail_close:
             raise RuntimeError("cursor close failed")
+
+    def fetchall(self) -> list[Any]:
+        return self.metadata_rows
+
+    def fetchone(self) -> Any:
+        return self.fetchone_results.pop(0) if self.fetchone_results else None
 
 
 class _DriverConnection:
@@ -476,18 +803,20 @@ def test_redshift_merge_diff_and_hooks_are_rejected_before_extraction() -> None:
         "model": "SELECT 1 AS id",
         "destination": _password_config().model_dump(by_alias=True),
     }
-    with pytest.raises(ValueError, match="destination.mode: merge.*not supported"):
+    merged = SyncConfig.model_validate(
+        {
+            **base,
+            "destination": _password_config(mode="merge", upsert_key=["id"]).model_dump(
+                by_alias=True
+            ),
+            "sync": {"mode": "upsert"},
+        }
+    )
+    assert merged.destination.mode == "merge"
+    with pytest.raises(ValueError, match="incremental_strategy: diff"):
         SyncConfig.model_validate(
-            {
-                **base,
-                "destination": _password_config(mode="merge", upsert_key=["id"]).model_dump(
-                    by_alias=True
-                ),
-            }
+            {**base, "sync": {"mode": "upsert", "incremental_strategy": "diff"}}
         )
-    for extra in ({}, {"incremental_strategy": "diff"}):
-        with pytest.raises(ValueError, match="sync.mode: upsert.*not supported"):
-            SyncConfig.model_validate({**base, "sync": {"mode": "upsert", **extra}})
     with pytest.raises(ValueError, match="sync.hooks.*not supported"):
         SyncConfig.model_validate(
             {
@@ -501,12 +830,18 @@ def test_redshift_merge_diff_and_hooks_are_rejected_before_extraction() -> None:
         SyncConfig.model_validate(
             {**base, "destination": {**base["destination"], "manage_table": True}}
         )
+    with pytest.raises(ValueError, match="match_policy"):
+        SyncConfig.model_validate({**base, "sync": {"match_policy": "create_only"}})
+    with pytest.raises(ValueError, match="write_policy"):
+        SyncConfig.model_validate({**base, "sync": {"write_policy": "fill_empty"}})
+    with pytest.raises(ValueError, match="sync.mirror"):
+        SyncConfig.model_validate({**base, "sync": {"mirror": {}}})
 
 
-@pytest.mark.parametrize("mode", ["upsert", "replace", "mirror"])
-def test_direct_load_refuses_non_append_sync_modes_before_connecting(mode: str) -> None:
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_direct_load_refuses_destructive_sync_modes_before_connecting(mode: str) -> None:
     destination = RedshiftDestination()
     with patch.object(RedshiftDestination, "_connect") as connect:
-        with pytest.raises(ValueError, match="only sync.mode full or incremental"):
+        with pytest.raises(ValueError, match="only sync.mode full, incremental, or upsert"):
             destination.load([{"id": 1}], _password_config(), SyncOptions(mode=mode))
     connect.assert_not_called()

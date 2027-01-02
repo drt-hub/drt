@@ -79,6 +79,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
+  `destination.mode: merge` with a required `upsert_key`. Each batch uses a
+  connection-scoped temporary stage, catalog metadata as the target type
+  contract, bounded parameterized stage inserts, source and affected-target
+  duplicate preflights, quoted identifiers, and a parameter-free `MERGE` in an
+  explicit transaction. Whole-batch rollback and delivery-unknown commit
+  handling remain terminal; no row-level skip or automatic replay is added.
+  Replace, mirror, read-back plans, diff, managed tables, hooks, and backfill
+  remain refused at validation. Driver doubles and a PostgreSQL-compatible
+  smoke cover generic SQL mechanics only; this is not verified against a live
+  Redshift service.
+
+  Replace, mirror, plans/dry-run read-back, diff, backfill, managed tables, and
+  hooks remain fail-closed. Coverage uses driver doubles and a PostgreSQL-
+  compatible local smoke only; this is not verified against a live Redshift
+  service.
+
 - **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
   one post-mask snapshot, waits for complete destination finalization, reserves
   all chunk/reduce budgets before provider generation, validates every response,
