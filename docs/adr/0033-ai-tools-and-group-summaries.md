@@ -1,6 +1,7 @@
 # ADR 0033 — AI tools and group summaries
 
-- **Status:** Accepted (2027-01-01): A1 first, B1 later; A2 deferred.
+- **Status:** Accepted (2027-01-01): A1 and the narrow B1 group-summary slice;
+  A2 deferred.
 - **A1 scope:** read-only warehouse/database queries only. HTTP and MCP
   resources require a later ADR amendment.
 - **Relates to:** [ADR 0028](0028-ai-enrichment-step.md),
@@ -65,12 +66,42 @@ any model call. Lookup values participate in the per-row `skip_unchanged`
 fingerprint. If no lookups are configured, the existing fingerprint payload is
 unchanged. Lookup data also counts toward the existing input-token guard.
 
-## Group summaries and deferred work
+## B1 group summaries
 
-Group summaries remain deferred. When implemented, B1 must use explicit
-post-mask `group_by` fields or an aggregate-shaped source relation, deterministic
-ordering and bounded group inputs, and a separate replay-safe delivery
-contract. SQL `GROUP BY` remains the preferred deterministic computation layer.
+B1 uses `sync.ai.group_by` over post-mask prepared rows and produces one
+structured summary per group. The exact first-slice budget keys are
+`max_groups`, `max_rows_per_group`, `max_group_input_bytes`, the existing
+`max_input_tokens` and `max_output_tokens`, and `max_total_output_tokens`.
+Groups and their rows are canonicalized and ordered before request planning;
+the complete plan is token-estimated and reserved before the first provider
+generation. A failed budget or schema/token preflight makes no provider call.
+
+The model never computes authoritative counts or sums. Those remain columns in
+the source SQL or aggregate relation supplied as group input. Masking occurs
+before grouping, and prompts, rows, and validated outputs are excluded from
+normal logs, plans, run results, DLQ records, and alerts. Validated outputs may
+only be delivered through the explicit `group_summary_delivery` run artifact.
+
+The first slice is realtime `drt run` / `drt run --dry-run` only. Batch,
+plan/apply, `drt ai-preview`, AI compare, A1 lookups, run-level narrative,
+degraded row delivery, and providers without the bounded token and structured
+schema contract are rejected as not supported yet at the relevant config or
+entry-point boundary. Group summaries support only `on_error: skip`; `fail` is
+rejected as not supported yet. Cap, provider, schema, capture, and artifact
+failures produce a bounded warning, skip the optional summaries, and do not
+change ordinary row delivery or watermark behavior. Skipped summaries are not
+automatically retried.
+
+Group generation is one-shot: there are no automatic provider retries, so the
+preflight reservation is a real ceiling. Before paid calls, the run requires
+an artifact writer and reuses a valid matching run-scoped artifact. Concurrent
+runs with the same `sync_run_id`, or a crash after generation and before the
+atomic artifact write, can pay twice; no durable generation ledger is claimed.
+
+This remains distinct from ADR 0032: B1 produces many keyed summaries within a
+sync, while the narrative produces one explanation for one run snapshot.
+
+## A2 and other deferred work
 
 Model-driven tools, HTTP resources, MCP resources, unrestricted web search,
 write-capable tools, and plan/apply regeneration are not part of A1. Frozen
