@@ -75,10 +75,12 @@ cross-region behavior, and COPY error attribution are deferred and
 
 `mode: merge` requires a non-empty `upsert_key` and an existing target table.
 Within one transaction, create a connection-scoped temporary staging table,
-insert the batch into it, validate that source keys are unique, validate that
-the affected target keys are not already duplicated, then execute a
-parameter-free, identifier-quoted `MERGE` from staging into the target. The
-standard form is `WHEN MATCHED THEN UPDATE` plus `WHEN NOT MATCHED THEN INSERT`.
+insert the batch into it, lock the target table, validate that source keys are
+unique, validate that the affected target keys are not already duplicated, then
+execute a parameter-free, identifier-quoted `MERGE` from staging into the target.
+The standard form is `WHEN MATCHED THEN UPDATE` plus `WHEN NOT MATCHED THEN INSERT`.
+Redshift's target table is not aliased in this statement; the `ON` clause uses
+the quoted target table name and `SET` uses unqualified target columns.
 Do not use `REMOVE DUPLICATES`: it can repair target duplicates, which would be
 an unrequested data mutation. The exact temporary-table DDL, catalog metadata
 queries, and `redshift_connector` batch binding are **unverified**.
@@ -138,7 +140,7 @@ inferring a schema from `records[0]`:
 | Python/source value | Initial target rule |
 |---|---|
 | `bool`, `int`, `Decimal`, `float` | Bind to compatible target boolean/integer/decimal/floating type; reject overflow and do not silently choose precision/scale. |
-| `date`, `datetime` | Bind to target `DATE`, `TIMESTAMP`, or `TIMESTAMPTZ`; timezone normalization is **unverified**. |
+| `date`, `datetime` | Bind to target `DATE`, `TIMESTAMP`, or `TIMESTAMPTZ`; `TIMESTAMP` requires a naive `datetime` and `TIMESTAMPTZ` requires a timezone-aware `datetime`. Live type/binding behavior remains **unverified**. |
 | `str`, `bytes` | Bind to compatible `VARCHAR`/`CHAR`/`VARBYTE`; target length and encoding errors fail rather than truncate. |
 | `dict`, `list` | For a target `SUPER` column, serialize JSON and apply `JSON_PARSE`; otherwise reject unless an explicit future mapping is configured. |
 | `None` | Bind NULL and let the target contract decide nullability. |

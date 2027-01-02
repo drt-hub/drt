@@ -362,9 +362,23 @@ class RedshiftDestination(BaseSqlDestination):
             if isinstance(value, dt.datetime) or not isinstance(value, dt.date):
                 raise TypeError(f"Redshift DATE column {column.name!r} requires a date.")
             return value
-        if "timestamp" in kind:
+        if kind in {"timestamp", "timestamp without time zone"}:
             if not isinstance(value, dt.datetime):
-                raise TypeError(f"Redshift timestamp column {column.name!r} requires a datetime.")
+                raise TypeError(f"Redshift TIMESTAMP column {column.name!r} requires a datetime.")
+            if value.tzinfo is not None and value.utcoffset() is not None:
+                raise TypeError(
+                    f"Redshift TIMESTAMP column {column.name!r} requires a naive datetime "
+                    "without timezone information."
+                )
+            return value
+        if kind in {"timestamptz", "timestamp with time zone"}:
+            if not isinstance(value, dt.datetime):
+                raise TypeError(f"Redshift TIMESTAMPTZ column {column.name!r} requires a datetime.")
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise TypeError(
+                    f"Redshift TIMESTAMPTZ column {column.name!r} requires a timezone-aware "
+                    "datetime."
+                )
             return value
         if "char" in kind or kind in {"text", "varchar", "character varying"}:
             if not isinstance(value, str):
@@ -394,9 +408,9 @@ class RedshiftDestination(BaseSqlDestination):
             if column.numeric_scale is not None:
                 return f"DECIMAL({column.numeric_precision},{column.numeric_scale})"
             return f"DECIMAL({column.numeric_precision})"
-        if kind == "timestamp without time zone":
+        if kind in {"timestamp", "timestamp without time zone"}:
             return "TIMESTAMP"
-        if kind == "timestamp with time zone":
+        if kind in {"timestamptz", "timestamp with time zone"}:
             return "TIMESTAMPTZ"
         allowed = {
             "smallint": "SMALLINT",
@@ -471,7 +485,7 @@ class RedshiftDestination(BaseSqlDestination):
         stage_name = _quote_ident(stage)
         key_names = {column.name for column in keys}
         predicate = " AND ".join(
-            f"target.{_quote_ident(column.name)} = source.{_quote_ident(column.name)}"
+            f"{target_name}.{_quote_ident(column.name)} = source.{_quote_ident(column.name)}"
             for column in keys
         )
         update_columns = [column for column in columns if column.name not in key_names]
@@ -484,7 +498,7 @@ class RedshiftDestination(BaseSqlDestination):
         names = ", ".join(_quote_ident(column.name) for column in columns)
         source_values = ", ".join(f"source.{_quote_ident(column.name)}" for column in columns)
         return (
-            f"MERGE INTO {target_name} AS target USING {stage_name} AS source ON {predicate} "
+            f"MERGE INTO {target_name} USING {stage_name} AS source ON {predicate} "
             f"WHEN MATCHED THEN UPDATE SET {assignments} "
             f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({source_values})"
         )
@@ -629,6 +643,7 @@ class RedshiftDestination(BaseSqlDestination):
                     )
 
             table = self._table_ident(config)
+            target_locked = False
             for stage_index, (run_names, run_records) in enumerate(
                 self._contiguous_signature_runs(normalized)
             ):
@@ -651,6 +666,9 @@ class RedshiftDestination(BaseSqlDestination):
                     )
                     cur.execute(statement, values)
 
+                if not target_locked:
+                    cur.execute(f"LOCK TABLE {table}")
+                    target_locked = True
                 cur.execute(self._build_source_duplicate_sql(stage, key_columns))
                 if cur.fetchone():
                     raise ValueError(

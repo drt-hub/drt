@@ -152,8 +152,22 @@ def test_merge_stages_quoted_rows_and_executes_parameter_free_merge() -> None:
     stage_insert = conn.cur.calls[3]
     assert "JSON_PARSE(%s)" in stage_insert[0]
     assert stage_insert[1] == (1, "Ada", '{"active":true}')
-    assert 'MERGE INTO "public"."scores"' in statements[-1]
-    assert "MERGE" in statements[-1]
+    assert statements[4] == 'LOCK TABLE "public"."scores"'
+    assert statements[5].startswith(
+        'SELECT "id", COUNT(*) AS "__drt_count" FROM "__drt_merge_stage_0"'
+    )
+    assert statements[6].startswith(
+        'SELECT target."id", COUNT(*) AS "__drt_count" FROM "public"."scores" AS target'
+    )
+    assert statements[7] == (
+        'MERGE INTO "public"."scores" USING "__drt_merge_stage_0" AS source '
+        'ON "public"."scores"."id" = source."id" '
+        'WHEN MATCHED THEN UPDATE SET "name" = source."name", '
+        '"payload" = source."payload" '
+        'WHEN NOT MATCHED THEN INSERT ("id", "name", "payload") '
+        'VALUES (source."id", source."name", source."payload")'
+    )
+    assert " AS target USING " not in statements[7]
     assert conn.cur.calls[-1][1] is None
 
 
@@ -263,6 +277,11 @@ def test_merge_catalog_rejects_missing_and_case_colliding_targets() -> None:
             dt.datetime(2027, 1, 2),
             dt.datetime(2027, 1, 2),
         ),
+        (
+            _TargetColumn("at", "timestamp with time zone"),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+        ),
         (_TargetColumn("blob", "varbyte"), bytearray(b"x"), b"x"),
         (_TargetColumn("nullable", "integer"), None, None),
     ],
@@ -279,7 +298,17 @@ def test_merge_type_contract_accepts_supported_values(
         (_TargetColumn("flag", "boolean"), 1, "boolean"),
         (_TargetColumn("amount", "numeric"), "1", "numeric"),
         (_TargetColumn("when", "date"), dt.datetime(2027, 1, 2), "DATE"),
-        (_TargetColumn("at", "timestamp"), dt.date(2027, 1, 2), "timestamp"),
+        (_TargetColumn("at", "timestamp"), dt.date(2027, 1, 2), "TIMESTAMP"),
+        (
+            _TargetColumn("at", "timestamp"),
+            dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc),
+            "naive datetime",
+        ),
+        (
+            _TargetColumn("at", "timestamptz"),
+            dt.datetime(2027, 1, 2),
+            "timezone-aware datetime",
+        ),
         (_TargetColumn("name", "varchar", character_length=3), "long", "truncated"),
         (_TargetColumn("blob", "varbyte"), "bytes", "binary"),
         (_TargetColumn("other", "geography"), "x", "not in the supported"),
@@ -301,6 +330,23 @@ def test_merge_type_contract_rejects_invalid_json_and_numeric_overflow() -> None
             Decimal("1.234"),
             _TargetColumn("amount", "numeric", numeric_precision=6, numeric_scale=2),
         )
+
+
+def test_merge_datetime_kind_mismatch_is_a_batch_error() -> None:
+    conn = _DriverConnection()
+    conn.cur.metadata_rows = [("at", "timestamp with time zone", None, None, None)]
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(TypeError, match="TIMESTAMPTZ.*timezone-aware datetime"):
+            destination.load(
+                [{"at": dt.datetime(2027, 1, 2)}],
+                _merge_config(upsert_key=["at"]),
+                SyncOptions(),
+            )
+
+    assert conn.commits == 0
+    assert conn.rollbacks == 1
+    assert not any(statement.startswith("CREATE TEMP TABLE") for statement, _ in conn.cur.calls)
 
 
 def test_merge_sql_builders_and_limits_fail_closed() -> None:

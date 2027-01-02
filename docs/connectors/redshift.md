@@ -130,6 +130,12 @@ hooks, non-default match policies, and `fill_empty` are rejected before
 extraction or execution. `destination.mode: merge` requires a non-empty
 `upsert_key`.
 
+For keyed MERGE, drt stages the batch, takes `LOCK TABLE` on the quoted target
+within the same transaction, then runs the source and affected-target duplicate
+preflights followed by Redshift's target-unaliased `MERGE` form. `TIMESTAMP`
+columns require naive Python `datetime` values; `TIMESTAMPTZ` columns require
+timezone-aware values. A mismatch fails the whole batch.
+
 This slice is covered by unit driver doubles and a PostgreSQL-compatible local
 container smoke for generic transaction and MERGE mechanics only. It is **not
 verified against a live Redshift service**; the PostgreSQL smoke does not
