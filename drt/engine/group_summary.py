@@ -214,9 +214,7 @@ def build_group_summary_plan(
             request = client.render_request(ai_config, prompt)
             request = replace(
                 request,
-                output_schema=provider_compatible_schema(
-                    request.provider, ai_config.output_schema
-                ),
+                output_schema=provider_compatible_schema(request.provider, ai_config.output_schema),
                 max_output_tokens=ai_config.max_output_tokens,
             )
             # Group calls are deliberately one-shot.  The complete request
