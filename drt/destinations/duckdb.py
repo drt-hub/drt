@@ -13,7 +13,7 @@ import json
 import math
 import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -73,6 +73,72 @@ class _ContentFreeRowError(ValueError):
     def __init__(self, message: str, column_names: list[str]) -> None:
         super().__init__(message)
         self.column_names = column_names
+
+
+class _DuckDBHookTimeout(RuntimeError):
+    """A DuckDB transaction operation exceeded its local watchdog."""
+
+
+class _DuckDBHookDeliveryUnknown(RuntimeError):
+    """DuckDB may have applied a commit before reporting an error."""
+
+
+def _run_duckdb_hook_operation(
+    operation: Callable[[], None],
+    connection: Any,
+    timeout_seconds: float,
+    *,
+    delivery_unknown_on_timeout: bool,
+) -> None:
+    """Run a DuckDB transaction operation with its connection interrupt watchdog."""
+    timed_out = threading.Event()
+    callback_finished = threading.Event()
+    watchdog_lock = threading.Lock()
+    callback_running = False
+
+    def interrupt() -> None:
+        nonlocal callback_running
+        with watchdog_lock:
+            callback_running = True
+            timed_out.set()
+        try:
+            connection.interrupt()
+        finally:
+            with watchdog_lock:
+                callback_running = False
+            callback_finished.set()
+
+    timer = threading.Timer(timeout_seconds, interrupt)
+    timer.daemon = True
+    timer.start()
+
+    def stop_watchdog() -> None:
+        with watchdog_lock:
+            timer.cancel()
+            wait_for_callback = callback_running
+        if wait_for_callback:
+            callback_finished.wait()
+
+    try:
+        operation()
+    except Exception:
+        stop_watchdog()
+        if timed_out.is_set():
+            error = (
+                _DuckDBHookDeliveryUnknown if delivery_unknown_on_timeout else _DuckDBHookTimeout
+            )
+            raise error() from None
+        raise
+    except BaseException:
+        stop_watchdog()
+        raise
+    else:
+        stop_watchdog()
+        if timed_out.is_set():
+            error = (
+                _DuckDBHookDeliveryUnknown if delivery_unknown_on_timeout else _DuckDBHookTimeout
+            )
+            raise error() from None
 
 
 def _duckdb_hook_rejection(phase: str) -> SqlHookExecutionError:
@@ -264,18 +330,53 @@ class DuckDBDestination:
         database = _database_key(config.database)
         self._require_database_file(database)
         driver = self._driver()
-        return execute_hook_statements(
-            statements,
-            context,
-            query_tags,
-            connect=lambda: driver.connect(database),
-            begin=lambda connection: connection.execute("BEGIN TRANSACTION"),
-            execute=lambda connection, sql, _timeout: connection.execute(sql),
-            close=lambda connection: connection.close(),
-            commit=lambda connection: connection.commit(),
-            rollback=lambda connection: connection.rollback(),
-            cancel=lambda connection: connection.interrupt(),
-        )
+        commit_started = False
+
+        def begin(connection: Any) -> None:
+            _run_duckdb_hook_operation(
+                lambda: connection.execute("BEGIN TRANSACTION"),
+                connection,
+                statements[0].timeout_seconds,
+                delivery_unknown_on_timeout=False,
+            )
+
+        def commit(connection: Any) -> None:
+            nonlocal commit_started
+            commit_started = True
+            _run_duckdb_hook_operation(
+                connection.commit,
+                connection,
+                statements[0].timeout_seconds,
+                delivery_unknown_on_timeout=True,
+            )
+
+        try:
+            return execute_hook_statements(
+                statements,
+                context,
+                query_tags,
+                connect=lambda: driver.connect(database),
+                begin=begin,
+                execute=lambda connection, sql, _timeout: connection.execute(sql),
+                close=lambda connection: connection.close(),
+                commit=commit,
+                rollback=lambda connection: connection.rollback(),
+                cancel=lambda connection: connection.interrupt(),
+                is_timeout=lambda exc: isinstance(exc, _DuckDBHookTimeout),
+                is_unknown=lambda exc: isinstance(exc, _DuckDBHookDeliveryUnknown),
+            )
+        except SqlHookExecutionError as exc:
+            if commit_started and exc.outcome.status == "failed":
+                raise SqlHookExecutionError(
+                    HookStatementOutcome(
+                        phase=exc.outcome.phase,
+                        index=exc.outcome.index,
+                        status="unknown",
+                        duration_seconds=exc.outcome.duration_seconds,
+                        error_code="hook_delivery_unknown",
+                    )
+                ) from None
+            raise
 
     def _connect_for_write(self, config: DuckDBDestinationConfig) -> Any:
         database = _database_key(config.database)
