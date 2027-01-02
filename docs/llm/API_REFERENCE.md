@@ -359,6 +359,17 @@ sync:                       # optional: all fields have defaults
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
+    lookups:                              # optional: static read-only source queries, realtime only
+      - name: segment
+        query: "SELECT segment_id, tier FROM segments"  # exactly one SELECT/WITH; no row templating
+        match: {segment_id: segment_id}                 # prepared row field -> result column
+        columns: [tier]                                 # explicit result-column allowlist
+        use: context                                    # `context` is model-only; `output` stays in row.ai.tools
+        max_result_rows: 1000                           # default: 1000
+        on_missing: "null"                              # `null` (default) | `error`
+    # Lookups run once through the SQL source, then join in memory after mask.
+    # Queries must be one static read-only SELECT/WITH; no templating or row values.
+    # Realtime `drt run`/`drt run --dry-run` only; batch, plan, and non-SQL sources reject them.
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
     output_columns:                       # optional: output_schema property -> destination column
       segment: customer_segment           # only declared top-level properties; targets must be unique
@@ -1679,8 +1690,8 @@ destination:
   type: pipedrive
   api_token_env: PIPEDRIVE_API_TOKEN     # default; or api_token (prefer the env var)
   base_url: https://api.pipedrive.com/api/v2   # optional, https only: this is the default
-  object: person                         # only person is supported for now
-  match_field: email                     # email | name | phone: column for the exact search
+  object: person                         # person | organization | deal
+  match_field: email                     # person: email | name | phone; organization: name; deal: title
   retry_creates: false                   # default; true allows duplicate-risk blind create replay
   retry:                                 # optional: overrides sync.retry as a whole
     max_attempts: 3
@@ -1694,18 +1705,40 @@ sync:
     customer_tier: 9d5bd2d0f3a3c5ee1b2c3d4e5f60718293a4b5c6   # Pipedrive custom-field key
 ```
 
-Each row is looked up with an exact search on `match_field`; one match is updated
+Each row is looked up with an exact search on `match_field`; persons use `email`,
+`name`, or `phone`, organizations use `name`, and deals use `title`. One match is updated
 (`PATCH`), no match is created (`POST`), and more than one match is a RowError with
-nothing written. `name`, `owner_id`, `org_id`, `visible_to` and `label_ids` pass
-through, `email`/`phone` become `emails`/`phones` lists (sent only when a person is created), and every other column goes to
-`custom_fields`, so `field_mappings` must rename it to Pipedrive's 40-character key (an
-unknown key is rejected by Pipedrive and becomes a per-row error). The token is sent in
+nothing written. `name`, `title`, `owner_id`, `org_id`, `visible_to` and `label_ids` pass
+through where supported, `email`/`phone` become person contact lists (sent only when a person is created), and every other column goes to
+`custom_fields`, so `field_mappings` must rename it to the relevant 40-character key (an
+unknown key is rejected by the destination and becomes a per-row error). The token is sent in
 the `x-api-token` header. If a create response is lost or returns 5xx, drt re-searches by
 the exact `match_field`: one result is success, multiple results are a RowError, and no
 result fails delivery-unknown because the search index may lag. `retry_creates: true`
 allows a blind replay after a miss and can create a duplicate; 429 and pre-send connection
 failures remain retryable without it. Each row costs about 25 API tokens (search 20 + write 5). See
 [Pipedrive connector docs](../connectors/pipedrive.md).
+
+### `type: redis`
+
+Requires `pip install 'drt-core[redis]'`. Redis is a standalone, upsert-only
+destination: `full`, `incremental`, and `upsert` are supported; `replace`,
+`mirror`, deletes, and cluster mode are rejected.
+
+```yaml
+destination:
+  type: redis
+  url_env: REDIS_URL
+  key_template: "profile:{{ row.customer_id }}"
+  value_format: json                    # `json` (default) | `hash`
+  ttl_seconds: 3600                     # optional positive integer
+  username_env: REDIS_USERNAME           # optional
+  password_env: REDIS_PASSWORD           # optional
+```
+
+`url_env` must resolve to a `redis://` or `rediss://` URL. `json` stores the
+whole row with `SET`; `hash` writes row fields with `HSET`. A missing or null
+rendered key is a row error, and Redis never deletes keys as part of a sync.
 
 ### `type: sqs`
 

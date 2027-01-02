@@ -175,6 +175,11 @@ def create_server(
             dry_run: If True, preview without writing. For ``sync.backfill``
                 this is a bounds-only window plan: it does not query source
                 rows, write the destination, or checkpoint progress.
+                A sync with ``sync.ai.lookups`` must use a read-only SQL source
+                and realtime AI; this tool supports its normal run and dry-run
+                paths, but not batch mode, ``drt plan``, or non-SQL sources.
+                Each lookup is a static ``SELECT``/``WITH`` query executed once
+                against the source, so dry-run still performs those reads.
             compute_diff: When True (requires ``dry_run=True``), compute a
                 record-level diff (added / updated / deleted / unchanged)
                 against the destination. Queryable destinations get a true
