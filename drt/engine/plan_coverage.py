@@ -117,7 +117,7 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "redshift": PlanCoverage(
         "unavailable",
-        "Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run "
+        "Redshift INSERT and staged MERGE are write-only in ADR 0029 PR slice 3; plans and dry-run "
         "read-back remain refused because the destination has no target-read capability.",
     ),
     "airtable": PlanCoverage("needs-api-diff", _API),
@@ -143,6 +143,10 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sendgrid": PlanCoverage("unavailable", _EVENT),
     "twilio": PlanCoverage("unavailable", _EVENT),
     "sqs": PlanCoverage("unavailable", "Queue: " + _EVENT),
+    "redis": PlanCoverage(
+        "unavailable",
+        "Key-value cache: drt has no target-read protocol for planning cache keys.",
+    ),
     "kafka": PlanCoverage("unavailable", "Topic: " + _EVENT),
     "github_actions": PlanCoverage("unavailable", "Triggers a workflow run; " + _EVENT),
     "rest_api": PlanCoverage(

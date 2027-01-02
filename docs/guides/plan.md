@@ -35,6 +35,7 @@ no cloud account or cloud credential.
 | `summary` | Counts of `create`, `insert`, `update`, `replace`, `delete`. |
 | `entries[]` | `{key, action, value_hash, changed_columns, delete_reason}` per changed record. `value_hash` is a keyed hash of the row to be written, so a changed value is detected without the value being stored. |
 | `payload` | Present only with `--include-values`: the adjacent encrypted sidecar's `sha256`, row count and ciphertext byte count. The HMAC `seal` covers this metadata; values remain outside `plan.json`. |
+| `ai.review` | For a generated-AI plan, sealed counts of outputs hidden beyond the 50-row review limit and values shortened/bounded in the review. It contains counts only, never output values. |
 
 Entries are sorted, so the content of a plan is stable across runs. The JSON Schema is in
 [`docs/schemas/plan.schema.json`](../schemas/plan.schema.json).
@@ -446,6 +447,24 @@ Exact replay uses the same [destination coverage matrix](plan-coverage.md) and
 the same unsupported-sync gates as an ordinary plan. It does not make a
 non-queryable destination plannable, and `incremental_strategy: diff` remains
 unavailable because its planning extraction is not read-only.
+
+For generated-AI plans, the human review is intentionally bounded: at most 50
+outputs are shown and values over 500 characters are shortened. The sealed
+`ai.review.hidden` and `ai.review.shortened` counts record what was not fully
+reviewed. `drt apply --exact` refuses before decrypting or writing when either
+count is non-zero and reports both counts without printing any output value.
+Pass `--accept-partial-review` only after the operator explicitly accepts those
+counts:
+
+```bash
+drt apply plan.json --exact --accept-partial-review --auto-approve --approved-by alice
+```
+
+The flag is an error without `--exact` and on a non-AI plan. Editing the counts
+cannot bypass the check because they are covered by the plan's authenticated
+seal. MCP has no exact-replay or payload-decryption path; `drt_apply` therefore
+cannot bypass this gate and continues to refuse generated-AI plans rather than
+re-running a model.
 
 This opt-in creates a sensitive artifact containing real rows at rest between
 plan and apply. Age encryption limits who can read it; it does not make weak key

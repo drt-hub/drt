@@ -175,6 +175,11 @@ def create_server(
             dry_run: If True, preview without writing. For ``sync.backfill``
                 this is a bounds-only window plan: it does not query source
                 rows, write the destination, or checkpoint progress.
+                A sync with ``sync.ai.lookups`` must use a read-only SQL source
+                and realtime AI; this tool supports its normal run and dry-run
+                paths, but not batch mode, ``drt plan``, or non-SQL sources.
+                Each lookup is a static ``SELECT``/``WITH`` query executed once
+                against the source, so dry-run still performs those reads.
             compute_diff: When True (requires ``dry_run=True``), compute a
                 record-level diff (added / updated / deleted / unchanged)
                 against the destination. Queryable destinations get a true
@@ -232,9 +237,16 @@ def create_server(
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with success count, failed count, errors, and
-            (when ``compute_diff=True``) a ``diff`` field with the
-            structured preview.
+            Content-safe result summary with ``success``, ``failed``, and
+            ``errors``. AI syncs may also include ``ai_rows``,
+            ``ai_input_tokens_estimate``, ``rows_skipped_ai_filter`` (rows
+            rejected by ``sync.ai.deliver_if``), and
+            ``ai_rows_delivered_without_ai`` (rows accepted by a supported
+            template destination after a row-level AI failure). A raised
+            sync can still return a ``status: partial`` summary with the
+            same delivery counters. When ``compute_diff=True``, the result
+            includes a structured ``diff`` preview. Cache read/write
+            failures are non-fatal and appear as bounded ``warnings``.
         """
         return _run_sync(
             ctx,
@@ -330,7 +342,9 @@ def create_server(
         approval prompt. It recomputes the plan first (mirrors ``drt apply``,
         #1217) and refuses, writing nothing, when the plan drifted, was edited,
         is older than ``max_age``, was made in another environment, or was
-        already applied. A plan is single-use.
+        already applied. A plan is single-use. MCP has no exact-replay or
+        payload-decryption path; generated-AI plans are refused and cannot
+        bypass the CLI exact-apply partial-review gate.
 
         Args:
             plan_id: The id ``drt_plan`` returned. Plans not fetched with

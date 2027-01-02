@@ -7,8 +7,11 @@ Ready-to-run drt configurations. Each directory is a self-contained project.
 | [fan-out](./fan-out/) | SQLite | Two local files | **Multi-destination pattern** — one model, independently named syncs, shared tag, zero credentials |
 | [review-demo](./review-demo/) | DuckDB | PostgreSQL | **Plan/apply showcase** — local CRM, guards, no cloud credentials |
 | [quickstart](./quickstart/) | DuckDB | httpbin.org/post | **Start here** — zero external credentials |
+| [duckdb_parquet_to_file](./duckdb_parquet_to_file/) | DuckDB + local Parquet | JSONL file | **Offline Parquet example** — optional AI config; S3 boundary documented |
 | [ai_enrich_dry_run](./ai_enrich_dry_run/) | DuckDB | JSONL file | AI prompt/token preview with spend guards; a real run needs `ANTHROPIC_API_KEY` |
 | [ai_table_narrative](./ai_table_narrative/) | DuckDB | DuckDB | SQL rollup → one AI explanation; keyed merge and `skip_unchanged` |
+| [ai_approval_gate](./ai_approval_gate/) | DuckDB | DuckDB | Two-sync review gate: enrich into JSON, then deliver only an approved value |
+| [duckdb_ai_lookups](./duckdb_ai_lookups/) | DuckDB | DuckDB | Static read-only AI lookup joins; validate and dry-run without an API key |
 | [pre_extract_hook](./pre_extract_hook/) | DuckDB | JSONL file | Refresh a DuckDB table in `sync.hooks.pre_extract` before extraction |
 | [duckdb_to_duckdb_merge](./duckdb_to_duckdb_merge/) | DuckDB | DuckDB | Local keyed merge into a pre-created table; zero external credentials |
 | [sqlserver_merge](./sqlserver_merge/) | DuckDB | SQL Server | Keyed merge; requires a SQL Server instance and env-var credentials |

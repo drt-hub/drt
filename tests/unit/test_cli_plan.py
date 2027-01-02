@@ -46,6 +46,15 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _stub_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not depend on the developer's ~/.drt/profiles.yml."""
+    from drt.config import credentials as creds
+
+    monkeypatch.setattr(
+        creds, "load_profile", lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"), raising=False
+    )
+
+
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, diff: DiffResult, calls: list[Any]) -> None:
     from drt.cli import _plan_runner as plan_cmd
     from drt.config import credentials as creds
@@ -106,6 +115,209 @@ def test_plan_writes_a_complete_unsampled_plan_file(
     assert kwargs["compute_diff"] is True
     assert kwargs["diff_limit"] > 10**9  # not a sample
     assert "plan_id" in result.output
+
+
+def test_generate_ai_is_refused_before_the_plan_runner_is_called(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner
+
+    monkeypatch.setattr(
+        _plan_runner,
+        "compute_plan",
+        lambda *_args, **_kwargs: pytest.fail("the command guard must run first"),
+    )
+
+    result = runner.invoke(app, ["plan", "orders_to_pg", "--generate-ai"])
+
+    assert result.exit_code == 1
+    assert "--generate-ai requires --include-values and an age recipient" in result.output
+
+
+def test_plan_runner_refuses_generate_ai_without_a_realtime_sync(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    with pytest.raises(PlanCliError, match="requires a realtime sync.ai configuration"):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
+def test_plan_runner_refuses_generate_ai_without_values_even_when_called_directly(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    with pytest.raises(PlanCliError, match="requires --include-values and an age recipient"):
+        compute_plan("orders_to_pg", project_dir=project, generate_ai=True)
+
+
+def test_generate_ai_refuses_fill_empty_for_reviewed_ai(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {**SYNC_YML["destination"], "mode": "merge"},
+                "sync": {
+                    "mode": "upsert",
+                    "write_policy": "fill_empty",
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "test-model",
+                        "prompt": "label {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match="plain overwrite for the ai column"):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("ai_update", "match"),
+    [
+        (
+            {"ai": {"on_failure": "deliver_without_ai"}},
+            "on_failure.*deliver_without_ai.*apply --exact",
+        ),
+        (
+            {"metadata_columns": {"ai_generated_at": "_ai_generated_at"}},
+            "metadata_columns.*ai_generated_at",
+        ),
+    ],
+)
+def test_generate_ai_refuses_exact_replay_incompatible_config_before_spend(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ai_update: dict[str, Any],
+    match: str,
+) -> None:
+    """Reviewed AI output must be replayable before the first provider call."""
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+    from drt.engine import sync as sync_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "test-model",
+        "prompt": "label {{ row.id }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+    }
+    sync_values = {
+        "mode": "upsert",
+        "ai": {**ai, **ai_update.get("ai", {})},
+        **{key: value for key, value in ai_update.items() if key != "ai"},
+    }
+    destination = {
+        "type": "slack",
+        "webhook_url_env": "SLACK_WEBHOOK",
+        "message_template": "{{ row.name }}",
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "destination": destination, "sync": sync_values})
+    )
+    monkeypatch.setattr(
+        sync_module,
+        "run_sync",
+        lambda *_args, **_kwargs: pytest.fail("provider spend started before config refusal"),
+    )
+
+    with pytest.raises(PlanCliError, match=match):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
+def test_exact_replan_refuses_fill_empty_for_reviewed_ai(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {**SYNC_YML["destination"], "mode": "merge"},
+                "sync": {
+                    "mode": "upsert",
+                    "write_policy_overrides": {"ai": "fill_empty"},
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "test-model",
+                        "prompt": "label {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match="plain overwrite for the ai column"):
+        compute_plan_from_records(
+            "orders_to_pg",
+            [{"id": 1, "ai": {"label": "reviewed"}}],
+            project_dir=project,
+            generated_ai=True,
+        )
+
+
+def test_plan_runner_refuses_batch_ai_generation(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli import _plan_runner
+    from drt.cli._plan_runner import PlanCliError
+
+    batch_sync = {
+        **SYNC_YML,
+        "sync": {
+            "mode": "upsert",
+            "ai": {
+                "provider": "anthropic",
+                "mode": "batch",
+                "model": "claude-sonnet-test",
+                "prompt": "classify {{ row.id }}",
+                "output_schema": {"type": "object"},
+            },
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(batch_sync))
+
+    with pytest.raises(PlanCliError, match="supports only sync.ai mode: realtime"):
+        _plan_runner.compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
 
 
 def test_redshift_plan_is_unavailable_before_source_or_diff(

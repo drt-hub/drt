@@ -150,8 +150,13 @@ They report AI changes as unavailable/non-deterministic rather than pretending
 to produce a stable change set. `--diff` may show source-side deterministic
 changes and the AI prompt/hash decision, but it must not claim the future
 `row.ai.*` value. `drt apply --exact` cannot apply a plan containing an AI
-generation result unless a later ADR defines a captured, approved output
-artifact; Phase 1 rejects that case.
+generation result unless the captured output artifact and its review metadata
+are present. The generated-AI plan amendment below supplies that artifact. Its
+bounded human review is fail-closed: the authenticated plan records the number
+of outputs hidden beyond the 50-row review limit and values shortened/bounded
+over 500 characters, and exact apply refuses before any destination write when
+either count is non-zero unless the operator passes
+`--accept-partial-review`.
 
 `skip_unchanged` uses a stable configured row identity (the sync key, or an
 explicit AI key) and a canonical hash of the post-mask rendered prompt plus
@@ -1138,6 +1143,42 @@ capability and ADR rather than an expansion of `context`.
 
 ### 3. Output: per-row text versus a run-level narrative
 
+#### Amendment: opt-in delivery without AI output (#1555)
+
+The default row-failure policy remains `sync.ai.on_failure: error`. Realtime
+`drt run` may opt into `deliver_without_ai`; refusal, invalid structured output
+(including max-token truncation), delivery-unknown outcomes, and provider
+errors after retries are then delivered through the ordinary destination path
+with no model output. Configuration, authentication/401/403, and spend-guard
+errors remain fatal. The option is rejected for batch and narrative, and plan
+continues to fail closed.
+
+`deliver_without_ai` is allowed only for `slack`, `discord`, `teams`,
+`email_smtp`, and `twilio`, whose `load()` implementations construct outgoing
+payloads entirely from user templates. SendGrid is deliberately excluded
+because its loader copies the recipient field from the raw record. Slack,
+Discord, and Teams must receive an explicit `message_template`; their default
+template sends the raw row.
+
+For an allowed destination, successful rows carry `row.ai` and
+`row.ai_failed: false`; degraded rows carry every declared top-level
+`output_schema` property under `row.ai` as `null`, plus `row.ai_failed: true`.
+The shape is unconditional, so template-reference detection and a per-field
+allowlist are unnecessary. DLQ persistence removes both synthetic keys before
+replay, preventing a degraded row's internal shape from being delivered into a
+different destination. The additive `ai_rows_delivered_without_ai` result/CLI
+counter is credited only when the destination accepts the row, and a later
+destination failure remains an ordinary row failure. Degraded rows are never
+placed in the `skip_unchanged` cache. For incremental syncs, a row accepted
+without AI is delivered and is not retried by the watermark merely because
+generation failed.
+
+This amendment deliberately does not widen the frozen source, destination,
+state, or AI Protocols. The engine continues to route all persistence and
+logging through its existing boundaries. The destination-type check is a pure
+configuration/payload-shape rule, and every non-template destination is
+rejected at configuration time.
+
 Per-row free text is already supported by the structured-output contract. A
 sync can place categorical and explanatory fields together under `row.ai`:
 
@@ -1255,11 +1296,14 @@ outcome of a sync. The current tracer already falls back to no-op when the
 extra/configuration is unavailable and catches exporter initialization and
 shutdown errors; the AI code must preserve that property.
 
-The current drt exporter is OTLP/gRPC, while Langfuse's current ingestion
-documentation says gRPC is not supported. Therefore direct drt-to-Langfuse
-export is **not verified by this amendment** and should not be advertised as
-working: it needs an OTLP/HTTP exporter or an operator-managed collector
-bridge, which is a separate implementation choice. Langfuse documentation
+drt now supports opt-in OTLP/HTTP protobuf export alongside the unchanged
+OTLP/gRPC default. Langfuse's current ingestion documentation says gRPC is
+not supported, so direct drt-to-Langfuse export remains **not verified live by
+this amendment** and must not be advertised as a verified integration. Use the
+standard OTLP/HTTP signal endpoint and header variables, or the additive drt
+protocol setting, only after verifying the exact path and authentication for
+the operator's deployment. An operator-managed collector bridge remains a
+valid alternative. Langfuse documentation
 also shows different authentication examples across its endpoint and
 migration pages (Basic auth in the endpoint guide; Bearer plus project-id in
 the migration example), so the exact headers must be verified for the
@@ -1401,3 +1445,101 @@ promoting unverified backend mapping to a drt contract.
 8. **Should drt integrate with Langfuse prompt management now?**
    **Recommendation:** no. Keep repository-owned `prompt_file` local and
    content-hashed; treat remote prompt management as a separate ADR.
+
+## Amendment proposal (2026-12-31) — opt-in AI generation in `drt plan`
+
+- **Status:** Accepted (2026-12-31; smallest-first PR)
+- **Scope:** Realtime AI only. Batch mode (and narrative mode) remains excluded.
+
+### Proposal
+
+Add an explicit `drt plan --generate-ai` opt-in. Without that flag, `drt plan`,
+`drt run --dry-run` and `drt run --dry-run --diff` continue to make no model
+calls and incur no model spend. The opt-in must also request the existing exact
+replay payload (`--include-values` plus an age recipient); otherwise it refuses
+rather than generating output that cannot be replayed exactly. The command
+must preflight cache misses, `max_rows` and `max_input_tokens` before the first
+model call, with the same fail-closed token policy as realtime `drt run`.
+
+Generation uses the existing post-transform, post-`sync.mask` row and merges a
+validated result only under `row.ai`. The human-readable plan review (text or
+Markdown) includes bounded `row.ai` values for the generated changed rows so a
+reviewer can approve the actual output. `plan.json` remains value-free apart
+from payload metadata, hashes and ordinary review metadata; a published review
+render can therefore be sensitive and must be treated as such.
+
+The generated destination-facing rows, including `row.ai`, are serialized into
+the existing adjacent age-encrypted exact-replay sidecar. This reuses ADR 0014's
+actual guarantees: the plan seals the sidecar hash/row-count/byte-count, the
+payload is bounded by the existing 10,000-row and 10 MiB caps, plaintext is
+kept in memory by drt, and the apply side rejects symlinks and oversized or
+swapped files. Masking is not inferred from the sidecar: the planner must pass
+only post-mask rows, and prompts and ordinary logs, run results, alerts and
+DLQ records must not contain raw prompts or outputs.
+
+`drt apply --exact` is the only delivery path for such a plan. It decrypts the
+reviewed rows, treats their `row.ai` values as authoritative, re-diffs those
+rows against the current destination, and sends them through the normal
+destination path without reading the source, consulting the AI cache, or
+calling a model. Thus the approved generated outputs—not a regenerated answer—
+are delivered. A non-exact `drt apply` refuses a generated-AI plan; it must not
+replan and spend, or silently fall back to a new model call.
+
+`skip_unchanged` applies while planning: a valid identity/fingerprint cache hit
+reuses its validated `row.ai` result and is excluded from both spend guards;
+misses consume the guards and call the model. Both hits and newly generated
+outputs are captured in the payload so exact apply delivers the reviewed rows.
+Exact apply bypasses this cache interaction entirely.
+
+The review itself is bounded to 50 displayed outputs and 500 characters per
+displayed value. The sealed `ai.review.hidden` and `ai.review.shortened` counts
+are metadata only; no AI output value is placed in `plan.json`. Exact apply
+reports both counts without values and requires `--accept-partial-review` to
+continue when either count is non-zero. The flag is not accepted for ordinary
+apply or non-AI plans. MCP remains value-free and has no exact replay path, so
+`drt_apply` cannot use this acknowledgment to bypass the generated-AI refusal.
+
+Provider refusal, invalid/truncated/schema-invalid output, delivery-unknown
+failure, prompt failure, or a guard failure makes the plan unavailable. A
+partially successful generation must not produce an applicable partial plan or
+sidecar; any in-memory partial results are discarded, and no automatic retry is
+authorized. A provider call that may have been accepted remains subject to the
+existing delivery-unknown accounting, so a later operator retry may spend
+again.
+
+The existing exact-replay controls apply unchanged: `--max-age` bounds the
+payload (24h by default), the plan claim makes it single-use, and a successful
+exact apply—including a no-op—deletes the sidecar unless `--keep-payload` is
+used. A failed apply leaves the sidecar for diagnosis, but its claimed plan is
+not reusable; the operator must create a new plan.
+
+### Smallest first PR
+
+Limit the first PR to realtime planner opt-in, fake-provider coverage for
+pre-spend guards/cache hits/output validation, rendering `row.ai` in the
+review view, extending the existing payload schema, and exact-apply refusal or
+delivery tests. Do not add batch recovery, a new sidecar/state backend, a new
+provider, MCP exposure, or changes to frozen Protocols. No live API calls are
+needed in CI.
+### Amendment — per-row AI provenance metadata (#1572)
+
+`sync.metadata_columns` may opt into four additional destination column names:
+`ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at`. They are
+valid only when `sync.ai` is configured; a non-AI sync is rejected rather than
+silently writing null bookkeeping. The fields are independent and absent by
+default, so existing configurations and payloads are unchanged.
+
+For a successful generation, `ai_provider` is the configured provider,
+`ai_model` is the model reported by the response (or `null` when that provider
+does not report one), and `ai_generated_at` is a per-value UTC timestamp,
+distinct from the run-level `synced_at`. `ai_template_hash` is a SHA-256 over
+the prompt template or loaded prompt-file content, ordered static context block
+content, and `output_schema`; row content is deliberately excluded. The same
+provenance is carried through realtime and Anthropic Message Batch delivery.
+
+The AI cache entry is extended additively with these four nullable values.
+Missing fields in old sidecars decode as null and remain cache hits, so enabling
+provenance cannot cause a second billed request. Cache hits retain the original
+provenance rather than receiving the current run's timestamp. None of these
+metadata settings participate in the request or batch configuration fingerprint;
+changing them cannot strand or invalidate a paid request.

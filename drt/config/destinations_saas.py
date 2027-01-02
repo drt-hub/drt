@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from drt.config.base import (
     LITERAL_CREDENTIAL_KEY,
@@ -144,6 +144,56 @@ class SQSDestinationConfig(DescribableConfig):
 
     def _describe_detail(self) -> str:
         return self.queue_url_env
+
+
+class RedisDestinationConfig(DescribableConfig):
+    """Redis online cache destination.
+
+    One source row maps to one Redis key.  ``value_format: hash`` writes the
+    row fields with ``HSET``; ``value_format: json`` writes the complete row as
+    one JSON string with ``SET``.  Connection material is deliberately named by
+    environment variables rather than stored in project YAML.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["redis"]
+    url_env: str
+    key_template: str
+    value_format: Literal["hash", "json"] = Field(
+        default="json",
+        validation_alias=AliasChoices("value_format", "value_mode", "format"),
+    )
+    ttl_seconds: int | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ttl_seconds", "ttl"),
+        gt=0,
+    )
+    username_env: str | None = None
+    password_env: str | None = None
+    # Kept as an explicit field so ``cluster: true`` is rejected rather than
+    # silently ignored by Pydantic's default extra-field behaviour.
+    cluster: bool = False
+
+    @model_validator(mode="after")
+    def _check_redis_shape(self) -> RedisDestinationConfig:
+        if not self.url_env.strip():
+            raise ValueError("Redis destination url_env must be a non-empty environment variable.")
+        if not self.key_template.strip():
+            raise ValueError("Redis destination key_template must be non-empty.")
+        if self.cluster:
+            raise ValueError(
+                "Redis destination cluster mode is not supported; configure a standalone URL."
+            )
+        return self
+
+    def _describe_detail(self) -> str:
+        return "cache"
+
+    def rate_limit_key(self) -> str:
+        # The environment-variable name scopes the process-local limiter
+        # without resolving or deriving anything from the URL or credentials.
+        return f"redis:{self.url_env}"
 
 
 class SlackDestinationConfig(DescribableConfig):
@@ -396,8 +446,8 @@ class PipedriveDestinationConfig(DescribableConfig):
     api_token_env: str | None = "PIPEDRIVE_API_TOKEN"
     # Default is https://api.pipedrive.com/api/v2; override for a different host.
     base_url: str | None = None
-    object: Literal["person"] = "person"  # organization / deal come in follow-up PRs
-    match_field: Literal["email", "name", "phone"] = "email"
+    object: Literal["person", "organization", "deal"] = "person"
+    match_field: Literal["email", "name", "phone", "title"] = "email"
     # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
     retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
@@ -428,6 +478,20 @@ class PipedriveDestinationConfig(DescribableConfig):
     def _check_api_token(self) -> PipedriveDestinationConfig:
         if not self.api_token and not self.api_token_env:
             raise ValueError("api_token or api_token_env is required.")
+        allowed_match_fields = {
+            "person": {"email", "name", "phone"},
+            # Pipedrive's exact organization search supports name (among other broad
+            # search fields), but only name is a stable entity key exposed by this
+            # connector. Deals have the analogous title search key.
+            "organization": {"name"},
+            "deal": {"title"},
+        }
+        if self.match_field not in allowed_match_fields[self.object]:
+            supported = ", ".join(sorted(allowed_match_fields[self.object]))
+            raise ValueError(
+                f"match_field {self.match_field!r} is not supported for Pipedrive "
+                f"object {self.object!r}; use one of: {supported}."
+            )
         return self
 
 

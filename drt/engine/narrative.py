@@ -20,6 +20,7 @@ from drt.ai.contract import (
     AiRequest,
     NarrativeCapableAiClient,
 )
+from drt.ai.schema import provider_compatible_schema
 from drt.config.ai import AiNarrativeConfig
 from drt.config.models import SyncConfig
 from drt.templates.renderer import render_sandboxed_template_with_context
@@ -249,6 +250,23 @@ def serialized_ai_request_bytes(request: AiRequest) -> int:
     return len(serialized.encode("utf-8"))
 
 
+def _reserved_input_tokens(client: NarrativeCapableAiClient, request: AiRequest) -> int:
+    """Reserve a provider estimate, with a conservative serialized upper bound."""
+    try:
+        estimate = client.estimate_tokens(request)
+    except Exception:  # noqa: BLE001 - provider text must not escape this boundary
+        raise NarrativeEngineError(
+            "sync.ai.narrative could not obtain a safe provider input-token estimate; "
+            "no generation call was made."
+        ) from None
+    if not isinstance(estimate, int) or estimate < 0:
+        raise NarrativeEngineError(
+            "sync.ai.narrative received no safe provider input-token estimate; "
+            "no generation call was made."
+        )
+    return max(serialized_ai_request_bytes(request), estimate)
+
+
 def _narrative_prompt(config: AiNarrativeConfig) -> str:
     if config.prompt is not None:
         return config.prompt
@@ -304,7 +322,7 @@ def _request(
     rendered = client.render_narrative_request(ai_config, narrative, prompt)
     return replace(
         rendered,
-        output_schema=output_schema,
+        output_schema=provider_compatible_schema(rendered.provider, output_schema),
         max_output_tokens=narrative.max_output_tokens,
     )
 
@@ -409,7 +427,7 @@ def _make_chunk_request(
         index=index,
         rows=tuple(rows),
         request=request,
-        serialized_bytes=serialized_ai_request_bytes(request),
+        serialized_bytes=_reserved_input_tokens(client, request),
     )
 
 
@@ -454,8 +472,9 @@ def build_narrative_request_plan(
 ) -> NarrativeRequestPlan:
     """Build and reserve a bounded chunk/reduce plan without generating.
 
-    This function is intentionally not called by the sync lifecycle. It is a
-    pure seam for the later narrative lifecycle and for fake-client tests.
+    This function is pure with respect to the sync lifecycle: it reserves the
+    complete bounded request plan but does not generate or deliver anything.
+    The supported ``drt run`` path invokes it before generation.
     """
     narrative = sync_config.sync.ai.narrative if sync_config.sync.ai is not None else None
     if narrative is None or sync_config.sync.ai is None:
@@ -495,7 +514,7 @@ def build_narrative_request_plan(
         metrics=deterministic_metrics,
         chunks=final_chunks,
     )
-    final_serialized_bytes = serialized_ai_request_bytes(final_request)
+    final_serialized_bytes = _reserved_input_tokens(narrative_client, final_request)
     calls = len(chunks) + 1
     input_tokens = sum(chunk.serialized_bytes for chunk in chunks) + final_serialized_bytes
     output_tokens = calls * narrative.max_output_tokens
@@ -583,9 +602,9 @@ def execute_narrative_request_plan(
 ) -> NarrativeExecution:
     """Execute a pre-reserved plan and validate every provider response.
 
-    No retry, lifecycle, state, destination, or delivery behavior lives here.
-    The caller must explicitly invoke this seam; the normal narrative path
-    remains fail-closed until a later lifecycle slice wires it in.
+    No retry, state, destination, or delivery behavior lives here. The caller
+    invokes this seam only after normal destination finalization and handles
+    the explicit artifact delivery separately.
     """
     narrative = sync_config.sync.ai.narrative if sync_config.sync.ai is not None else None
     if narrative is None:
@@ -597,7 +616,15 @@ def execute_narrative_request_plan(
     chunk_outputs: list[dict[str, Any]] = []
     for chunk in plan.chunks:
         serialized_ai_request_bytes(chunk.request)
-        outcome = narrative_client.generate(chunk.request)
+        try:
+            outcome = narrative_client.generate(chunk.request)
+        except Exception as exc:  # noqa: BLE001 - do not expose provider text or replay
+            category = narrative_client.classify_error(
+                exc, request_sent=bool(getattr(exc, "request_sent", True))
+            )
+            raise NarrativeEngineError(
+                f"sync.ai.narrative chunk provider operation failed: {category}."
+            ) from None
         if outcome.usage is not None:
             narrative_client.report_usage(outcome.usage)
         chunk_outputs.append(_validate_outcome(outcome, NARRATIVE_CHUNK_OUTPUT_SCHEMA, "chunk"))
@@ -615,7 +642,15 @@ def execute_narrative_request_plan(
             f"{final_serialized_bytes} serialized request bytes exceeds "
             f"reserved_final_bytes={reserved_final_bytes}."
         )
-    outcome = narrative_client.generate(final_request)
+    try:
+        outcome = narrative_client.generate(final_request)
+    except Exception as exc:  # noqa: BLE001 - do not expose provider text or replay
+        category = narrative_client.classify_error(
+            exc, request_sent=bool(getattr(exc, "request_sent", True))
+        )
+        raise NarrativeEngineError(
+            f"sync.ai.narrative final provider operation failed: {category}."
+        ) from None
     if outcome.usage is not None:
         narrative_client.report_usage(outcome.usage)
     output = _validate_outcome(outcome, narrative.output_schema, "final")

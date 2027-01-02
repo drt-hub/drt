@@ -299,7 +299,7 @@ destination:                # required: see Destination Configs below
 sync:                       # optional: all fields have defaults
   mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports replace (truncate or plain-table swap) and destination-strategy mirror; DuckDB supports staged truncate replace and destination-strategy mirror
   replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate or plain-table swap; DuckDB accepts truncate only
-  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + DuckDB + SQL Server (destination.mode: merge) + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
+  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + ClickHouse (update_only only) + DuckDB + SQL Server (destination.mode: merge) + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); ClickHouse rejects create_only because ReplacingMergeTree merges are eventual and its insert path is not atomic; other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
   write_policy_overrides:  # optional: exact destination column/property name -> policy
     lifecycle_stage: overwrite
@@ -355,13 +355,28 @@ sync:                       # optional: all fields have defaults
   ai:                       # optional (#1406, ADR 0028): realtime or one-batch execution for `drt run`; MCP/serve require server-owner opt-in
     provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # `realtime` or `batch`; batch is Anthropic-only and `drt run` only
+    on_failure: error        # `error` (default) | `deliver_without_ai` (realtime template destinations only)
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
+    lookups:                              # optional: static read-only source queries, realtime only
+      - name: segment
+        query: "SELECT segment_id, tier FROM segments"  # exactly one SELECT/WITH; no row templating
+        match: {segment_id: segment_id}                 # prepared row field -> result column
+        columns: [tier]                                 # explicit result-column allowlist
+        use: context                                    # `context` is model-only; `output` stays in row.ai.tools
+        max_result_rows: 1000                           # default: 1000
+        on_missing: "null"                              # `null` (default) | `error`
+    # Lookups run once through the SQL source, then join in memory after mask.
+    # Queries must be one static read-only SELECT/WITH; no templating or row values.
+    # Realtime `drt run`/`drt run --dry-run` only; batch, plan, and non-SQL sources reject them.
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
     output_columns:                       # optional: output_schema property -> destination column
       segment: customer_segment           # only declared top-level properties; targets must be unique
     include_ai: true                      # optional, default true; also deliver the nested `ai` object
+    deliver_if:                            # optional exact match against one required top-level output property
+      path: segment
+      equals: qualified
     max_rows: 1000
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
@@ -380,7 +395,10 @@ sync:                       # optional: all fields have defaults
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
     # output_columns/include_ai are validated before extraction/model spend and apply to
     # realtime, cache-hit, batch, DLQ, and managed-table delivery paths.
-    narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
+    # deliver_if filters schema-valid fresh results and cache hits before destination delivery;
+    # on_failure: deliver_without_ai cannot be combined with deliver_if or output_columns.
+    narrative:                 # ADR 0032: bounded run-level artifact narrative
+      # Gemini and openai_compatible are not supported for narrative yet.
       input: prepared_rows     # only accepted input shape
       prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
       # prompt_file: prompts/weekly-narrative.md  # bounded, project-relative UTF-8 Jinja file
@@ -392,17 +410,34 @@ sync:                       # optional: all fields have defaults
       max_input_tokens: 100000
       max_output_tokens: 512
       max_total_output_tokens: 25600
-      skip_unchanged: false
+      skip_unchanged: false    # true is not supported yet
       key: weekly-summary       # required narrative product identity
-      on_error: skip            # skip | fail
+      on_error: skip            # only supported narrative policy; fail is not supported yet
       delivery:                 # optional explicit delivery
-        type: run_artifact      # only accepted target in PR 1
+        type: run_artifact      # only supported target in this slice
         path: narratives/{sync_name}/{sync_run_id}.json
-    # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+      # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+    group_by: [segment]        # B1: one bounded summary request per post-mask group
+    max_groups: 100
+    max_rows_per_group: 1000
+    max_group_input_bytes: 262144
+    max_total_output_tokens: 25600
+    on_error: skip            # only supported group-summary policy; fail is not supported yet
+    group_summary_delivery:
+      type: run_artifact
+      path: summaries/{sync_name}/{sync_run_id}.json
+    # Group summaries are realtime run/dry-run only; batch, plan/apply,
+    # compare/preview, lookups, narrative, and claude_code are not supported yet.
+    # Calls are one-shot; skipped summaries are not automatically retried.
+     # real `drt run` requires the explicit run_artifact delivery above; dry-run/plan never call a provider.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
     sync_name: _drt_sync_name  # the sync's own name — off by default even when the other two are set
+    ai_provider: _drt_ai_provider        # optional; configured provider, null for legacy cache provenance
+    ai_model: _drt_ai_model              # optional; provider-reported model, otherwise null
+    ai_template_hash: _drt_ai_template   # optional; prompt/context/schema hash, never row values
+    ai_generated_at: _drt_ai_generated   # optional; generation time; cache hits retain the original value
     # runs LAST of every transform (after mask) — column names here are already destination-facing (chosen
     # directly, not derived), and values are engine bookkeeping, not source data, so nothing to rename/mask.
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
@@ -482,6 +517,15 @@ tests:                      # optional: post-sync validation (DB destinations on
 For a realtime run, `SyncResult.ai_rows_skipped_unchanged` and the matching
 `run_results.json` field count cache hits; those rows still pass through the
 destination load with their cached `row.ai` values.
+
+`SyncResult.ai_rows_delivered_without_ai` and the matching
+`run_results.json` field count rows accepted by a supported template
+destination after a row-level realtime AI failure when
+`on_failure: deliver_without_ai` is enabled. `SyncResult.skipped_ai_filter`
+and `rows_skipped_ai_filter` count rows rejected by `deliver_if`; those rows
+never reach the destination, DLQ, or idempotency ledger. Cache read/write
+failures are non-fatal and add a bounded warning to the result, once per
+operation per run, while the run continues without cache support.
 
 `sync.backfill` executes sequential `[low, high)` cursor windows and resumes
 from the exclusive boundary checkpoint written after each fully consumed,
@@ -1646,8 +1690,8 @@ destination:
   type: pipedrive
   api_token_env: PIPEDRIVE_API_TOKEN     # default; or api_token (prefer the env var)
   base_url: https://api.pipedrive.com/api/v2   # optional, https only: this is the default
-  object: person                         # only person is supported for now
-  match_field: email                     # email | name | phone: column for the exact search
+  object: person                         # person | organization | deal
+  match_field: email                     # person: email | name | phone; organization: name; deal: title
   retry_creates: false                   # default; true allows duplicate-risk blind create replay
   retry:                                 # optional: overrides sync.retry as a whole
     max_attempts: 3
@@ -1661,18 +1705,40 @@ sync:
     customer_tier: 9d5bd2d0f3a3c5ee1b2c3d4e5f60718293a4b5c6   # Pipedrive custom-field key
 ```
 
-Each row is looked up with an exact search on `match_field`; one match is updated
+Each row is looked up with an exact search on `match_field`; persons use `email`,
+`name`, or `phone`, organizations use `name`, and deals use `title`. One match is updated
 (`PATCH`), no match is created (`POST`), and more than one match is a RowError with
-nothing written. `name`, `owner_id`, `org_id`, `visible_to` and `label_ids` pass
-through, `email`/`phone` become `emails`/`phones` lists (sent only when a person is created), and every other column goes to
-`custom_fields`, so `field_mappings` must rename it to Pipedrive's 40-character key (an
-unknown key is rejected by Pipedrive and becomes a per-row error). The token is sent in
+nothing written. `name`, `title`, `owner_id`, `org_id`, `visible_to` and `label_ids` pass
+through where supported, `email`/`phone` become person contact lists (sent only when a person is created), and every other column goes to
+`custom_fields`, so `field_mappings` must rename it to the relevant 40-character key (an
+unknown key is rejected by the destination and becomes a per-row error). The token is sent in
 the `x-api-token` header. If a create response is lost or returns 5xx, drt re-searches by
 the exact `match_field`: one result is success, multiple results are a RowError, and no
 result fails delivery-unknown because the search index may lag. `retry_creates: true`
 allows a blind replay after a miss and can create a duplicate; 429 and pre-send connection
 failures remain retryable without it. Each row costs about 25 API tokens (search 20 + write 5). See
 [Pipedrive connector docs](../connectors/pipedrive.md).
+
+### `type: redis`
+
+Requires `pip install 'drt-core[redis]'`. Redis is a standalone, upsert-only
+destination: `full`, `incremental`, and `upsert` are supported; `replace`,
+`mirror`, deletes, and cluster mode are rejected.
+
+```yaml
+destination:
+  type: redis
+  url_env: REDIS_URL
+  key_template: "profile:{{ row.customer_id }}"
+  value_format: json                    # `json` (default) | `hash`
+  ttl_seconds: 3600                     # optional positive integer
+  username_env: REDIS_USERNAME           # optional
+  password_env: REDIS_PASSWORD           # optional
+```
+
+`url_env` must resolve to a `redis://` or `rediss://` URL. `json` stores the
+whole row with `SET`; `hash` writes row fields with `HSET`. A missing or null
+rendered key is a row error, and Redis never deletes keys as part of a sync.
 
 ### `type: sqs`
 

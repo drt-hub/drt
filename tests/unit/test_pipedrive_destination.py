@@ -22,7 +22,7 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations.base import MatchPolicyCapable
-from drt.destinations.pipedrive import PipedriveDestination
+from drt.destinations.pipedrive import PipedriveDestination, _build_non_person_payload
 from tests.http_fault_injection import (
     BlindCreateFaultHarness,
     FaultMode,
@@ -415,6 +415,154 @@ def test_repeated_match_value_in_one_batch_is_searched_only_once(
 
 
 @pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_delivery_unknown_key_blocks_a_later_duplicate_without_researching(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        if request.method == "POST":
+            raise httpx.ReadError("response dropped after remote commit", request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(on_error="skip"),
+    )
+
+    assert (result.success, result.failed) == (0, 2)
+    assert "unknown delivery" in result.row_errors[1].error_message
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_reconciliation_failure_latches_key_without_a_second_post(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    searches = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        requests.append(request)
+        if request.method == "GET":
+            searches += 1
+            if searches == 1:
+                return httpx.Response(200, json=_search_result(), request=request)
+            raise httpx.ReadError("reconciliation GET failed", request=request)
+        if request.method == "POST":
+            raise httpx.ReadError("response dropped after remote commit", request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (0, 2)
+    assert "delivery is unknown" in result.row_errors[0].error_message
+    assert "unknown delivery" in result.row_errors[1].error_message
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path"),
+    [
+        ("person", "email", {"name": "Ada", "email": "ada@example.com"}, "persons"),
+        ("organization", "name", {"name": "Acme"}, "organizations"),
+        ("deal", "title", {"title": "Renewal"}, "deals"),
+    ],
+)
+def test_non_retryable_create_4xx_clears_key_for_a_later_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    creates = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal creates
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        if request.method == "POST":
+            creates += 1
+            if creates == 1:
+                return httpx.Response(400, json={"error": "invalid field"}, request=request)
+            return httpx.Response(201, json={"success": True, "data": {"id": 7}}, request=request)
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record, record.copy()],
+        _config(
+            base_url="https://fault.test/api/v2",
+            object=object_type,
+            match_field=match_field,
+        ),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].http_status == 400
+    assert creates == 2
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+        ("GET", f"/api/v2/{path}/search"),
+        ("POST", f"/api/v2/{path}"),
+    ]
+
+
+@pytest.mark.parametrize(
     ("on_error", "expected_failed", "expected_calls"),
     [("skip", 2, 6), ("fail", 1, 3)],
 )
@@ -636,7 +784,7 @@ def test_create_response_without_an_id_blocks_a_repeat_row(
     result = PipedriveDestination().load(records, _config(), _options())
 
     assert (result.success, result.failed) == (1, 1)
-    assert "had no id" in result.row_errors[0].error_message
+    assert "unknown delivery" in result.row_errors[0].error_message
     assert _calls(httpserver) == [("GET", _SEARCH), ("POST", _PERSONS)]  # no duplicate create
 
 
@@ -834,6 +982,65 @@ def test_known_people_are_scoped_by_match_field(
     ]
 
 
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path", "record"),
+    [
+        (
+            "person",
+            "email",
+            "persons",
+            {
+                "name": "Ada",
+                "email": " ada@example.com ",
+            },
+        ),
+        (
+            "organization",
+            "name",
+            "organizations",
+            {"name": " Acme Inc ", "website": "https://acme.example"},
+        ),
+        (
+            "deal",
+            "title",
+            "deals",
+            {"title": " Renewal 2027 ", "status": "open"},
+        ),
+    ],
+)
+def test_known_ids_are_scoped_by_resolved_token(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+    record: dict[str, Any],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    destination = PipedriveDestination()
+    base_url = "https://fault.test/api/v2"
+    config = _config(base_url=base_url, object=object_type, match_field=match_field)
+    destination.load([record], config, _options())
+    destination.load(
+        [record], config.model_copy(update={"api_token": "different-account-token"}), _options()
+    )
+
+    assert [request.method for request in requests] == ["GET", "POST", "GET", "POST"]
+    assert [request.url.path for request in requests] == [
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+    ]
+
+
 class _CountingLimiter:
     def __init__(self) -> None:
         self.acquired = 0
@@ -910,3 +1117,429 @@ def test_every_retry_attempt_spends_a_limiter_slot(
     assert result.success == 1
     assert attempts["n"] == 2
     assert seen["search"].acquired == 2  # the failed attempt and the retry
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "term", "path"),
+    [
+        ("organization", "name", "Acme Inc", "organizations"),
+        ("deal", "title", "Renewal 2027", "deals"),
+    ],
+)
+def test_organizations_and_deals_search_then_create_with_documented_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    term: str,
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        assert request.method == "POST"
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    record: dict[str, Any]
+    if object_type == "organization":
+        record = {
+            "name": term,
+            "owner_id": 3,
+            "website": "https://acme.example",
+            "custom_hash": "gold",
+        }
+    else:
+        record = {
+            "title": term,
+            "org_id": 8,
+            "stage_id": 4,
+            "value": 1200,
+            "currency": "USD",
+            "custom_hash": "gold",
+        }
+    config = _config(
+        base_url="https://fault.test/api/v2", object=object_type, match_field=match_field
+    )
+
+    result = PipedriveDestination().load([record], config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert [request.url.path for request in requests] == [
+        f"/api/v2/{path}/search",
+        f"/api/v2/{path}",
+    ]
+    assert requests[0].url.params["fields"] == match_field
+    assert requests[0].url.params["exact_match"] == "true"
+    payload = json.loads(requests[1].content)
+    assert payload[match_field] == term
+    assert payload["custom_fields"] == {"custom_hash": "gold"}
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path", "raw", "expected"),
+    [
+        (
+            "organization",
+            "name",
+            "organizations",
+            [{"value": " Acme Inc ", "primary": True}],
+            "Acme Inc",
+        ),
+        (
+            "organization",
+            "name",
+            "organizations",
+            {"value": " Acme Inc ", "primary": True},
+            "Acme Inc",
+        ),
+        ("deal", "title", "deals", [{"value": " Renewal 2027 ", "primary": True}], "Renewal 2027"),
+        ("deal", "title", "deals", {"value": " Renewal 2027 ", "primary": True}, "Renewal 2027"),
+    ],
+)
+def test_non_person_create_payload_uses_normalized_match_value(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+    raw: Any,
+    expected: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(201, json={"success": True, "data": {"id": 17}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{match_field: raw}],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert requests[0].url.params["term"] == expected
+    assert json.loads(requests[1].content)[match_field] == expected
+
+
+def test_deal_update_is_addressed_and_does_not_send_the_match_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(42), request=request)
+        return httpx.Response(200, json={"success": True, "data": {"id": 42}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{"title": "Renewal 2027", "status": "won", "value": 900}],
+        _config(base_url="https://fault.test/api/v2", object="deal", match_field="title"),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert requests[1].method == "PATCH"
+    assert requests[1].url.path == "/api/v2/deals/42"
+    assert json.loads(requests[1].content) == {"status": "won", "value": 900}
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "path", "expected_update"),
+    [
+        (
+            "organization",
+            "name",
+            {"name": "Secret Organization", "website": "https://example.test"},
+            "organizations",
+            {"website": "https://example.test"},
+        ),
+        (
+            "deal",
+            "title",
+            {"title": "Secret Deal", "status": "won", "value": 900},
+            "deals",
+            {"status": "won", "value": 900},
+        ),
+    ],
+)
+def test_non_person_ambiguous_create_reconciles_without_a_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    path: str,
+    expected_update: dict[str, Any],
+) -> None:
+    searches = 0
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        requests.append(request)
+        if request.method == "GET":
+            searches += 1
+            return httpx.Response(
+                200,
+                json=_search_result() if searches == 1 else _search_result(22),
+                request=request,
+            )
+        if request.method == "POST":
+            return httpx.Response(503, json={"error": "temporary"}, request=request)
+        return httpx.Response(200, json={"success": True, "data": {"id": 22}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (1, 0)
+    assert [request.method for request in requests] == ["GET", "POST", "GET", "PATCH"]
+    assert requests[-1].url.path == f"/api/v2/{path}/22"
+    assert json.loads(requests[-1].content) == expected_update
+    assert result.row_errors == []
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "label"),
+    [
+        ("organization", "name", {"name": "Stale Organization"}, "organization"),
+        ("deal", "title", {"title": "Stale Deal"}, "deal"),
+    ],
+)
+def test_non_person_create_failure_is_reported_after_reconciliation_miss(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    label: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(503, json={"error": "temporary"}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert result.row_errors[0].http_status == 503
+    assert f"no {label}" in result.row_errors[0].error_message
+    assert [request.method for request in requests] == ["GET", "POST", "GET"]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record", "label"),
+    [
+        ("organization", "name", {"name": "Duplicate Organization"}, "organization"),
+        ("deal", "title", {"title": "Duplicate Deal"}, "deal"),
+    ],
+)
+def test_non_person_ambiguous_reconciliation_fails_without_a_second_create(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+    label: str,
+) -> None:
+    requests: list[httpx.Request] = []
+    searches = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        requests.append(request)
+        if request.method == "GET":
+            searches += 1
+            ids = () if searches == 1 else (22, 23)
+            return httpx.Response(200, json=_search_result(*ids), request=request)
+        return httpx.Response(503, json={"error": "temporary"}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [record],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(retry=RetryConfig(max_attempts=1, initial_backoff=0.0)),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert f"multiple {label}s" in result.row_errors[0].error_message
+    assert [request.method for request in requests] == ["GET", "POST", "GET"]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "record"),
+    [
+        ("organization", "name", {"website": "https://example.test"}),
+        ("deal", "title", {"status": "won"}),
+    ],
+)
+def test_non_person_missing_match_value_is_a_row_error(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    record: dict[str, Any],
+) -> None:
+    requests: list[httpx.Request] = []
+    install_mock_transport(
+        monkeypatch,
+        lambda request: requests.append(request) or httpx.Response(500, request=request),
+    )
+
+    result = PipedriveDestination().load(
+        [record],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert f"match_field '{match_field}'" in result.row_errors[0].error_message
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "policy", "ids"),
+    [
+        ("organization", "name", "update_only", ()),
+        ("deal", "title", "update_only", ()),
+        ("organization", "name", "create_only", (22,)),
+        ("deal", "title", "create_only", (22,)),
+    ],
+)
+def test_non_person_match_policy_skips_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    policy: str,
+    ids: tuple[int, ...],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        return httpx.Response(200, json=_search_result(*ids), request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{match_field: "Policy row"}],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(policy),
+    )
+
+    assert (result.success, result.skipped, result.skipped_no_match, result.failed) == (0, 1, 1, 0)
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path"),
+    [
+        ("organization", "name", "organizations"),
+        ("deal", "title", "deals"),
+    ],
+)
+def test_non_person_ambiguous_existing_match_fails_before_writing(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_search_result(22, 23), request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{match_field: "Ambiguous row"}],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "Refusing to guess" in result.row_errors[0].error_message
+    assert requests[0].url.path == f"/api/v2/{path}/search"
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field", "path"),
+    [
+        ("organization", "name", "organizations"),
+        ("deal", "title", "deals"),
+    ],
+)
+def test_non_person_update_with_only_match_field_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+    match_field: str,
+    path: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_search_result(22), request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = PipedriveDestination().load(
+        [{match_field: "No changes"}],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.skipped, result.failed) == (0, 1, 0)
+    assert requests[0].url.path == f"/api/v2/{path}/search"
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("object_type", "match_field"),
+    [("organization", "name"), ("deal", "title")],
+)
+def test_non_person_missing_create_id_blocks_a_repeat_row(
+    monkeypatch: pytest.MonkeyPatch, object_type: str, match_field: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=_search_result(), request=request)
+        return httpx.Response(201, json={"success": True, "data": {}}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    record = {match_field: "No response id"}
+    result = PipedriveDestination().load(
+        [record, record],
+        _config(base_url="https://fault.test/api/v2", object=object_type, match_field=match_field),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (1, 1)
+    assert "unknown delivery" in result.row_errors[0].error_message
+    assert [request.method for request in requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(("object_type", "required"), [("organization", "name"), ("deal", "title")])
+def test_non_person_create_payload_validates_required_entity_field(
+    object_type: str, required: str
+) -> None:
+    with pytest.raises(ValueError, match=f"{required!r}.*required"):
+        _build_non_person_payload({}, object_type, creating=True)

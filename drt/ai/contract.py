@@ -160,11 +160,12 @@ class BatchCapableAiClient(AiClient, Protocol):
 
 @runtime_checkable
 class NarrativeCapableAiClient(AiClient, Protocol):
-    """Optional capability for the future run-level narrative lifecycle.
+    """Optional capability for the run-level narrative lifecycle.
 
     The seam is additive to the frozen ``AiClient`` contract. No current
-    provider advertises it and narrative execution remains fail-closed until
-    the snapshot, reduction, delivery and replay lifecycle is implemented.
+    provider advertises it. The current lifecycle uses this additive seam for
+    the explicit run-artifact target; other narrative delivery targets remain
+    fail-closed.
     """
 
     def render_narrative_request(
@@ -220,6 +221,7 @@ def ensure_ai_execution_allowed(
     dry_run: bool,
     entrypoint: str = "library",
     execution_enabled: bool = False,
+    allow_plan_generation: bool = False,
 ) -> None:
     """Allow only the implemented realtime ``drt run`` execution path.
 
@@ -237,10 +239,26 @@ def ensure_ai_execution_allowed(
     if ai.narrative is not None:
         if dry_run:
             return
-        raise ValueError(
-            "sync.ai.narrative execution is not implemented yet; no source extraction or "
-            "provider call was made."
-        )
+        if getattr(ai.narrative, "delivery", None) is None:
+            raise ValueError(
+                "sync.ai.narrative execution is not implemented yet without an explicit "
+                "run_artifact delivery; destination-row and Slack delivery are not supported yet."
+            )
+        # Same opt-in as row-level AI: library, retry, build, test, plan/apply and
+        # servers without the owner's setting fail before extraction.
+        if entrypoint != "run" or not execution_enabled:
+            raise ValueError(
+                "sync.ai.narrative is not executed by this entry point; use `drt run`, or "
+                "enable AI execution on the server."
+            )
+        return
+    if entrypoint == "plan" and allow_plan_generation:
+        if ai.mode != "realtime":
+            raise ValueError(
+                "drt plan --generate-ai supports only sync.ai mode: realtime; "
+                "batch and narrative plans remain unavailable."
+            )
+        return
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
             "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."

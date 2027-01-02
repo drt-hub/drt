@@ -6,7 +6,7 @@ the three ``destinations_*`` modules and consumed by :class:`SyncConfig`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from difflib import get_close_matches
 from typing import Annotated, Any, Literal, get_args
 
@@ -56,6 +56,7 @@ from drt.config.destinations_saas import (
     MixpanelDestinationConfig,
     NotionDestinationConfig,
     PipedriveDestinationConfig,
+    RedisDestinationConfig,
     RestApiDestinationConfig,
     SalesforceBulkDestinationConfig,
     SendGridDestinationConfig,
@@ -517,6 +518,9 @@ class MetadataColumnsConfig(BaseModel):
     - ``sync_name`` — the sync's own name, off by default; useful once
       multiple syncs write into a shared table and rows need to name their
       owner.
+    - ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /
+      ``ai_generated_at`` — per-row provenance for ``sync.ai`` output. These
+      are null for legacy cache entries whose sidecar predates provenance.
 
     Requires the target column to already exist on the destination — this
     is dict enrichment, not DDL. A destination without that column fails the
@@ -526,6 +530,10 @@ class MetadataColumnsConfig(BaseModel):
     synced_at: str | None = None
     run_id: str | None = None
     sync_name: str | None = None
+    ai_provider: str | None = None
+    ai_model: str | None = None
+    ai_template_hash: str | None = None
+    ai_generated_at: str | None = None
 
     @model_validator(mode="after")
     def _check_no_blank_or_duplicate_targets(self) -> MetadataColumnsConfig:
@@ -535,6 +543,10 @@ class MetadataColumnsConfig(BaseModel):
                 ("synced_at", self.synced_at),
                 ("run_id", self.run_id),
                 ("sync_name", self.sync_name),
+                ("ai_provider", self.ai_provider),
+                ("ai_model", self.ai_model),
+                ("ai_template_hash", self.ai_template_hash),
+                ("ai_generated_at", self.ai_generated_at),
             )
             if v is not None
         ]
@@ -706,6 +718,13 @@ class SyncOptions(BaseModel):
     # snapshot (including metadata_columns) in memory so it can be encrypted
     # directly into an exact-replay sidecar (#1221).
     _capture_plan_payload: bool = PrivateAttr(default=False)
+    # Planner-only exact-payload preflight controls. The CLI supplies these
+    # through private attributes so the frozen engine call surface stays put.
+    _plan_payload_max_rows: int | None = PrivateAttr(default=None)
+    _plan_payload_max_bytes: int | None = PrivateAttr(default=None)
+    _plan_payload_serializer: Callable[[list[dict[str, Any]]], bytes] | None = PrivateAttr(
+        default=None
+    )
     # Managed destination table preview/execution state (#760). These are
     # per-run signals shared with the diff/plan path without widening the
     # frozen Destination Protocol.
@@ -716,6 +735,10 @@ class SyncOptions(BaseModel):
     _executed_ddl: list[str] = PrivateAttr(default_factory=list)
     _source_column_types: dict[str, str] = PrivateAttr(default_factory=dict)
     _source_column_metadata_loaded: bool = PrivateAttr(default=False)
+    # Outcome-aware destinations use these per-run signals to distinguish an
+    # incomplete run from a commit whose delivery outcome may be ambiguous.
+    _outcome_aware_commit_attempted: bool = PrivateAttr(default=False)
+    _outcome_aware_commit_succeeded: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod
@@ -805,6 +828,37 @@ class SyncOptions(BaseModel):
                 validate_template_syntax(template)
             except ValueError as e:
                 raise ValueError(f"computed_fields['{name}']: {e}") from e
+        return self
+
+    @model_validator(mode="after")
+    def _check_ai_lookup_mask_conflicts(self) -> SyncOptions:
+        """Reject masked fields used to construct an AI lookup key.
+
+        AI lookup joins happen after ``sync.mask`` has transformed the source
+        row, while lookup result keys are indexed before result values are
+        masked. Transforming either side of a match would therefore make the
+        join semantics depend on an implicit key transformation. Require an
+        unmasked row field and result column instead.
+        """
+        if not self.mask or self.ai is None or not self.ai.lookups:
+            return self
+
+        masked_fields = set(self.mask)
+        conflicts: list[str] = []
+        for lookup in self.ai.lookups:
+            row_fields = sorted(set(lookup.match) & masked_fields)
+            result_columns = sorted(set(lookup.match.values()) & masked_fields)
+            if row_fields:
+                conflicts.append(f"{lookup.name} row field(s) {row_fields!r}")
+            if result_columns:
+                conflicts.append(f"{lookup.name} result column(s) {result_columns!r}")
+        if conflicts:
+            raise ValueError(
+                "sync.ai.lookups cannot use sync.mask fields in match mappings: "
+                + "; ".join(conflicts)
+                + ". Remove the mask or change the lookup match; key transformation is not "
+                "supported."
+            )
         return self
 
     @model_validator(mode="after")
@@ -906,6 +960,64 @@ class SyncOptions(BaseModel):
                 "path (mode: full / upsert / incremental)."
             )
         return self
+
+
+def ensure_ai_review_write_policy(sync_options: Any) -> None:
+    """Refuse reviewed AI output when the destination may keep its old value."""
+    ai_config = getattr(sync_options, "ai", None)
+    output_columns = set(getattr(ai_config, "output_columns", {}).values())
+    if ai_config is None or getattr(ai_config, "include_ai", True):
+        output_columns.add("ai")
+    non_overwriting = sync_options.fill_empty_columns(output_columns, case_insensitive=True)
+    if not non_overwriting:
+        return
+    if non_overwriting == {"ai"}:
+        columns = "the ai column"
+    else:
+        columns = "these AI output columns: " + ", ".join(sorted(non_overwriting))
+    raise ValueError(
+        "sync.ai reviewed output requires plain overwrite for "
+        f"{columns}; "
+        "sync.write_policy or sync.write_policy_overrides would allow the destination "
+        "to keep an existing value. Remove fill_empty before using --generate-ai or "
+        "apply --exact."
+    )
+
+
+def ensure_ai_exact_replay_policy(sync_options: Any) -> None:
+    """Reject AI settings that exact replay cannot reproduce faithfully.
+
+    Exact replay disables the AI step and reuses the sealed destination-facing
+    rows. Row-degraded delivery and engine-generated AI provenance would either
+    require making a new policy decision or overwrite a reviewed value during
+    replay, so both are refused before planning or delivery work begins.
+    """
+    ai_config = getattr(sync_options, "ai", None)
+    if ai_config is None:
+        return
+    if getattr(ai_config, "on_failure", "error") == "deliver_without_ai":
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai cannot be used with reviewed AI "
+            "output and apply --exact; exact replay cannot reproduce degraded-row policy."
+        )
+    metadata_columns = getattr(sync_options, "metadata_columns", None)
+    provenance_fields = [
+        name
+        for name in (
+            "ai_provider",
+            "ai_model",
+            "ai_template_hash",
+            "ai_generated_at",
+        )
+        if getattr(metadata_columns, name, None) is not None
+    ]
+    if provenance_fields:
+        raise ValueError(
+            "sync.metadata_columns cannot use AI provenance fields with reviewed AI "
+            "output and apply --exact ("
+            + ", ".join(provenance_fields)
+            + "); exact replay cannot reproduce engine-generated provenance values."
+        )
 
 
 class RowCountTest(BaseModel):
@@ -1243,6 +1355,7 @@ DestinationConfig = Annotated[
     | Annotated[DatabricksDestinationConfig, Tag("databricks")]
     | Annotated[DuckDBDestinationConfig, Tag("duckdb")]
     | Annotated[ElasticsearchDestinationConfig, Tag("elasticsearch")]
+    | Annotated[RedisDestinationConfig, Tag("redis")]
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
     | Annotated[KlaviyoDestinationConfig, Tag("klaviyo")]
@@ -1270,6 +1383,55 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
     {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
+
+# ``load()`` for these destinations builds the outgoing payload entirely from
+# user-authored templates. SendGrid is intentionally excluded: it copies the
+# configured recipient field directly from each raw record.
+_AI_DEGRADED_TEMPLATE_DESTINATIONS = frozenset(
+    {"slack", "discord", "teams", "email_smtp", "twilio"}
+)
+_AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS = frozenset({"slack", "discord", "teams"})
+
+
+def validate_ai_compatibility(
+    ai: AiConfig | None, sync_mode: str, destination: DestinationConfig
+) -> None:
+    """Validate the destination/write shape required by AI enrichment."""
+    if ai is None:
+        return
+    if sync_mode in ("replace", "mirror"):
+        raise ValueError(
+            f"sync.ai cannot be combined with sync.mode: {sync_mode}; "
+            "replace/mirror can change the destination before an AI row failure "
+            "can be detected."
+        )
+    if sync_mode == "incremental" and getattr(destination, "mode", None) == "insert":
+        raise ValueError(
+            "sync.ai cannot be combined with mode: incremental and destination.mode: "
+            "insert; append-only AI replay is not idempotent. Use destination.mode: "
+            "merge with destination.upsert_key."
+        )
+
+
+def validate_ai_degraded_destination(ai: AiConfig | None, destination: DestinationConfig) -> None:
+    """Require template-only destinations for ``deliver_without_ai``."""
+    if ai is None or ai.on_failure != "deliver_without_ai":
+        return
+    destination_type = destination.type
+    if destination_type not in _AI_DEGRADED_TEMPLATE_DESTINATIONS:
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai is supported only for destination "
+            "types whose outgoing payload is entirely produced by user templates; "
+            f"destination type {destination_type!r} is not supported."
+        )
+    if (
+        destination_type in _AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS
+        and "message_template" not in destination.model_fields_set
+    ):
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai requires an explicit "
+            f"destination.message_template for destination type {destination_type!r}."
+        )
 
 
 class SyncMetaConfig(BaseModel):
@@ -1378,28 +1540,56 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_post_load_cardinality(self) -> SyncConfig:
+        """Keep DuckDB's interruptible post_load phase to one statement."""
+        hooks = self.sync.hooks
+        if self.destination.type == "duckdb" and hooks is not None and hooks.post_load:
+            if len(hooks.post_load) != 1:
+                raise ValueError("DuckDB post_load requires exactly one hook item.")
+        return self
+
+    @model_validator(mode="after")
     def _check_ai_namespace_and_identity(self) -> SyncConfig:
         """Reserve the nested ``row.ai`` output namespace before extraction."""
         ai = self.sync.ai
         if ai is None:
+            metadata_columns = self.sync.metadata_columns
+            if metadata_columns is not None and any(
+                getattr(metadata_columns, name) is not None
+                for name in (
+                    "ai_provider",
+                    "ai_model",
+                    "ai_template_hash",
+                    "ai_generated_at",
+                )
+            ):
+                raise ValueError(
+                    "sync.metadata_columns ai_* fields require sync.ai; "
+                    "configure sync.ai or remove the AI provenance columns."
+                )
             return self
         if ai.mode == "batch" and self.sync.hooks is not None:
             raise ValueError(
                 "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
                 "before extraction or provider calls."
             )
-        if self.sync.mode in ("replace", "mirror"):
+        if ai.on_failure == "deliver_without_ai" and ai.mode != "realtime":
             raise ValueError(
-                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
-                "replace/mirror can change the destination before an AI row failure "
-                "can be detected."
+                "sync.ai.on_failure: deliver_without_ai is supported only with "
+                "sync.ai.mode: realtime."
             )
-        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
+        if ai.on_failure == "deliver_without_ai" and ai.narrative is not None:
             raise ValueError(
-                "sync.ai cannot be combined with mode: incremental and destination.mode: "
-                "insert; append-only AI replay is not idempotent. Use destination.mode: "
-                "merge with destination.upsert_key."
+                "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
             )
+        if ai.on_failure == "deliver_without_ai" and ai.provider == "claude_code":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for provider "
+                "'claude_code'; Claude Code process, login, and workspace failures cannot "
+                "be distinguished safely from row-level delivery failures."
+            )
+        validate_ai_degraded_destination(ai, self.destination)
+        validate_ai_compatibility(ai, self.sync.mode, self.destination)
         if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
             raise ValueError(
                 "sync.ai mode: batch cannot be combined with append-only "
@@ -1460,11 +1650,25 @@ class SyncConfig(BaseModel):
                     metadata_columns.synced_at,
                     metadata_columns.run_id,
                     metadata_columns.sync_name,
+                    metadata_columns.ai_provider,
+                    metadata_columns.ai_model,
+                    metadata_columns.ai_template_hash,
+                    metadata_columns.ai_generated_at,
                 )
                 if value is not None
             )
-        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
-        if reserved_names or ai.key == "ai":
+        reserved_names = {
+            name
+            for name in declared_names
+            if name == "ai"
+            or name.startswith("ai.")
+            or (ai.on_failure == "deliver_without_ai" and name == "ai_failed")
+        }
+        if (
+            reserved_names
+            or ai.key == "ai"
+            or (ai.on_failure == "deliver_without_ai" and ai.key == "ai_failed")
+        ):
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
@@ -1562,6 +1766,17 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_redis_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, RedisDestinationConfig):
+            return self
+        if self.sync.mode in {"replace", "mirror"} or self.sync.mirror is not None:
+            raise ValueError(
+                "Redis destination supports upsert writes only; sync.mode replace/mirror "
+                "and sync.mirror are not supported."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_duckdb_match_policy(self) -> SyncConfig:
         return self._validate_duckdb_shape()
 
@@ -1649,18 +1864,31 @@ class SyncConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_redshift_supported_shape(self) -> SyncConfig:
-        """Admit only the append-only Redshift slice before extraction."""
+        """Admit only the verified Redshift write shapes before extraction."""
         if not isinstance(self.destination, RedshiftDestinationConfig):
             return self
-        if self.destination.mode != "insert":
-            raise ValueError(
-                "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
-                "only destination.mode: insert."
-            )
-        if self.sync.mode not in {"full", "incremental"}:
+        if self.sync.mode not in {"full", "incremental", "upsert"}:
             raise ValueError(
                 f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
-                "PR slice 2 appends rows and supports only full and incremental syncs."
+                "Redshift supports only full, incremental, and upsert writes; replace and "
+                "mirror remain refused."
+            )
+        if self.sync.mirror is not None:
+            raise ValueError("Redshift sync.mirror is not supported; mirror writes remain refused.")
+        if self.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "Redshift sync.incremental_strategy: diff is not supported; target read-back "
+                "and snapshot state remain unavailable."
+            )
+        if self.sync.match_policy != "upsert":
+            raise ValueError(
+                "Redshift sync.match_policy supports only 'upsert'; create_only and "
+                "update_only require target read-back."
+            )
+        if self.sync.uses_fill_empty:
+            raise ValueError(
+                "Redshift sync.write_policy: fill_empty is not supported; it requires "
+                "target read-back or a Redshift-specific merge expression."
             )
         if self.sync.backfill is not None:
             raise ValueError(
@@ -1690,6 +1918,27 @@ class SyncConfig(BaseModel):
                 "ClickHouse managed destination tables (manage_table, on_schema_change, or "
                 "version_column) are not supported with sync.mode: "
                 f"{self.sync.mode}; use an append/upsert mode or manage the table separately."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_clickhouse_match_policy(self) -> SyncConfig:
+        """Reject ClickHouse policies whose insert semantics cannot be safe."""
+        if not isinstance(self.destination, ClickHouseDestinationConfig):
+            return self
+        policy = self.sync.match_policy
+        if policy == "upsert":
+            return self
+        if not self.destination.upsert_key:
+            raise ValueError(
+                f"ClickHouse sync.match_policy: {policy} requires destination.upsert_key."
+            )
+        if policy == "create_only":
+            raise ValueError(
+                "ClickHouse sync.match_policy: create_only is not supported: ClickHouse has "
+                "no atomic keyed insert/uniqueness primitive, and ReplacingMergeTree resolves "
+                "duplicate keys only during eventual merges; an existing logical row could "
+                "therefore be replaced."
             )
         return self
 

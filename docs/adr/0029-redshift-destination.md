@@ -75,10 +75,12 @@ cross-region behavior, and COPY error attribution are deferred and
 
 `mode: merge` requires a non-empty `upsert_key` and an existing target table.
 Within one transaction, create a connection-scoped temporary staging table,
-insert the batch into it, validate that source keys are unique, validate that
-the affected target keys are not already duplicated, then execute a
-parameter-free, identifier-quoted `MERGE` from staging into the target. The
-standard form is `WHEN MATCHED THEN UPDATE` plus `WHEN NOT MATCHED THEN INSERT`.
+insert the batch into it, lock the target table, validate that source keys are
+unique, validate that the affected target keys are not already duplicated, then
+execute a parameter-free, identifier-quoted `MERGE` from staging into the target.
+The standard form is `WHEN MATCHED THEN UPDATE` plus `WHEN NOT MATCHED THEN INSERT`.
+Redshift's target table is not aliased in this statement; the `ON` clause uses
+the quoted target table name and `SET` uses unqualified target columns.
 Do not use `REMOVE DUPLICATES`: it can repair target duplicates, which would be
 an unrequested data mutation. The exact temporary-table DDL, catalog metadata
 queries, and `redshift_connector` batch binding are **unverified**.
@@ -138,7 +140,7 @@ inferring a schema from `records[0]`:
 | Python/source value | Initial target rule |
 |---|---|
 | `bool`, `int`, `Decimal`, `float` | Bind to compatible target boolean/integer/decimal/floating type; reject overflow and do not silently choose precision/scale. |
-| `date`, `datetime` | Bind to target `DATE`, `TIMESTAMP`, or `TIMESTAMPTZ`; timezone normalization is **unverified**. |
+| `date`, `datetime` | Bind to target `DATE`, `TIMESTAMP`, or `TIMESTAMPTZ`; `TIMESTAMP` requires a naive `datetime` and `TIMESTAMPTZ` requires a timezone-aware `datetime`. Live type/binding behavior remains **unverified**. |
 | `str`, `bytes` | Bind to compatible `VARCHAR`/`CHAR`/`VARBYTE`; target length and encoding errors fail rather than truncate. |
 | `dict`, `list` | For a target `SUPER` column, serialize JSON and apply `JSON_PARSE`; otherwise reject unless an explicit future mapping is configured. |
 | `None` | Bind NULL and let the target contract decide nullability. |
@@ -214,6 +216,6 @@ and a separate cost decision. None of that is a CI requirement under this ADR.
 |---|---|---|
 | 1 — narrow first PR | Add `RedshiftDestinationConfig`, lazy `redshift_connector` extra/import, password/IAM config validation, SSL defaults, identifier quoting helpers, and registry wiring. No writes yet. | No-secret round trips, missing-extra error, capability rejection, and unit/driver-double tests pass; no cloud dependency. |
 | 2 | Implement existing-table `mode: insert` with parameterized batches, explicit transactions, whole-batch rollback on INSERT failure, conservative batch limits, and delivery-unknown surfacing. | SQL construction and driver doubles cover boundaries; no claim beyond generic write lifecycle. PostgreSQL-compatible local smoke may cover the generic SQL path, but this slice is not verified against a live Redshift service. |
-| 3 | Implement staged `mode: merge`, catalog type reads, source/target duplicate preflights, `SUPER` mapping, and live verification. | Owner-approved Redshift account proves MERGE, concurrency, types, cleanup, and ambiguity handling. |
+| 3 | Implement staged `mode: merge`, catalog type reads, source/target duplicate preflights, and `SUPER` mapping. | Driver doubles cover the transaction, quoting, type contract, duplicate checks, bounded staging, and ambiguity rules; a PostgreSQL-compatible smoke covers only generic SQL mechanics. This slice is **not verified against a live Redshift service**. |
 | 4 | Add keyed read-back, plan/diff coverage, and narrow backfill admission if convergence is proven. | Read-only plan/diff tests; capability matrix updated; unsupported modes still fail closed. |
 | 5 | Revisit COPY/S3, managed tables, replace/mirror, and destination hooks in separate ADRs or follow-up slices. | Separate owner decision, cost approval, and Redshift-specific evidence for each capability. |

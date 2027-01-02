@@ -31,6 +31,7 @@ from drt.config.hooks import (
     source_hook_type_supported,
     sync_hook_capability_errors,
     validate_databricks_hook_sql_shape,
+    validate_duckdb_hook_sql_shape,
     validate_hook_sql_shape,
     validate_mysql_hook_sql_shape,
     validate_postgres_hook_sql_shape,
@@ -90,6 +91,11 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
             "token_env": "DB_TOKEN",
             "catalog": "main",
             "schema": "default",
+            "table": "users",
+        },
+        "duckdb": {
+            "type": "duckdb",
+            "database": "warehouse.duckdb",
             "table": "users",
         },
     }
@@ -194,6 +200,35 @@ def test_databricks_post_load_requires_exactly_one_item() -> None:
         )
 
 
+def test_duckdb_post_load_requires_exactly_one_item() -> None:
+    with pytest.raises(ValidationError, match="DuckDB post_load requires exactly one hook item"):
+        _sync(
+            destination_type="duckdb",
+            hooks={
+                "post_load": [
+                    {"sql": "UPDATE audit SET value = 1"},
+                    {"sql": "DELETE FROM audit"},
+                ]
+            },
+        )
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1; SELECT 2", ";", "SELECT 1; -- trailing comment"])
+def test_duckdb_hook_shape_rejects_multiple_statements(sql: str) -> None:
+    with pytest.raises(HookSqlValidationError, match="DuckDB hook statements"):
+        validate_duckdb_hook_sql_shape(sql)
+
+
+def test_duckdb_hook_configuration_rejects_multiple_statements() -> None:
+    sync = _sync(
+        destination_type="duckdb",
+        hooks={"post_load": [{"sql": "SELECT 1; SELECT 2"}]},
+    )
+
+    with pytest.raises(ValueError, match="DuckDB hook statements"):
+        ensure_hook_configuration(ProjectConfig(name="demo"), [sync], source_type="duckdb")
+
+
 @pytest.mark.parametrize(
     "sql",
     ["SELECT 1", "CREATE TABLE audit (id INT)", "UPDATE audit SET value = 1; DELETE FROM audit"],
@@ -224,6 +259,20 @@ def test_databricks_capability_guard_rechecks_mutated_post_load_cardinality() ->
 
     assert sync_hook_capability_errors(sync, source_type="databricks") == [
         "Databricks post_load requires exactly one hook item."
+    ]
+
+
+def test_duckdb_capability_guard_rechecks_mutated_post_load_cardinality() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "UPDATE audit SET value = 1"}]},
+        destination_type="duckdb",
+    )
+    hooks = sync.sync.hooks
+    assert hooks is not None and hooks.post_load is not None
+    hooks.post_load.append(HookStatement(sql="DELETE FROM audit"))
+
+    assert sync_hook_capability_errors(sync, source_type="duckdb") == [
+        "DuckDB post_load requires exactly one hook item."
     ]
 
 
@@ -468,6 +517,7 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     }
     assert DESTINATION_HOOK_TYPES == {
         "databricks",
+        "duckdb",
         "mysql",
         "postgres",
         "snowflake",

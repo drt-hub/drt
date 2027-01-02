@@ -53,12 +53,53 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 
 ## v1.3 additions to review
 
-- **Exact replay (CLI only).** `drt plan --include-values --recipient age1...` writes an age-encrypted sidecar next to `plan.json`; `drt apply plan.json --exact` writes exactly the rows that were staged, ignores source drift, still refuses destination drift and deletes the sidecar after a successful apply (`--keep-payload` keeps it). It is deliberately **not** available through MCP: an agent should not stage or replay row values. Never print a decrypted row.
+- **Exact replay (CLI only).** `drt plan --include-values --recipient age1...` writes an age-encrypted sidecar next to `plan.json`; `drt apply plan.json --exact` writes exactly the rows that were staged, ignores source drift, still refuses destination drift and deletes the sidecar after a successful apply (`--keep-payload` keeps it). Generated-AI reviews show at most 50 outputs and shorten values over 500 characters; the sealed plan records hidden and shortened counts, and exact apply refuses until a human explicitly adds `--accept-partial-review` when either count is non-zero. It is deliberately **not** available through MCP: an agent should not stage or replay row values, and MCP cannot bypass the refusal. Never print a decrypted row.
 - **Column contracts.** A sync with `contract.enforced: true` fails the run (and the plan) with `Column contract violation: ...` before anything is written; name the offending columns from the message.
 - **Managed tables.** With `manage_table` / `on_schema_change`, `drt_plan` and `drt_apply` results include the DDL that would run or did run; read it to the human before approval (a `CREATE TABLE` or `ADD COLUMN` is part of the change).
 - **Lineage.** Run history and the docs manifest record `plan_id` and `approved_by` for applied plans.
 
+## AI sync checks
+
+- `drt plan` and `drt apply` never call the AI provider. For a realtime prompt
+  or schema check that intentionally spends provider quota, use the CLI-only
+  `drt ai-preview <name> --rows 5` (default 5, maximum 20); it renders the
+  real post-mask rows, never writes a destination, and does not retry. It is
+  not an MCP operation.
+- `drt ai-compare <name> --examples examples.yml --version baseline=prompt.j2`
+  compares prompt versions against labelled examples without reading the sync
+  source or writing destination/state surfaces. It is CLI-only and spends
+  provider quota, so review the example set and output-token limits first.
+- Read `sync.ai.output_columns`, `include_ai`, and `deliver_if` together:
+  mapped properties must be declared in `output_schema`, `deliver_if` is an
+  exact match on one required top-level property, and filtered rows are
+  reported as `rows_skipped_ai_filter` without entering the destination, DLQ,
+  or idempotency ledger.
+- `on_failure: deliver_without_ai` is opt-in, realtime-only, and only valid
+  for Slack, Discord, Teams, SMTP email, and Twilio template destinations. It
+  cannot be combined with `output_columns` or `deliver_if`; review the
+  `ai_rows_delivered_without_ai` counter in the result.
+- A run-level narrative is different from per-row AI: it is provider-free in
+  plan/dry-run, executes only after a complete successful `drt run`, and writes
+  only the explicit `run_artifact`. `on_error: skip` is the only supported
+  narrative policy; budget/provider/artifact failures warn without failing the
+  row sync. Cache sidecars and destination-row/Slack delivery are not
+  supported yet.
+- `skip_unchanged` cache read/write failures do not fail the run. They produce
+  one bounded warning per operation and the run continues without cache
+  support. AI provenance columns (`ai_provider`, `ai_model`,
+  `ai_template_hash`, `ai_generated_at`) are optional `metadata_columns`; a
+  cache hit retains the original provenance, while a legacy entry without it
+  writes `null`.
+
+For a minimal local setup, point the human to `docs/guides/ai-step-quickstart.md`. For approval before downstream delivery, use `docs/guides/ai-warehouse-approval.md`; it intentionally uses separate enrichment and delivery syncs.
+
 ## Things to know
+
+- `sync.ai.group_by` is a separate B1 mode: inspect its group and token/output
+  budgets and artifact path, confirm that SQL owns counts and sums, and remember
+  that group prompts, rows, and outputs are never printed or included in normal
+  run artifacts. Batch, plan/apply, compare/preview, and narrative combinations
+  are fail-closed as not supported yet.
 
 - A plan is a **guard in front of a normal run**, not a transaction: apply recomputes the plan and refuses on any difference, then runs the sync, which writes every extracted row. The source can still change in the short window after verification.
 - Run-time delete guards are judged on the destructive step's own numbers: where the

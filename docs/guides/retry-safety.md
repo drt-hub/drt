@@ -38,6 +38,31 @@ on purpose: advancing the watermark to the last committed batch could lose rows,
 because extraction is not guaranteed to be ordered by the cursor. Use a keyed
 `upsert` / `merge` where a rerun must not duplicate rows.
 
+This is a deliberate safety trade-off, not a successful run: the batch exception
+still propagates and no watermark is advanced past rows whose write outcome is
+unknown. A small local fix that saves the maximum cursor from the committed
+prefix would remove the duplicate only for a source that guarantees strict
+cursor order. Without that guarantee, a later unread row can have a lower cursor
+than the saved maximum and would be skipped forever. That guarantee is not part
+of the `Source` protocol today, so adding such a checkpoint needs an explicit
+source-ordering capability and an ADR 0030 follow-up.
+
+The safe options are therefore:
+
+- keep the current fail-closed behavior and reconcile/remove duplicate rows after
+  the rerun;
+- use a keyed `upsert` / `merge`, or a destination-native idempotency key, so the
+  committed prefix can be replayed without creating duplicates; or
+- design a future source-ordering contract or durable per-row/batch delivery
+  manifest, with crash and commit-ambiguity rules, before checkpointing a
+  partial insert run.
+
+For a full (non-incremental) sync there is no cursor watermark to narrow the
+rerun: it intentionally reads the complete source again. No watermark-only fix
+can protect a full insert run; only destination idempotency, a stable delivery
+key/ledger, or an atomic destination-side operation can do so. Idempotent modes
+retain their existing replay behavior and are not affected by this limitation.
+
 ## Destinations covered so far
 
 | Destination / operation | Classification | Replay or reconciliation identity | Scope and duplicate risk |
@@ -64,6 +89,7 @@ because extraction is not guaranteed to be ordered by the cursor. Use a keyed
 | Airtable append | Blind | None | A replay can append a duplicate for every row in the ten-row request. `primary_key` switches the request to Airtable's keyed `performUpsert` operation. |
 | Elasticsearch / OpenSearch bulk request | Keyed only when every document has an explicit `_id`; otherwise the whole request is blind | Configured `id_field`, rendered into each action's `_id` | An auto-id replay creates another document for every committed item. An `op_type: create` keyed replay can still return the normal per-item 409 and is handled as a row error. |
 | Google Ads conversion upload | Keyed only when every conversion has a non-empty rendered `orderId`; otherwise the whole request is blind | `native_idempotency_key`, rendered once per row and reused byte-for-byte | An unkeyed replay can import conversions twice. Google deduplicates reused order IDs; drt keeps treating `ORDER_ID_ALREADY_IN_USE` as successful delivery. |
+| Redis `json` / `hash` upsert | Keyed | Rendered Redis key | Replaying a write converges on the same string or hash key. A key whose existing Redis type does not match the configured format is left untouched and reported as a safe row failure; hash upserts retain fields omitted by the new row and refresh the configured TTL. |
 
 Vendor claims and endpoints above were rechecked on 2026-11-23. An absent field
 or a similarly named feature on another endpoint is not enough to promote a
@@ -107,7 +133,8 @@ duplicate the object or message; the planned ADR step is noted.
 | `parquet` | Local file write | Nothing | Not applicable: no remote side effect |
 | `pipedrive` | Person create / update | Reconciled (see above) | Classified |
 | `postgres` | Warehouse write | Nothing: as for `bigquery` | Documented only |
-| `redshift` | Warehouse write (not implemented) | Nothing: `load` fails closed before resolving credentials or opening a connection | Not applicable: destination writes are not implemented in ADR 0029 PR slice 1 |
+| `redis` | String or hash upsert | Replays the same rendered key; mismatched existing types fail safely without replacing the key (see above) | Classified |
+| `redshift` | Existing-table INSERT / staged keyed MERGE | No automatic drt retry; a known pre-commit failure rolls back, while transport failure or ambiguous commit is delivery-unknown and requires destination verification before replay | Documented only (ADR 0029 PR slice 3; no live Redshift verification) |
 | `rest_api` | Generic HTTP write | Blind, or keyed with a configured native key (see above) | Classified |
 | `s3` | Object upload | Nothing: no drt retry; the SDK's own retries are not verified here | Documented only (ADR 0023 item 4) |
 | `salesforce_bulk` | Bulk job create / upload | Only the job-status **poll** (a read) is retried; job creation and upload are not. If the accepted ingest job cannot be observed to completion, every submitted row is delivery unknown, goes to the DLQ, and the source watermark advances past it. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |

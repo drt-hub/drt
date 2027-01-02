@@ -127,6 +127,16 @@
           "title": "Mode",
           "type": "string"
         },
+        "on_failure": {
+          "default": "error",
+          "description": "Row failure policy. deliver_without_ai is limited to slack, discord, teams, email_smtp, and twilio destinations with template-produced payloads.",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {
@@ -202,10 +212,29 @@
           "title": "Context",
           "type": "array"
         },
+        "lookups": {
+          "items": {
+            "$ref": "#/$defs/AiLookupConfig"
+          },
+          "maxItems": 32,
+          "title": "Lookups",
+          "type": "array"
+        },
         "output_schema": {
           "additionalProperties": true,
           "title": "Output Schema",
           "type": "object"
+        },
+        "deliver_if": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDeliverIfConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "output_columns": {
           "additionalProperties": {
@@ -229,6 +258,66 @@
             }
           ],
           "default": null
+        },
+        "group_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group By"
+        },
+        "max_groups": {
+          "default": 100,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Groups",
+          "type": "integer"
+        },
+        "max_rows_per_group": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 10000,
+          "title": "Max Rows Per Group",
+          "type": "integer"
+        },
+        "max_group_input_bytes": {
+          "default": 262144,
+          "exclusiveMinimum": 0,
+          "title": "Max Group Input Bytes",
+          "type": "integer"
+        },
+        "max_total_output_tokens": {
+          "default": 25600,
+          "exclusiveMinimum": 0,
+          "title": "Max Total Output Tokens",
+          "type": "integer"
+        },
+        "group_summary_delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiGroupSummaryDeliveryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "on_error": {
+          "const": "skip",
+          "default": "skip",
+          "title": "On Error",
+          "type": "string"
         },
         "max_rows": {
           "default": 1000,
@@ -472,6 +561,118 @@
       "title": "AiContextBlock",
       "type": "object"
     },
+    "AiDeliverIfConfig": {
+      "additionalProperties": false,
+      "description": "Exact match against one required top-level per-row AI output property.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "equals": {
+          "title": "Equals"
+        }
+      },
+      "required": [
+        "path",
+        "equals"
+      ],
+      "title": "AiDeliverIfConfig",
+      "type": "object"
+    },
+    "AiGroupSummaryDeliveryConfig": {
+      "additionalProperties": false,
+      "description": "The only delivery target supported by the first group-summary slice.",
+      "properties": {
+        "type": {
+          "const": "run_artifact",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "AiGroupSummaryDeliveryConfig",
+      "type": "object"
+    },
+    "AiLookupConfig": {
+      "additionalProperties": false,
+      "description": "One static, read-only warehouse query used by the row AI step.",
+      "properties": {
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "query": {
+          "maxLength": 256000,
+          "minLength": 1,
+          "title": "Query",
+          "type": "string"
+        },
+        "match": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 8,
+          "minProperties": 1,
+          "title": "Match",
+          "type": "object"
+        },
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "title": "Columns",
+          "type": "array"
+        },
+        "use": {
+          "enum": [
+            "context",
+            "output"
+          ],
+          "title": "Use",
+          "type": "string"
+        },
+        "max_result_rows": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 1000000,
+          "title": "Max Result Rows",
+          "type": "integer"
+        },
+        "on_missing": {
+          "default": "null",
+          "enum": [
+            "null",
+            "error"
+          ],
+          "title": "On Missing",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "query",
+        "match",
+        "columns",
+        "use"
+      ],
+      "title": "AiLookupConfig",
+      "type": "object"
+    },
     "AiNarrativeConfig": {
       "additionalProperties": false,
       "description": "Strict, configuration-only boundary for a run-level AI narrative.",
@@ -623,11 +824,8 @@
           "type": "string"
         },
         "on_error": {
+          "const": "skip",
           "default": "skip",
-          "enum": [
-            "skip",
-            "fail"
-          ],
           "title": "On Error",
           "type": "string"
         },
@@ -1954,7 +2152,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config.",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; unsupported mirror strategies and scopes are rejected by\nthe enclosing sync config. A destination ``post_load`` hook is supported\nfor a local file when it contains exactly one single statement.",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -3833,7 +4031,7 @@
       "type": "object"
     },
     "MetadataColumnsConfig": {
-      "description": "``sync.metadata_columns`` \u2014 opt-in engine-injected bookkeeping columns (#762).\n\nEach field is ``None`` (not added) or the destination column name to add\nit as. Unlike ``computed_fields``, values here are never user templates \u2014\nthey're engine-owned facts about the run itself (dlt's ``_dlt_load_id``\nis the ecosystem-familiar precedent):\n\n- ``synced_at`` \u2014 the run's UTC start timestamp (one value per\n  ``run_sync()`` call, not per-record or per-batch, so every row a run\n  writes shares it \u2014 matching a load-id's \"one per load\" semantics).\n- ``run_id`` \u2014 the CLI-invocation-level id, ``None`` for library callers\n  that don't pass one to ``run_sync()`` (same nullability as\n  ``SyncResult.run_id``).\n- ``sync_name`` \u2014 the sync's own name, off by default; useful once\n  multiple syncs write into a shared table and rows need to name their\n  owner.\n\nRequires the target column to already exist on the destination \u2014 this\nis dict enrichment, not DDL. A destination without that column fails the\nwrite normally (governed by ``on_error``, like any other column mismatch).",
+      "description": "``sync.metadata_columns`` \u2014 opt-in engine-injected bookkeeping columns (#762).\n\nEach field is ``None`` (not added) or the destination column name to add\nit as. Unlike ``computed_fields``, values here are never user templates \u2014\nthey're engine-owned facts about the run itself (dlt's ``_dlt_load_id``\nis the ecosystem-familiar precedent):\n\n- ``synced_at`` \u2014 the run's UTC start timestamp (one value per\n  ``run_sync()`` call, not per-record or per-batch, so every row a run\n  writes shares it \u2014 matching a load-id's \"one per load\" semantics).\n- ``run_id`` \u2014 the CLI-invocation-level id, ``None`` for library callers\n  that don't pass one to ``run_sync()`` (same nullability as\n  ``SyncResult.run_id``).\n- ``sync_name`` \u2014 the sync's own name, off by default; useful once\n  multiple syncs write into a shared table and rows need to name their\n  owner.\n- ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /\n  ``ai_generated_at`` \u2014 per-row provenance for ``sync.ai`` output. These\n  are null for legacy cache entries whose sidecar predates provenance.\n\nRequires the target column to already exist on the destination \u2014 this\nis dict enrichment, not DDL. A destination without that column fails the\nwrite normally (governed by ``on_error``, like any other column mismatch).",
       "properties": {
         "synced_at": {
           "anyOf": [
@@ -3870,6 +4068,54 @@
           ],
           "default": null,
           "title": "Sync Name"
+        },
+        "ai_provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Provider"
+        },
+        "ai_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Model"
+        },
+        "ai_template_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Template Hash"
+        },
+        "ai_generated_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ai Generated At"
         }
       },
       "title": "MetadataColumnsConfig",
@@ -4319,7 +4565,7 @@
     },
     "NarrativeDeliveryConfig": {
       "additionalProperties": false,
-      "description": "Explicit delivery target for a future run-level narrative.",
+      "description": "Explicit delivery target for a run-level narrative artifact.",
       "properties": {
         "type": {
           "const": "run_artifact",
@@ -4670,8 +4916,12 @@
           "title": "Base Url"
         },
         "object": {
-          "const": "person",
           "default": "person",
+          "enum": [
+            "person",
+            "organization",
+            "deal"
+          ],
           "title": "Object",
           "type": "string"
         },
@@ -4680,7 +4930,8 @@
           "enum": [
             "email",
             "name",
-            "phone"
+            "phone",
+            "title"
           ],
           "title": "Match Field",
           "type": "string"
@@ -4945,9 +5196,86 @@
       "title": "RateLimitConfig",
       "type": "object"
     },
+    "RedisDestinationConfig": {
+      "additionalProperties": false,
+      "description": "Redis online cache destination.\n\nOne source row maps to one Redis key.  ``value_format: hash`` writes the\nrow fields with ``HSET``; ``value_format: json`` writes the complete row as\none JSON string with ``SET``.  Connection material is deliberately named by\nenvironment variables rather than stored in project YAML.",
+      "properties": {
+        "type": {
+          "const": "redis",
+          "title": "Type",
+          "type": "string"
+        },
+        "url_env": {
+          "title": "Url Env",
+          "type": "string"
+        },
+        "key_template": {
+          "title": "Key Template",
+          "type": "string"
+        },
+        "value_format": {
+          "default": "json",
+          "enum": [
+            "hash",
+            "json"
+          ],
+          "title": "Value Format",
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ttl Seconds"
+        },
+        "username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username Env"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "cluster": {
+          "default": false,
+          "title": "Cluster",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "url_env",
+        "key_template"
+      ],
+      "title": "RedisDestinationConfig",
+      "type": "object"
+    },
     "RedshiftDestinationConfig": {
       "additionalProperties": false,
-      "description": "Redshift destination configuration (ADR 0029, PR slice 2).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 2 supports existing-table append INSERT; merge and\nother advanced capabilities remain fail-closed in ``SyncConfig``.",
+      "description": "Redshift destination configuration (ADR 0029, PR slice 3).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 3 supports existing-table append INSERT and staged\nkeyed MERGE; destructive and target-read capabilities remain fail-closed\nin ``SyncConfig``.",
       "properties": {
         "type": {
           "const": "redshift",
@@ -7725,6 +8053,9 @@
         },
         {
           "$ref": "#/$defs/ElasticsearchDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/RedisDestinationConfig"
         },
         {
           "$ref": "#/$defs/BigQueryDestinationConfig"

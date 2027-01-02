@@ -19,9 +19,24 @@
           },
           "required": ["status", "input", "row_count", "digest", "order_by", "snapshot_key", "materialized", "provider_calls", "generation"],
           "type": "object"
+        },
+        "realtime": {
+          "additionalProperties": false,
+          "properties": {"status": {"const": "generated"}},
+          "required": ["status"],
+          "type": "object"
+        },
+        "review": {
+          "additionalProperties": false,
+          "properties": {
+            "hidden": {"minimum": 0, "type": "integer"},
+            "shortened": {"minimum": 0, "type": "integer"}
+          },
+          "required": ["hidden", "shortened"],
+          "type": "object"
         }
       },
-      "required": ["narrative"],
+      "anyOf": [{"required": ["narrative"]}, {"required": ["realtime"]}],
       "type": "object"
     },
     "created_at": {
