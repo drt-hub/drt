@@ -3003,6 +3003,28 @@
       "title": "HookStatement",
       "type": "object"
     },
+    "HubSpotAssociationEnd": {
+      "additionalProperties": false,
+      "description": "One side of a HubSpot association: object type plus record ID template.",
+      "properties": {
+        "object_type": {
+          "minLength": 1,
+          "title": "Object Type",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "object_type",
+        "id"
+      ],
+      "title": "HubSpotAssociationEnd",
+      "type": "object"
+    },
     "HubSpotDestinationConfig": {
       "properties": {
         "type": {
@@ -3031,6 +3053,55 @@
           ],
           "default": null,
           "title": "Properties Template"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubSpotAssociationEnd"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubSpotAssociationEnd"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "association_type": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Association Type"
+        },
+        "association_category": {
+          "default": "HUBSPOT_DEFINED",
+          "enum": [
+            "HUBSPOT_DEFINED",
+            "USER_DEFINED",
+            "INTEGRATOR_DEFINED"
+          ],
+          "title": "Association Category",
+          "type": "string"
+        },
+        "only_if_none": {
+          "default": true,
+          "title": "Only If None",
+          "type": "boolean"
         },
         "auth": {
           "$ref": "#/$defs/BearerAuth"
