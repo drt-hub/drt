@@ -270,7 +270,7 @@ def test_sqlserver_mirror_abort_sync_drops_stage_without_mirror_delete(sqlserver
     _drop(sqlserver, table)
     _execute(
         sqlserver,
-        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(50) NULL)",
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(50) NULL)",
     )
     _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
     config = _config(sqlserver, table, mode="merge", upsert_key=["id"])

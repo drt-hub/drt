@@ -51,6 +51,7 @@ destinations:
       - tests/unit/test_duckdb_destination_config.py
       - tests/unit/test_duckdb_destination_hooks.py
       - tests/integration/test_duckdb_destination.py
+      - tests/integration/local_sql/test_outcome_aware_finalizers_smoke.py
       - tests/integration/test_duckdb_destination_hooks.py
       - tests/integration/test_duckdb_e2e.py
     notes:
