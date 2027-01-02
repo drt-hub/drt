@@ -237,6 +237,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
 
+- **Redshift staged keyed MERGE (ADR 0029, PR slice 3)**: adds existing-table
+  `destination.mode: merge` with a required `upsert_key`. Each batch uses a
+  connection-scoped temporary stage, catalog metadata as the target type
+  contract, bounded parameterized stage inserts, source and affected-target
+  duplicate preflights, quoted identifiers, and a parameter-free `MERGE` in an
+  explicit transaction. Whole-batch rollback and delivery-unknown commit
+  handling remain terminal; no row-level skip or automatic replay is added.
+  Replace, mirror, read-back plans, diff, managed tables, hooks, and backfill
+  remain refused at validation. Driver doubles and a PostgreSQL-compatible
+  smoke cover generic SQL mechanics only; this is not verified against a live
+  Redshift service.
+
 - **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
   `destination.mode: insert` for `sync.mode: full` and `incremental`
   using quoted, parameterized batches with explicit transactions, rollback,
@@ -246,10 +258,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Redshift INSERT failure, so missing-table and permission errors cannot be
   skipped to advance the watermark. Cursor/connection close failures after the
   load now log warnings without replacing success or delivery-unknown outcomes.
-  Merge, replace, mirror, plans/dry-run read-back, diff, backfill, managed
-  tables, and hooks remain fail-closed. Coverage uses driver doubles and a
-  PostgreSQL-compatible local smoke only; this is not verified against a live
-  Redshift service.
+  Replace, mirror, plans/dry-run read-back, diff, backfill, managed tables, and
+  hooks remain fail-closed. Coverage uses driver doubles and a PostgreSQL-
+  compatible local smoke only; this is not verified against a live Redshift
+  service.
 - **Native query tagging for PostgreSQL and MySQL**: in addition to drt's
   universal SQL-comment tag, PostgreSQL connections built from individual
   parameters set a bounded `application_name` (a connection string, or

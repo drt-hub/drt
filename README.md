@@ -408,7 +408,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 ### Destinations
 
 <details>
-<summary><b>40 destinations</b> — warehouses, SaaS APIs, online caches, cloud storage, files &amp; webhooks (click to expand)</summary>
+<summary><b>42 destinations</b> — warehouses, SaaS APIs, online caches, cloud storage, files &amp; webhooks (click to expand)</summary>
 
 | Connector               | Status    | Install                            | Auth                              |
 | ----------------------- | --------- | ---------------------------------- | --------------------------------- |
@@ -426,6 +426,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Meta Conversions        | ✅ next   | (core)                             | Long-lived access token (env var) |
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
+| [Redshift (insert / merge)](docs/connectors/redshift.md) | ✅ v1.5.1 | `pip install drt-core[redshift]` | Password or IAM                    |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
 | [SQL Server (insert / merge / replace)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
