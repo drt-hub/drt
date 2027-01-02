@@ -862,11 +862,6 @@ class AiConfig(BaseModel):
                 "the endpoint cannot provide the verified token estimate narrative preflight "
                 "requires."
             )
-        if self.narrative is not None and self.provider == "gemini":
-            raise ValueError(
-                "sync.ai.narrative with provider 'gemini' is not supported yet; "
-                "Gemini does not accept the bounded chunk schema keywords narrative uses."
-            )
         if self.narrative is not None and self.provider in {"openai", "openai_compatible"}:
             _validate_openai_schema(self.narrative.output_schema)
         if self.lookups and self.mode == "batch":
