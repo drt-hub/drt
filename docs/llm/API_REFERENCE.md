@@ -397,7 +397,8 @@ sync:                       # optional: all fields have defaults
     # realtime, cache-hit, batch, DLQ, and managed-table delivery paths.
     # deliver_if filters schema-valid fresh results and cache hits before destination delivery;
     # on_failure: deliver_without_ai cannot be combined with deliver_if or output_columns.
-    narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
+    narrative:                 # ADR 0032: bounded run-level artifact narrative
+      # Gemini and openai_compatible are not supported for narrative yet.
       input: prepared_rows     # only accepted input shape
       prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
       # prompt_file: prompts/weekly-narrative.md  # bounded, project-relative UTF-8 Jinja file
@@ -409,13 +410,26 @@ sync:                       # optional: all fields have defaults
       max_input_tokens: 100000
       max_output_tokens: 512
       max_total_output_tokens: 25600
-      skip_unchanged: false
+      skip_unchanged: false    # true is not supported yet
       key: weekly-summary       # required narrative product identity
-      on_error: skip            # skip | fail
+      on_error: skip            # only supported narrative policy; fail is not supported yet
       delivery:                 # optional explicit delivery
-        type: run_artifact      # only accepted target in PR 1
+        type: run_artifact      # only supported target in this slice
         path: narratives/{sync_name}/{sync_run_id}.json
-    # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+      # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
+    group_by: [segment]        # B1: one bounded summary request per post-mask group
+    max_groups: 100
+    max_rows_per_group: 1000
+    max_group_input_bytes: 262144
+    max_total_output_tokens: 25600
+    on_error: skip            # only supported group-summary policy; fail is not supported yet
+    group_summary_delivery:
+      type: run_artifact
+      path: summaries/{sync_name}/{sync_run_id}.json
+    # Group summaries are realtime run/dry-run only; batch, plan/apply,
+    # compare/preview, lookups, narrative, and claude_code are not supported yet.
+    # Calls are one-shot; skipped summaries are not automatically retried.
+     # real `drt run` requires the explicit run_artifact delivery above; dry-run/plan never call a provider.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none

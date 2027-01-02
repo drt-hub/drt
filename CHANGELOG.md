@@ -79,6 +79,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Run-level AI narrative artifact execution** (ADR 0032): `drt run` now uses
+  one post-mask snapshot, waits for complete destination finalization, reserves
+  all chunk/reduce budgets before provider generation, validates every response,
+  and atomically writes only the configured run artifact. Optional narrative
+  failures skip safely; required failures do not advance the watermark. Prompts,
+  input rows, chunk summaries, outputs in ordinary results, credentials and raw
+  provider errors remain out of logs/artifacts outside the explicit narrative
+  output. Narrative caching, destination-row/Slack/alert delivery, batch mode
+  and Claude Code remain unsupported.
+
 - **Outcome-aware finalization foundation** ([ADR 0030](docs/adr/0030-finalize-only-after-success.md)): adds the additive `OutcomeAwareFinalizer` capability and an engine-owned completion gate. New-capability destinations commit only after normal, fully consumed, zero-failure runs; incomplete runs use non-destructive `abort_sync()` while `reset_write_state()` remains unconditional cleanup. Legacy `finalize_sync()` destinations retain their complete-run behavior, while destructive `replace`/`mirror` finalizers are blocked after incomplete or failed runs. Existing destinations are not migrated to the new capability in this first PR.
 
 - **Redis destination for online feature and cache serving** ([#1185](https://github.com/drt-hub/drt/issues/1185)): adds an optional `redis` connector extra with standalone `redis://` / `rediss://` URL resolution from environment variables, per-row key templates, JSON-string or hash upserts, and optional per-key TTL. Delete, replace, mirror, and cluster modes are rejected in configuration; row failures and client errors are content-safe and never include record values or credentials. The connector is covered by fake-client tests and an optional Docker-backed Redis smoke test.
@@ -93,6 +103,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed before model spend. Lookup values participate in input-token guards
   and `skip_unchanged` fingerprints, while configs without lookups retain
   their existing fingerprint behavior.
+
+- **ADR 0033 B1 group summaries** ([#1553](https://github.com/drt-hub/drt/issues/1553)):
+  realtime `sync.ai.group_by` produces one bounded, schema-validated summary
+  per post-mask group and can write only to an explicit run-artifact target.
+  SQL remains authoritative for counts and sums. Complete group, row, byte,
+  input-token, and reserved output-token budgets are checked before model
+  generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
+  row delivery, and unsupported provider contracts fail closed as not supported
+  yet. Coverage uses fake providers only; prompts and outputs are excluded from
+  normal logs and run-result surfaces.
 
 - **Live AI smoke verification reporting** ([#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 

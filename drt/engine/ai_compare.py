@@ -114,6 +114,12 @@ def _validate_compare_config(
             "config",
             "AI compare does not support sync.ai.narrative; use a per-row sync.ai configuration.",
         )
+    if getattr(ai_config, "group_by", None) is not None:
+        raise AiPreviewError(
+            "config",
+            "AI compare does not support sync.ai.group_by; group summaries are not supported "
+            "by compare yet.",
+        )
     if ai_config.lookups:
         raise AiPreviewError(
             "config",

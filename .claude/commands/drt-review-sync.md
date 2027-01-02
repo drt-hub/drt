@@ -69,6 +69,12 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
   for Slack, Discord, Teams, SMTP email, and Twilio template destinations. It
   cannot be combined with `output_columns` or `deliver_if`; review the
   `ai_rows_delivered_without_ai` counter in the result.
+- A run-level narrative is different from per-row AI: it is provider-free in
+  plan/dry-run, executes only after a complete successful `drt run`, and writes
+  only the explicit `run_artifact`. `on_error: skip` is the only supported
+  narrative policy; budget/provider/artifact failures warn without failing the
+  row sync. Cache sidecars and destination-row/Slack delivery are not
+  supported yet.
 - `skip_unchanged` cache read/write failures do not fail the run. They produce
   one bounded warning per operation and the run continues without cache
   support. AI provenance columns (`ai_provider`, `ai_model`,
@@ -79,6 +85,12 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 For a minimal local setup, point the human to `docs/guides/ai-step-quickstart.md`. For approval before downstream delivery, use `docs/guides/ai-warehouse-approval.md`; it intentionally uses separate enrichment and delivery syncs.
 
 ## Things to know
+
+- `sync.ai.group_by` is a separate B1 mode: inspect its group and token/output
+  budgets and artifact path, confirm that SQL owns counts and sums, and remember
+  that group prompts, rows, and outputs are never printed or included in normal
+  run artifacts. Batch, plan/apply, compare/preview, and narrative combinations
+  are fail-closed as not supported yet.
 
 - A plan is a **guard in front of a normal run**, not a transaction: apply recomputes the plan and refuses on any difference, then runs the sync, which writes every extracted row. The source can still change in the short window after verification.
 - Run-time delete guards are judged on the destructive step's own numbers: where the

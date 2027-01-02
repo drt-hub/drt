@@ -34,6 +34,9 @@ from drt.templates.renderer import validate_sandboxed_template_syntax
 
 MAX_CLAUDE_CODE_SCHEMA_BYTES = 64 * 1024
 MAX_NARRATIVE_ROWS = 100_000
+MAX_GROUP_SUMMARY_GROUPS = 10_000
+MAX_GROUP_SUMMARY_ROWS_PER_GROUP = 10_000
+MAX_GROUP_SUMMARY_INPUT_BYTES = 256 * 1024
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_ENV_NAME_RE = re.compile(
     r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)|^(?:AWS|ANTHROPIC|OPENAI|GOOGLE|DRT)_",
@@ -309,12 +312,22 @@ class AiContextBlock(BaseModel):
 
 
 class NarrativeDeliveryConfig(BaseModel):
-    """Explicit delivery target for a future run-level narrative."""
+    """Explicit delivery target for a run-level narrative artifact."""
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["run_artifact"]
     path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unsupported_delivery(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("type") not in (None, "run_artifact"):
+            raise ValueError(
+                "sync.ai.narrative.delivery type is not supported yet; "
+                "only run_artifact delivery is available."
+            )
+        return value
 
     @field_validator("path")
     @classmethod
@@ -378,7 +391,7 @@ class AiNarrativeConfig(BaseModel):
     max_total_output_tokens: StrictInt = Field(default=25_600, gt=0)
     skip_unchanged: bool = False
     key: StrictStr = Field(min_length=1)
-    on_error: Literal["skip", "fail"] = "skip"
+    on_error: Literal["skip"] = "skip"
     delivery: NarrativeDeliveryConfig | None = None
     _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
 
@@ -387,6 +400,14 @@ class AiNarrativeConfig(BaseModel):
     def _require_one_prompt_source(cls, value: Any) -> Any:
         if not isinstance(value, dict):
             return value
+        if value.get("on_error") == "fail":
+            raise ValueError(
+                "sync.ai.narrative.on_error: fail is not supported yet; only skip is supported."
+            )
+        if value.get("input") not in (None, "prepared_rows"):
+            raise ValueError(
+                "sync.ai.narrative.input is not supported yet; only prepared_rows is available."
+            )
         has_prompt = value.get("prompt") is not None
         has_prompt_file = value.get("prompt_file") is not None
         if has_prompt == has_prompt_file:
@@ -467,6 +488,41 @@ class AiNarrativeConfig(BaseModel):
         return self
 
 
+class AiGroupSummaryDeliveryConfig(BaseModel):
+    """The only delivery target supported by the first group-summary slice."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["run_artifact"]
+    path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        _, normalized = _normalise_relative_path(
+            value,
+            field_name="group_summary.delivery.path",
+        )
+        placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.findall(normalized)
+        if any(name not in {"sync_name", "sync_run_id"} for name in placeholders):
+            raise ValueError(
+                "sync.ai.group_summary.delivery.path may use only {sync_name} and {sync_run_id}."
+            )
+        if "sync_name" not in placeholders or "sync_run_id" not in placeholders:
+            raise ValueError(
+                "sync.ai.group_summary.delivery.path must include both {sync_name} and "
+                "{sync_run_id}."
+            )
+        if not normalized.lower().endswith(".json"):
+            raise ValueError("sync.ai.group_summary.delivery.path must name a .json artifact.")
+        path_without_placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.sub("", normalized)
+        if _NARRATIVE_CREDENTIAL_PATH_RE.search(path_without_placeholders):
+            raise ValueError(
+                "sync.ai.group_summary.delivery.path must not contain credential-like path names."
+            )
+        return normalized
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
@@ -492,9 +548,9 @@ class AiConfig(BaseModel):
         "anthropic"
     )
     mode: Literal["realtime", "batch"] = "realtime"
-    # A failed row normally fails the sync / reaches the DLQ.  The opt-in
+    # A failed row normally fails the sync / reaches the DLQ. The opt-in
     # degradation is deliberately realtime-only: async batch recovery has a
-    # separate durable lifecycle and narrative execution is not implemented.
+    # separate durable lifecycle and narrative execution is artifact-only.
     on_failure: Literal["error", "deliver_without_ai"] = Field(
         default="error",
         description=(
@@ -515,6 +571,19 @@ class AiConfig(BaseModel):
     output_columns: dict[str, StrictStr] = Field(default_factory=dict)
     include_ai: StrictBool = True
     narrative: AiNarrativeConfig | None = None
+    # B1 group summaries are an alternative to the per-row AI call.  The
+    # ordinary prompt/schema remain the single provider-neutral request
+    # contract; these fields only change the input cardinality and delivery.
+    group_by: list[StrictStr] | None = Field(default=None, min_length=1, max_length=32)
+    max_groups: int = Field(default=100, gt=0, le=MAX_GROUP_SUMMARY_GROUPS)
+    max_rows_per_group: int = Field(default=1000, gt=0, le=MAX_GROUP_SUMMARY_ROWS_PER_GROUP)
+    max_group_input_bytes: int = Field(default=MAX_GROUP_SUMMARY_INPUT_BYTES, gt=0)
+    max_total_output_tokens: int = Field(default=25_600, gt=0)
+    group_summary_delivery: AiGroupSummaryDeliveryConfig | None = None
+    # Group summaries are informational and always best effort.  This is
+    # intentionally separate from sync.on_error, which still governs row and
+    # destination failures.
+    on_error: Literal["skip"] = "skip"
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
     skip_unchanged: bool = False
@@ -562,6 +631,10 @@ class AiConfig(BaseModel):
         has_prompt_file = value.get("prompt_file") is not None
         if has_prompt == has_prompt_file:
             raise ValueError("sync.ai requires exactly one of prompt or prompt_file.")
+        if value.get("group_by") is not None and value.get("on_error") == "fail":
+            raise ValueError(
+                "sync.ai.group_summary.on_error: fail is not supported yet; only skip is supported."
+            )
         return value
 
     @model_validator(mode="before")
@@ -676,6 +749,72 @@ class AiConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
         validate_ai_on_failure_config(self)
+        if self.group_by is not None:
+            if any(not field.strip() for field in self.group_by):
+                raise ValueError("sync.ai.group_by fields must not be blank.")
+            if len(self.group_by) != len(set(self.group_by)):
+                raise ValueError("sync.ai.group_by fields must be unique.")
+            if self.mode == "batch":
+                raise ValueError("sync.ai.group_by is not supported yet with sync.ai.mode: batch.")
+            if self.narrative is not None:
+                raise ValueError(
+                    "sync.ai.group_by is not supported yet with sync.ai.narrative; "
+                    "group summaries and run-level narratives are separate products."
+                )
+            if self.lookups:
+                raise ValueError("sync.ai.group_by is not supported yet with sync.ai.lookups.")
+            if self.deliver_if is not None or self.on_failure != "error":
+                raise ValueError(
+                    "sync.ai.group_by is not supported yet with deliver_if or degraded row "
+                    "delivery policies."
+                )
+            if self.skip_unchanged:
+                raise ValueError(
+                    "sync.ai.group_by skip_unchanged is not supported yet; group cache and "
+                    "replay delivery require a separate reviewed contract."
+                )
+            if self.output_columns:
+                raise ValueError(
+                    "sync.ai.group_by output_columns are not supported yet; use the "
+                    "run-artifact delivery contract."
+                )
+            if self.group_summary_delivery is None:
+                raise ValueError(
+                    "sync.ai.group_by requires group_summary_delivery; summaries must have "
+                    "an explicit replay-safe run-artifact target."
+                )
+            if self.provider in {"claude_code", "openai_compatible"}:
+                raise ValueError(
+                    f"sync.ai.group_by is not supported yet for provider {self.provider}: "
+                    "bounded token/schema contracts are required."
+                )
+            if self.max_total_output_tokens < self.max_output_tokens:
+                raise ValueError(
+                    "sync.ai.max_total_output_tokens must be at least max_output_tokens."
+                )
+        elif self.group_summary_delivery is not None:
+            raise ValueError("sync.ai.group_summary_delivery is valid only with sync.ai.group_by.")
+        if self.narrative is not None:
+            if self.provider == "claude_code":
+                raise ValueError(
+                    "sync.ai.narrative with provider 'claude_code' is not supported yet; "
+                    "use an API-key provider (anthropic, openai, openai_compatible, or gemini)."
+                )
+            if self.skip_unchanged:
+                raise ValueError(
+                    "sync.ai.narrative.skip_unchanged is not supported yet; "
+                    "narrative cache sidecars are a later ADR 0032 slice."
+                )
+            if self.on_failure != "error":
+                raise ValueError(
+                    "sync.ai.narrative cannot use on_failure: deliver_without_ai; "
+                    "narrative failure policy is controlled by narrative.on_error."
+                )
+            if self.output_columns:
+                raise ValueError(
+                    "sync.ai.narrative cannot use sync.ai.output_columns; "
+                    "destination-row narrative delivery is not supported yet."
+                )
         if self.deliver_if is not None:
             properties = self.output_schema.get("properties")
             required = self.output_schema.get("required")
@@ -717,6 +856,19 @@ class AiConfig(BaseModel):
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
                 "narrative execution is realtime-only in the first slice."
             )
+        if self.narrative is not None and self.provider == "openai_compatible":
+            raise ValueError(
+                "sync.ai.narrative with provider 'openai_compatible' is not supported yet; "
+                "the endpoint cannot provide the verified token estimate narrative preflight "
+                "requires."
+            )
+        if self.narrative is not None and self.provider == "gemini":
+            raise ValueError(
+                "sync.ai.narrative with provider 'gemini' is not supported yet; "
+                "Gemini does not accept the bounded chunk schema keywords narrative uses."
+            )
+        if self.narrative is not None and self.provider in {"openai", "openai_compatible"}:
+            _validate_openai_schema(self.narrative.output_schema)
         if self.lookups and self.mode == "batch":
             raise ValueError(
                 "sync.ai.lookups are supported only with sync.ai.mode: realtime; "

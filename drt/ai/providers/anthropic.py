@@ -23,7 +23,7 @@ import os
 import re
 import tempfile
 from collections.abc import Collection, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -377,6 +377,13 @@ class AnthropicAdapter(AiClient):
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
         return config.output_schema
+
+    def render_narrative_request(self, config: AiConfig, narrative: Any, prompt: str) -> AiRequest:
+        return replace(
+            self.render_request(config, prompt),
+            output_schema=narrative.output_schema,
+            max_output_tokens=narrative.max_output_tokens,
+        )
 
     def _client_for(self, config: AiConfig) -> Any:
         if self.client is not None:

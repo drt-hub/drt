@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -198,6 +198,13 @@ class OpenAIAdapter(AiClient):
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
         self._validate_config(config)
         return config.output_schema
+
+    def render_narrative_request(self, config: AiConfig, narrative: Any, prompt: str) -> AiRequest:
+        return replace(
+            self.render_request(config, prompt),
+            output_schema=narrative.output_schema,
+            max_output_tokens=narrative.max_output_tokens,
+        )
 
     def estimate_tokens(self, request: AiRequest) -> int:
         if request.provider == "openai_compatible":
