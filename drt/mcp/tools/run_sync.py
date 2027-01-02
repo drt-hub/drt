@@ -388,6 +388,13 @@ def run_sync(
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
         if result.ai_prompt_source is not None:
             response["ai_prompt_source"] = dict(result.ai_prompt_source)
+        from drt.cli.output import safe_ai_artifact_metadata
+
+        for field in ("ai_narrative", "ai_group_summary"):
+            metadata = getattr(result, field, None)
+            safe_metadata = safe_ai_artifact_metadata(metadata)
+            if safe_metadata is not None:
+                response[field] = safe_metadata
     if getattr(result, "limit_applied", None) is not None:
         response["limit_applied"] = result.limit_applied
     guards_outcome = getattr(result, "guards", None)

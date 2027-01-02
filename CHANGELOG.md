@@ -81,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.6.0] - 2027-01-02
 
+- **AI group-summary reporting** (PR #1605): successful `sync.ai.group_by` runs now show
+  metadata-only status, artifact path, and provider-call count in text output,
+  `--output json`, `target/drt/run_results.json`, and `drt_run_sync`, with
+  bounded skipped warnings preserved and no prompts or generated summary text
+  exposed. The AI review guide now uses the positional `drt plan <sync>` syntax.
+
 - **Gemini narrative and group-summary schemas** (PR #1602): Gemini now supports the
   existing bounded chunk/reduce paths. Only Gemini requests omit the internal
   `maxLength`/`maxItems` keywords; the original bounds are enforced locally and
@@ -140,7 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation; batch, plan/apply, compare/preview, narrative, lookups, degraded
   row delivery, and unsupported provider contracts fail closed as not supported
   yet. Coverage uses fake providers only; prompts and outputs are excluded from
-  normal logs and run-result surfaces.
+  normal logs and run-result surfaces, while safe artifact metadata is reported.
 
 - **Live AI smoke verification reporting** (PR #1587, [#1566](https://github.com/drt-hub/drt/issues/1566)): truncation passes only when the provider stop reason proves the output was truncated; the intentionally unprovoked 429 check remains INCONCLUSIVE and now marks the report and terminal summary as not fully verified without changing the exit code.
 
