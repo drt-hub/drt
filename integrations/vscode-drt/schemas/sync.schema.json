@@ -824,11 +824,8 @@
           "type": "string"
         },
         "on_error": {
+          "const": "skip",
           "default": "skip",
-          "enum": [
-            "skip",
-            "fail"
-          ],
           "title": "On Error",
           "type": "string"
         },
@@ -4568,7 +4565,7 @@
     },
     "NarrativeDeliveryConfig": {
       "additionalProperties": false,
-      "description": "Explicit delivery target for a future run-level narrative.",
+      "description": "Explicit delivery target for a run-level narrative artifact.",
       "properties": {
         "type": {
           "const": "run_artifact",
@@ -5197,6 +5194,83 @@
         }
       },
       "title": "RateLimitConfig",
+      "type": "object"
+    },
+    "RedisDestinationConfig": {
+      "additionalProperties": false,
+      "description": "Redis online cache destination.\n\nOne source row maps to one Redis key.  ``value_format: hash`` writes the\nrow fields with ``HSET``; ``value_format: json`` writes the complete row as\none JSON string with ``SET``.  Connection material is deliberately named by\nenvironment variables rather than stored in project YAML.",
+      "properties": {
+        "type": {
+          "const": "redis",
+          "title": "Type",
+          "type": "string"
+        },
+        "url_env": {
+          "title": "Url Env",
+          "type": "string"
+        },
+        "key_template": {
+          "title": "Key Template",
+          "type": "string"
+        },
+        "value_format": {
+          "default": "json",
+          "enum": [
+            "hash",
+            "json"
+          ],
+          "title": "Value Format",
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ttl Seconds"
+        },
+        "username_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Username Env"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "cluster": {
+          "default": false,
+          "title": "Cluster",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "url_env",
+        "key_template"
+      ],
+      "title": "RedisDestinationConfig",
       "type": "object"
     },
     "RedshiftDestinationConfig": {
@@ -7979,6 +8053,9 @@
         },
         {
           "$ref": "#/$defs/ElasticsearchDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/RedisDestinationConfig"
         },
         {
           "$ref": "#/$defs/BigQueryDestinationConfig"

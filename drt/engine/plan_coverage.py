@@ -143,6 +143,10 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sendgrid": PlanCoverage("unavailable", _EVENT),
     "twilio": PlanCoverage("unavailable", _EVENT),
     "sqs": PlanCoverage("unavailable", "Queue: " + _EVENT),
+    "redis": PlanCoverage(
+        "unavailable",
+        "Key-value cache: drt has no target-read protocol for planning cache keys.",
+    ),
     "kafka": PlanCoverage("unavailable", "Topic: " + _EVENT),
     "github_actions": PlanCoverage("unavailable", "Triggers a workflow run; " + _EVENT),
     "rest_api": PlanCoverage(

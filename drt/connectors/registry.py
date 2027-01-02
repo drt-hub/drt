@@ -377,6 +377,7 @@ def _register_all_connectors() -> None:
         ParquetDestinationConfig,
         PipedriveDestinationConfig,  # <-- ADDED
         PostgresDestinationConfig,
+        RedisDestinationConfig,
         RedshiftDestinationConfig,
         RestApiDestinationConfig,
         S3DestinationConfig,
@@ -395,6 +396,7 @@ def _register_all_connectors() -> None:
     # Register all destinations
     destinations = (
         ("rest_api", RestApiDestinationConfig, "rest_api", "RestApiDestination"),
+        ("redis", RedisDestinationConfig, "redis", "RedisDestination"),
         ("slack", SlackDestinationConfig, "slack", "SlackDestination"),
         ("sqs", SQSDestinationConfig, "sqs", "SQSDestination"),
         ("kafka", KafkaDestinationConfig, "kafka", "KafkaDestination"),

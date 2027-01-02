@@ -69,6 +69,7 @@ from drt.destinations.base import (
     ManagedDestinationTableCapable,
     MatchPolicyCapable,
     ModeCapable,
+    OutcomeAwareFinalizer,
     PendingFlushCapable,
     StagedDestination,
     SyncResult,
@@ -139,9 +140,14 @@ from drt.engine.masking import apply_mask
 from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
 from drt.engine.narrative import (
     MAX_NARRATIVE_SNAPSHOT_BYTES,
+    NarrativeEngineError,
+    NarrativeSnapshotError,
+    build_narrative_request_plan,
     canonical_narrative_row_bytes,
+    execute_narrative_request_plan,
     materialize_narrative_snapshot,
 )
+from drt.engine.narrative_artifact import read_narrative_artifact
 from drt.engine.observer import (
     NullObserver,
     SyncObserver,
@@ -281,6 +287,18 @@ _BACKFILL_FAILURE_WINDOW_FIELDS = (
     "checkpoint",
     "duration_seconds",
 )
+
+
+def _outcome_aware_run_complete(
+    result: SyncResult,
+    *,
+    stream_consumed: bool,
+    contract_failed: bool,
+) -> bool:
+    """Return whether an outcome-aware destination may commit this run."""
+    # Error metadata without a failed count still means delivery was not clean.
+    failed = bool(result.failed or result.errors or result.row_errors)
+    return stream_consumed and not result.interrupted and not failed and not contract_failed
 
 
 def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
@@ -1110,6 +1128,25 @@ def _record_group_summary_skip(
     # Reasons originate only from bounded engine categories. Keep the warning
     # short so provider/filesystem details never become an operational leak.
     message = f"sync.ai.group_summary skipped: {reason[:120]}"
+    result.warnings.append(message)
+    with contextlib.suppress(Exception):
+        observer.on_warning(sync_name, message)
+
+
+def _record_narrative_skip(
+    result: SyncResult,
+    observer: SyncObserver,
+    sync_name: str,
+    reason: str,
+) -> None:
+    """Record a bounded narrative skip without changing sync outcome state."""
+    result.ai_narrative = {
+        "status": "skipped",
+        "delivery": "run_artifact",
+        "provider_calls": 0,
+        "generation": "unavailable",
+    }
+    message = f"sync.ai.narrative skipped: {reason}"
     result.warnings.append(message)
     with contextlib.suppress(Exception):
         observer.on_warning(sync_name, message)
@@ -2148,6 +2185,7 @@ def run_sync(
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
     group_summary_artifact_writer: Callable[..., str] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_entry_point: str = "library",
@@ -2601,6 +2639,9 @@ def run_sync(
     if sync.sync.ai is not None:
         sync.sync._source_column_types.update(ai_output_column_types(sync.sync.ai))
     sync.sync._source_column_metadata_loaded = False
+    if isinstance(destination, OutcomeAwareFinalizer):
+        sync.sync._outcome_aware_commit_attempted = False
+        sync.sync._outcome_aware_commit_succeeded = False
     raised: BaseException | None = None
     tracer = get_tracer()
 
@@ -2662,6 +2703,7 @@ def run_sync(
             try:
                 if (
                     sync.sync.ai is not None
+                    and sync.sync.ai.group_by is None
                     and allow_ai_execution
                     and (not dry_run or generate_ai)
                     and not exact
@@ -2685,6 +2727,7 @@ def run_sync(
                         ai_batch_clock=ai_batch_clock,
                         ai_batch_sleep=ai_batch_sleep,
                         group_summary_artifact_writer=group_summary_artifact_writer,
+                        narrative_artifact_writer=narrative_artifact_writer,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
                         cache_warning_reporter=cache_warning_reporter,
@@ -2725,6 +2768,7 @@ def run_sync(
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
                     group_summary_artifact_writer=group_summary_artifact_writer,
+                    narrative_artifact_writer=narrative_artifact_writer,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                     generate_ai=generate_ai,
@@ -2896,6 +2940,20 @@ def run_sync(
                 audit_trail.prune(sync.name, audit_retain_days)
             except Exception as exc:  # noqa: BLE001 — best-effort
                 observer.on_warning(sync.name, f"Compliance audit log prune failure: {exc}")
+
+        # Outcome-aware destinations get an explicit non-destructive cleanup
+        # for incomplete runs. Legacy destinations intentionally stay on the
+        # origin/main lifecycle below. Once commit_sync() has been attempted,
+        # the outcome may be ambiguous, so do not guess by calling abort_sync().
+        if (
+            not dry_run
+            and isinstance(destination, OutcomeAwareFinalizer)
+            and not getattr(sync.sync, "_outcome_aware_commit_attempted", False)
+        ):
+            try:
+                destination.abort_sync(sync.destination, sync.sync)
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                observer.on_warning(sync.name, f"Destination abort cleanup failed: {exc}")
 
         # Guaranteed destination write-state reset (#1145) — fires on every
         # exit path (success, exception, interruption), unlike
@@ -3162,6 +3220,7 @@ def _run_backfill_body(
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
     group_summary_artifact_writer: Callable[..., str] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     generate_ai: bool = False,
@@ -3341,6 +3400,12 @@ def _run_backfill_body(
 
     for index, bounds in enumerate(windows):
         low, high = bounds
+        if isinstance(destination, OutcomeAwareFinalizer):
+            # Each backfill window has its own commit/abort lifecycle. A
+            # successful earlier window must not make a later incomplete
+            # window look as though it already committed.
+            sync.sync._outcome_aware_commit_attempted = False
+            sync.sync._outcome_aware_commit_succeeded = False
         if stop_event is not None and stop_event.is_set():
             total_result.interrupted = True
             observer.on_interrupted(sync.name, 0)
@@ -3400,6 +3465,7 @@ def _run_backfill_body(
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
                     group_summary_artifact_writer=group_summary_artifact_writer,
+                    narrative_artifact_writer=narrative_artifact_writer,
                     cache_warning_reporter=cache_warning_reporter,
                 )
             except BaseException as exc:
@@ -3461,19 +3527,20 @@ def _run_backfill_body(
                 if isinstance(destination, PendingFlushCapable):
                     with _stage_ctx("destination"):
                         destination.flush_pending()
-                    delivered_at = datetime.now(timezone.utc).isoformat()
-                    _record_confirmed_delivery(
-                        idempotency_ledger=idempotency_ledger,
-                        audit_trail=audit_trail,
-                        sync_name=sync.name,
-                        run_id=total_result.run_id,
-                        sync_run_id=total_result.sync_run_id,
-                        destination_type=sync.destination.type,
-                        delivered_keys=window_result._deferred_ledger_keys,
-                        audit_entries=window_result._deferred_audit_entries,
-                        delivered_at=delivered_at,
-                        renew_idempotency_marks=operator_replay,
-                    )
+                    if not isinstance(destination, OutcomeAwareFinalizer):
+                        delivered_at = datetime.now(timezone.utc).isoformat()
+                        _record_confirmed_delivery(
+                            idempotency_ledger=idempotency_ledger,
+                            audit_trail=audit_trail,
+                            sync_name=sync.name,
+                            run_id=total_result.run_id,
+                            sync_run_id=total_result.sync_run_id,
+                            destination_type=sync.destination.type,
+                            delivered_keys=window_result._deferred_ledger_keys,
+                            audit_entries=window_result._deferred_audit_entries,
+                            delivered_at=delivered_at,
+                            renew_idempotency_marks=operator_replay,
+                        )
                 checkpoint_writer = getattr(observer, "checkpoint_window", None)
                 if not callable(checkpoint_writer):
                     raise RuntimeError("The designated checkpoint observer is unavailable.")
@@ -3845,6 +3912,7 @@ def _run_sync_body(
     ai_batch_clock: Callable[[], datetime] | None = None,
     ai_batch_sleep: Callable[[float], None] | None = None,
     group_summary_artifact_writer: Callable[..., str] | None = None,
+    narrative_artifact_writer: Callable[..., str] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     generate_ai: bool = False,
@@ -4215,6 +4283,16 @@ def _run_sync_body(
     staged_window_cursors: list[BackfillBound | None] = []
     staged_ai_cache_entries: list[AiCacheEntry | None] = []
     staged_ai_cache_identities: list[str | None] = []
+    # Outcome-aware commit results use the same batch_index contract as load()
+    # results. Keep the complete destination-facing record sequence so a
+    # commit-time RowError can be routed to the DLQ after the load calls have
+    # already returned.
+    commit_records: list[dict[str, Any]] = []
+    commit_pre_metadata_records: list[dict[str, Any] | None] = []
+    commit_window_cursors: list[BackfillBound | None] = []
+    commit_cursor_values: list[Any | None] = []
+    commit_deferred_ledger_keys: list[str | None] = []
+    commit_deferred_audit_entries: list[AuditEntry | None] = []
     batches_processed = 0
     # 0-based index of each batch handed to ``destination.load()`` — used as
     # the ``batch_index`` attribute on the per-batch ``drt.sync.load`` span.
@@ -4226,6 +4304,7 @@ def _run_sync_body(
     narrative_snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
     group_summary_records: list[dict[str, Any]] = []
     group_summary_capture_skip_reason: str | None = None
+    narrative_capture_skip_reason: str | None = None
     # Exact replay (#1221) needs the full destination-facing snapshot. It is captured only
     # when the CLI planner opts in through this private in-memory signal.
     plan_payload_records: list[dict[str, Any]] | None = (
@@ -4262,12 +4341,9 @@ def _run_sync_body(
         if ai_config.narrative is None and ai_config.group_by is None:
             input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
             ai_adapter = ai_client or get_ai_client(ai_config)
-        if (
-            ai_config.narrative is None
-            and ai_config.group_by is None
-            and allow_ai_execution
-            and (not dry_run or generate_ai)
-        ):
+        elif ai_config.narrative is not None and allow_ai_execution and not dry_run:
+            ai_adapter = ai_client or get_ai_client(ai_config)
+        if ai_adapter is not None and allow_ai_execution and (not dry_run or generate_ai):
             ensure_available = getattr(ai_adapter, "ensure_available", None)
             if callable(ensure_available):
                 ensure_available(ai_config)
@@ -4371,6 +4447,7 @@ def _run_sync_body(
                     narrative_config.prompt_file,
                     expected=narrative_config._prompt_file_info,
                 )
+                narrative_config._prompt_file_info = narrative_prompt_file_info
                 ai_prompt_metadata = narrative_prompt_file_info.metadata
             elif ai_config.prompt_file is not None:
                 ai_prompt_file_info = load_prompt_file(
@@ -4465,16 +4542,9 @@ def _run_sync_body(
             else:
                 total_result.ai_prompt_source = ai_prompt_metadata
 
-        # Narrative execution is dry-run only and its snapshot budget is
-        # checked after the post-mask transforms below. Keep extraction
-        # one-record-at-a-time in that mode so a large source batch cannot be
-        # materialized before the next row trips the narrative guard.
-        narrative_batch_size = (
-            1
-            if ai_config is not None and ai_config.narrative is not None and dry_run
-            else sync.sync.batch_size
-        )
-        for record_batch in batch(records_iter, narrative_batch_size):
+        # Narrative capture is best effort. Its limits must not change normal
+        # extraction or destination delivery.
+        for record_batch in batch(records_iter, sync.sync.batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_cursor_values: list[Any | None] = [
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
@@ -4734,28 +4804,34 @@ def _run_sync_body(
             batch_ai_provenance: list[AiProvenance | None] = [None] * len(record_batch)
             batch_ai_failed_flags: list[bool] = [False] * len(record_batch)
 
-            if ai_config is not None and ai_config.narrative is not None and dry_run:
-                for record in record_batch:
-                    if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
-                        raise ValueError(
-                            "sync.ai.narrative.max_rows guard tripped before any provider call: "
-                            f"more than {ai_config.narrative.max_rows} post-mask rows were "
-                            "extracted."
-                        )
-                    row_bytes = canonical_narrative_row_bytes(record)
-                    next_bytes = (
-                        narrative_snapshot_bytes
-                        + row_bytes
-                        + (1 if narrative_snapshot_records else 0)
-                    )
-                    if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
-                        raise ValueError(
-                            "sync.ai.narrative snapshot byte budget tripped before retaining "
-                            "the post-mask row: canonical rows would exceed the "
-                            f"{MAX_NARRATIVE_SNAPSHOT_BYTES}-byte limit."
-                        )
-                    narrative_snapshot_records.append(dict(record))
-                    narrative_snapshot_bytes = next_bytes
+            if ai_config is not None and ai_config.narrative is not None:
+                if narrative_capture_skip_reason is None:
+                    for record in record_batch:
+                        try:
+                            if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
+                                raise NarrativeSnapshotError(
+                                    "max_rows budget exceeded; narrative capture stopped."
+                                )
+                            row_bytes = canonical_narrative_row_bytes(record)
+                            next_bytes = (
+                                narrative_snapshot_bytes
+                                + row_bytes
+                                + (1 if narrative_snapshot_records else 0)
+                            )
+                            if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
+                                raise NarrativeSnapshotError(
+                                    "snapshot byte budget exceeded; narrative capture stopped."
+                                )
+                            narrative_snapshot_records.append(dict(record))
+                            narrative_snapshot_bytes = next_bytes
+                        except NarrativeSnapshotError as exc:
+                            narrative_capture_skip_reason = str(exc)
+                            break
+                        except Exception:  # noqa: BLE001 - narrative capture is best effort
+                            narrative_capture_skip_reason = (
+                                "unexpected bounded capture failure; narrative capture stopped."
+                            )
+                            break
 
             if ai_config is not None and ai_config.group_by is not None:
                 # Group-summary capture is best effort.  Its bounds only
@@ -4775,6 +4851,7 @@ def _run_sync_body(
             # prompt and model output never enter a result or dead letter.
             if (
                 ai_config is not None
+                and ai_config.narrative is None
                 and ai_config.group_by is None
                 and (not dry_run or generate_ai)
                 and not exact
@@ -5000,6 +5077,10 @@ def _run_sync_body(
                             ai_safe_cursor_value = candidate
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
+                if isinstance(destination, OutcomeAwareFinalizer):
+                    batch_cursor_values = [
+                        batch_cursor_values[index] for index in successful_original_indices
+                    ]
                 if ai_cancelled_indices:
                     # Cancellation makes the run incomplete. Extraction is
                     # not guaranteed to be ordered by cursor_field, so neither
@@ -5169,6 +5250,18 @@ def _run_sync_body(
                         break
                     continue
 
+            if isinstance(destination, OutcomeAwareFinalizer):
+                batch_cursor_by_record = {
+                    id(record): cursor
+                    for record, cursor in zip(record_batch, batch_cursor_values, strict=True)
+                }
+                commit_records.extend(record_batch)
+                commit_pre_metadata_records.extend(batch_pre_metadata_records)
+                commit_window_cursors.extend(batch_window_cursors)
+                commit_cursor_values.extend(
+                    batch_cursor_by_record[id(record)] for record in record_batch
+                )
+
             if is_staged:
                 assert isinstance(destination, StagedDestination)
                 with _stage_ctx("destination"):
@@ -5269,12 +5362,37 @@ def _run_sync_body(
                         if _audit_enabled and audit_fields is not None
                         else []
                     )
+                    defer_until_commit = isinstance(destination, OutcomeAwareFinalizer)
                     defer_until_flush = window_bounds is not None and isinstance(
                         destination, PendingFlushCapable
                     )
-                    if defer_until_flush:
+                    if defer_until_commit or defer_until_flush:
                         total_result._deferred_ledger_keys.extend(delivered_keys)
                         total_result._deferred_audit_entries.extend(audit_entries)
+                        if defer_until_commit:
+                            delivered_key_by_index = {
+                                index: key
+                                for index, key in enumerate(batch_idempotency_keys)
+                                if key is not None and index in confirmed_indices
+                            }
+                            audit_entry_by_index = {}
+                            if audit_entries:
+                                confirmed_indices_ordered = [
+                                    index
+                                    for index in range(len(record_batch))
+                                    if index in confirmed_indices
+                                ]
+                                audit_entry_by_index = dict(
+                                    zip(confirmed_indices_ordered, audit_entries, strict=True)
+                                )
+                            commit_deferred_ledger_keys.extend(
+                                delivered_key_by_index.get(index)
+                                for index in range(len(record_batch))
+                            )
+                            commit_deferred_audit_entries.extend(
+                                audit_entry_by_index.get(index)
+                                for index in range(len(record_batch))
+                            )
                     else:
                         delivered_at = datetime.now(timezone.utc).isoformat()
                         _record_confirmed_delivery(
@@ -5289,6 +5407,12 @@ def _run_sync_body(
                             delivered_at=delivered_at,
                             renew_idempotency_marks=renew_idempotency_marks,
                         )
+                    if isinstance(destination, OutcomeAwareFinalizer) and not defer_until_commit:
+                        commit_deferred_ledger_keys.extend([None] * len(record_batch))
+                        commit_deferred_audit_entries.extend([None] * len(record_batch))
+                elif isinstance(destination, OutcomeAwareFinalizer):
+                    commit_deferred_ledger_keys.extend([None] * len(record_batch))
+                    commit_deferred_audit_entries.extend([None] * len(record_batch))
 
                 # Dead Letter Queue (#278): hand the engine's full failed records
                 # to the observer so a DlqObserver can persist them for `drt
@@ -5482,6 +5606,7 @@ def _run_sync_body(
     if (
         is_staged
         and not dry_run
+        and not isinstance(destination, OutcomeAwareFinalizer)
         and stream_consumed
         and (staged_count > 0 or window_bounds is not None)
     ):
@@ -5626,6 +5751,165 @@ def _run_sync_body(
     # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse/SQL Server).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
+    if (
+        not dry_run
+        and isinstance(destination, OutcomeAwareFinalizer)
+        and _outcome_aware_run_complete(
+            total_result,
+            stream_consumed=stream_consumed,
+            contract_failed=contract_failed,
+        )
+    ):
+        sync.sync._outcome_aware_commit_attempted = True
+        pre_commit_success = total_result.success
+        try:
+            with _stage_ctx("destination"):
+                commit_result = destination.commit_sync(sync.destination, sync.sync)
+        except BaseException:
+            # load() successes on this capability are only staging outcomes;
+            # an exception at the destructive boundary must not be reported as
+            # delivered. Deferred ledger/audit entries are deliberately kept
+            # out of the ledger until this boundary succeeds, but clear them
+            # explicitly so a reused result cannot leak them to a later hook.
+            total_result.success -= pre_commit_success
+            total_result._deferred_ledger_keys.clear()
+            total_result._deferred_audit_entries.clear()
+            total_result._stream_consumed = False
+            stream_consumed = False
+            new_cursor_value = durable_cursor_value
+            raise
+        commit_has_errors = False
+        commit_row_errors: list[RowError] = []
+        commit_success_indices: set[int] = set()
+        partial_commit = False
+        if commit_result is not None:
+            # A non-None commit result is authoritative: load() success was
+            # only an acknowledgement that the destination staged the rows.
+            # Adding both counts every row twice on a successful commit.
+            total_result.success = commit_result.success
+            total_result.failed += commit_result.failed
+            total_result.skipped += commit_result.skipped
+            total_result.skipped_no_match += commit_result.skipped_no_match
+            total_result.kept_values += commit_result.kept_values
+            total_result.errors.extend(commit_result.errors)
+            commit_row_errors = list(getattr(commit_result, "row_errors", []))
+            total_result.row_errors.extend(commit_row_errors)
+            commit_has_errors = bool(commit_result.errors)
+            commit_success_indices = successful_indices(commit_records, commit_result)
+            if commit_result.failed > 0 or commit_has_errors or commit_row_errors:
+                # A destination can report an error without populating its
+                # row-level failed count. It is still a failed commit: do
+                # not advance state or mark deliveries as confirmed.
+                if commit_result.failed == 0:
+                    total_result.failed += 1
+                # A row-attributed partial result is the commit equivalent of
+                # a load() result with row_errors: successful rows are
+                # delivered, and only the failed rows need replay. If the
+                # destination cannot account for the whole submitted set,
+                # retain the conservative all-failed behavior.
+                partial_commit = (
+                    bool(commit_row_errors)
+                    and not commit_has_errors
+                    and commit_result.total == len(commit_records)
+                    and commit_result.skipped == 0
+                    and commit_result.skipped_no_match == 0
+                    and len(commit_success_indices) == commit_result.success
+                )
+                if not partial_commit:
+                    total_result.success = 0
+                    total_result._deferred_ledger_keys.clear()
+                    total_result._deferred_audit_entries.clear()
+                elif commit_deferred_ledger_keys or commit_deferred_audit_entries:
+                    total_result._deferred_ledger_keys = [
+                        key
+                        for index, key in enumerate(commit_deferred_ledger_keys)
+                        if index in commit_success_indices and key is not None
+                    ]
+                    total_result._deferred_audit_entries = [
+                        entry
+                        for index, entry in enumerate(commit_deferred_audit_entries)
+                        if index in commit_success_indices and entry is not None
+                    ]
+                total_result._stream_consumed = False
+                stream_consumed = False
+                if partial_commit and cursor_field is not None:
+                    failed_cursor_values = [
+                        commit_cursor_values[error.batch_index]
+                        for error in commit_row_errors
+                        if 0 <= error.batch_index < len(commit_cursor_values)
+                        and commit_cursor_values[error.batch_index] is not None
+                    ]
+                    if len(failed_cursor_values) == len(commit_row_errors):
+                        failed_cursor_ceiling = failed_cursor_values[0]
+                        for cursor in failed_cursor_values[1:]:
+                            if _cursor_gt(
+                                _stringify_cursor_value(failed_cursor_ceiling),
+                                _stringify_cursor_value(cursor),
+                            ):
+                                failed_cursor_ceiling = cursor
+                        new_cursor_value = durable_cursor_value
+                        failed_cursor_text = _stringify_cursor_value(failed_cursor_ceiling)
+                        for index in commit_success_indices:
+                            cursor = commit_cursor_values[index]
+                            if cursor is None:
+                                continue
+                            candidate = _stringify_cursor_value(cursor)
+                            if not _cursor_gt(failed_cursor_text, candidate):
+                                continue
+                            if new_cursor_value is None or _cursor_gt(candidate, new_cursor_value):
+                                new_cursor_value = candidate
+                    else:
+                        new_cursor_value = durable_cursor_value
+                else:
+                    new_cursor_value = durable_cursor_value
+
+                if commit_row_errors:
+                    dead_letters = [
+                        _dead_letter_for_record(
+                            sync_name=sync.name,
+                            record=_ai_safe_record(commit_records[error.batch_index], ai_config),
+                            error_message=(
+                                "destination_error for AI-enriched row"
+                                if ai_config is not None
+                                else error.error_message
+                            ),
+                            http_status=error.http_status,
+                            timestamp=error.timestamp,
+                            sync_run_id=total_result.sync_run_id,
+                            window_bounds=window_bounds,
+                            row_cursor=commit_window_cursors[error.batch_index],
+                            validated_upsert_key=window_upsert_key,
+                            pre_metadata_record=_ai_safe_optional_record(
+                                commit_pre_metadata_records[error.batch_index],
+                                ai_config,
+                            ),
+                        )
+                        for error in commit_row_errors
+                        if 0 <= error.batch_index < len(commit_records)
+                    ]
+                    if dead_letters:
+                        observer.on_records_failed(sync.name, dead_letters)
+        commit_succeeded = stream_consumed and total_result.failed == 0 and not commit_has_errors
+        if commit_succeeded or partial_commit:
+            if total_result._deferred_ledger_keys or total_result._deferred_audit_entries:
+                delivered_at = datetime.now(timezone.utc).isoformat()
+                _record_confirmed_delivery(
+                    idempotency_ledger=idempotency_ledger,
+                    audit_trail=audit_trail,
+                    sync_name=sync.name,
+                    run_id=total_result.run_id,
+                    sync_run_id=total_result.sync_run_id,
+                    destination_type=sync.destination.type,
+                    delivered_keys=total_result._deferred_ledger_keys,
+                    audit_entries=total_result._deferred_audit_entries,
+                    delivered_at=delivered_at,
+                    renew_idempotency_marks=renew_idempotency_marks,
+                )
+            if commit_succeeded:
+                sync.sync._outcome_aware_commit_succeeded = True
+
+    # Legacy destinations intentionally retain the exact finalize_sync()
+    # trigger and result handling that predates OutcomeAwareFinalizer.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:
         sync.sync._mirror_finalize_allowed = (
             not total_result.interrupted
@@ -5636,10 +5920,22 @@ def _run_sync_body(
             and total_result.skipped_no_match == 0
         )
     abort_mirror = getattr(destination, "abort_mirror", None)
-    mirror_finalize_safe = (
-        sync.sync.mode != "mirror"
-        or not callable(abort_mirror)
-        or (extract_limit is None and total_result.failed == 0 and not total_result.interrupted)
+    mirror_finalize_safe = sync.sync.mode != "mirror" or (
+        extract_limit is None and total_result.failed == 0 and not total_result.interrupted
+    )
+    # DuckDB replace stages only rows accepted under ``on_error: skip`` and
+    # its finalizer deliberately keeps the live table unchanged when the
+    # staged snapshot is empty. Preserve that established compatibility path
+    # for the legacy hook; other failed legacy replace runs stay behind the
+    # ADR 0030 gate. ``stream_consumed`` below still blocks every incomplete
+    # source run, including an interruption before the final batch.
+    replace_finalize_safe = sync.sync.mode != "replace" or (
+        total_result.failed == 0
+        or (
+            sync.destination.type == "duckdb"
+            and sync.sync.on_error == "skip"
+            and bool(total_result.row_errors)
+        )
     )
     if not is_staged and not dry_run and sync.sync.mode == "mirror" and not mirror_finalize_safe:
         if callable(abort_mirror):
@@ -5648,9 +5944,11 @@ def _run_sync_body(
     if (
         not is_staged
         and not dry_run
+        and not isinstance(destination, OutcomeAwareFinalizer)
         and stream_consumed
         and not contract_failed
         and mirror_finalize_safe
+        and replace_finalize_safe
     ):
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
@@ -5724,8 +6022,140 @@ def _run_sync_body(
         and not contract_failed
         and not total_result.interrupted
     ):
-        snapshot = materialize_narrative_snapshot(narrative_snapshot_records, ai_config.narrative)
-        total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
+        if narrative_capture_skip_reason is not None:
+            _record_narrative_skip(
+                total_result,
+                observer,
+                sync.name,
+                narrative_capture_skip_reason,
+            )
+        else:
+            try:
+                snapshot = materialize_narrative_snapshot(
+                    narrative_snapshot_records, ai_config.narrative
+                )
+                total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
+            except NarrativeSnapshotError as exc:
+                _record_narrative_skip(total_result, observer, sync.name, str(exc))
+            except Exception:  # noqa: BLE001 - narrative is best effort
+                _record_narrative_skip(
+                    total_result,
+                    observer,
+                    sync.name,
+                    "unexpected bounded failure; narrative capture was skipped.",
+                )
+
+    # Run-level narrative generation is deliberately after every destination
+    # finalization and post-load hook. The in-process snapshot is the same
+    # post-mask data that was loaded; no second source extraction is allowed.
+    if (
+        ai_config is not None
+        and ai_config.narrative is not None
+        and not dry_run
+        and narrative_capture_skip_reason is not None
+    ):
+        _record_narrative_skip(
+            total_result,
+            observer,
+            sync.name,
+            narrative_capture_skip_reason,
+        )
+    elif (
+        ai_config is not None
+        and ai_config.narrative is not None
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        and not total_result.interrupted
+        and total_result.failed == 0
+        and getattr(total_result, "_stream_consumed", True)
+    ):
+        narrative_config = ai_config.narrative
+        try:
+            assert ai_adapter is not None
+            if narrative_artifact_writer is None:
+                raise NarrativeEngineError(
+                    "sync.ai.narrative requires an artifact writer before provider generation."
+                )
+            snapshot = materialize_narrative_snapshot(narrative_snapshot_records, narrative_config)
+            narrative_run_id = total_result.sync_run_id or new_correlation_id()
+            existing_artifact = read_narrative_artifact(
+                project_dir,
+                sync_name=sync.name,
+                sync_run_id=narrative_run_id,
+                ai_provider=ai_config.provider,
+                ai_model=ai_config.model,
+                narrative=narrative_config,
+                snapshot=snapshot,
+            )
+            if existing_artifact is not None:
+                artifact_path, payload = existing_artifact
+                budget = payload["budget"]
+                provider_calls = payload["provider_calls"]
+                total_result.ai_narrative = {
+                    "status": "delivered",
+                    "input": narrative_config.input,
+                    "row_count": snapshot.row_count,
+                    "digest": snapshot.digest,
+                    "order_by": list(snapshot.order_by),
+                    "snapshot_key": snapshot.snapshot_key,
+                    "delivery": "run_artifact",
+                    "artifact_path": artifact_path,
+                    "provider_calls": provider_calls,
+                    "generation": "reused",
+                    "budget": budget,
+                }
+            else:
+                plan = build_narrative_request_plan(snapshot, sync, ai_adapter)
+                narrative_execution = execute_narrative_request_plan(plan, sync, ai_adapter)
+                artifact_path = narrative_artifact_writer(
+                    project_dir,
+                    sync_name=sync.name,
+                    sync_run_id=narrative_run_id,
+                    ai_provider=ai_config.provider,
+                    ai_model=ai_config.model,
+                    narrative=narrative_config,
+                    snapshot=snapshot,
+                    plan=plan,
+                    execution=narrative_execution,
+                )
+                total_result.ai_narrative = {
+                    "status": "delivered",
+                    "input": narrative_config.input,
+                    "row_count": snapshot.row_count,
+                    "digest": snapshot.digest,
+                    "order_by": list(snapshot.order_by),
+                    "snapshot_key": snapshot.snapshot_key,
+                    "delivery": "run_artifact",
+                    "artifact_path": artifact_path,
+                    "provider_calls": narrative_execution.calls,
+                    "generation": "validated",
+                    "budget": {
+                        "rows": plan.reservation.rows,
+                        "chunks": plan.reservation.chunks,
+                        "calls": plan.reservation.calls,
+                        "input_tokens": plan.reservation.input_tokens,
+                        "output_tokens": plan.reservation.output_tokens,
+                    },
+                }
+        except (NarrativeEngineError, NarrativeSnapshotError) as exc:
+            reason = str(exc)
+            _record_narrative_skip(total_result, observer, sync.name, reason)
+        except Exception:  # noqa: BLE001 - never expose provider or filesystem text
+            _record_narrative_skip(
+                total_result,
+                observer,
+                sync.name,
+                "unexpected bounded failure; narrative was skipped.",
+            )
+    elif ai_config is not None and ai_config.narrative is not None and not dry_run:
+        total_result.ai_narrative = {
+            "status": "skipped",
+            "delivery": "run_artifact",
+            "provider_calls": 0,
+            "generation": "unavailable",
+            "reason": "incomplete_run",
+        }
 
     if (
         ai_config is not None
