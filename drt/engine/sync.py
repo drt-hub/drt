@@ -55,7 +55,7 @@ from drt.config.hooks import (
     render_hook_sql,
     source_hook_type_supported,
 )
-from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
+from drt.config.models import LookupConfig, ProjectConfig, SyncConfig, SyncOptions
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
 from drt.config.sync_options import (
@@ -307,6 +307,33 @@ def _outcome_aware_run_complete(
         and (allow_interrupted or not result.interrupted)
         and not failed
         and not contract_failed
+    )
+
+
+def _mirror_finalize_is_allowed(
+    sync_options: SyncOptions,
+    result: SyncResult,
+    *,
+    extract_limit: int | None,
+    stream_consumed: bool,
+    contract_failed: bool,
+) -> bool:
+    """Keep the mirror destructive boundary behind its legacy safety gate.
+
+    Mirror finalization has always required a complete, unfiltered source
+    snapshot.  ``commit_sync()`` must use the same rule as the old
+    ``finalize_sync()`` path: a normal skipped outcome is not a load failure,
+    but it still means the observed source key set is incomplete.
+    """
+    return (
+        stream_consumed
+        and not contract_failed
+        and not result.interrupted
+        and not sync_options._interrupted
+        and extract_limit is None
+        and result.failed == 0
+        and result.skipped == 0
+        and result.skipped_no_match == 0
     )
 
 
@@ -5234,6 +5261,7 @@ def _run_sync_body(
                         row,
                         compute_idempotency_key(idempotency_key_template, row),
                         batch_window_cursors[index],
+                        batch_cursor_values[index],
                         batch_pre_metadata_records[index],
                         batch_ai_cache_entries[index],
                         batch_ai_cache_identities[index],
@@ -5246,12 +5274,13 @@ def _run_sync_body(
                     with _stage_ctx("state"):
                         already = idempotency_ledger.already_delivered(sync.name, candidate_keys)
                 kept = [item for item in keyed_batch if item[1] is None or item[1] not in already]
-                record_batch = [row for row, _, _, _, _, _ in kept]
-                batch_idempotency_keys = [key for _, key, _, _, _, _ in kept]
-                batch_window_cursors = [cursor for _, _, cursor, _, _, _ in kept]
-                batch_pre_metadata_records = [record for _, _, _, record, _, _ in kept]
-                batch_ai_cache_entries = [entry for _, _, _, _, entry, _ in kept]
-                batch_ai_cache_identities = [identity for _, _, _, _, _, identity in kept]
+                record_batch = [row for row, _, _, _, _, _, _ in kept]
+                batch_idempotency_keys = [key for _, key, _, _, _, _, _ in kept]
+                batch_window_cursors = [cursor for _, _, cursor, _, _, _, _ in kept]
+                batch_cursor_values = [cursor for _, _, _, cursor, _, _, _ in kept]
+                batch_pre_metadata_records = [record for _, _, _, _, record, _, _ in kept]
+                batch_ai_cache_entries = [entry for _, _, _, _, _, entry, _ in kept]
+                batch_ai_cache_identities = [identity for _, _, _, _, _, _, identity in kept]
                 total_result.skipped += batch_len_before - len(record_batch)
                 total_result.skipped_duplicate += batch_len_before - len(record_batch)
                 if not record_batch:
@@ -5756,6 +5785,20 @@ def _run_sync_body(
             # --cursor-value reason as the non-staged branch above.
             new_cursor_value = durable_cursor_value
 
+    # Keep the outcome-aware mirror path behind the same invariant as the
+    # legacy finalizer.  This must be computed before commit_sync(): the old
+    # assignment lived below the outcome-aware block, which let a skipped
+    # source row reach the destructive commit first.
+    mirror_finalize_allowed = _mirror_finalize_is_allowed(
+        sync.sync,
+        total_result,
+        extract_limit=extract_limit,
+        stream_consumed=stream_consumed,
+        contract_failed=contract_failed,
+    )
+    if sync.sync.mode == "mirror":
+        sync.sync._mirror_finalize_allowed = mirror_finalize_allowed
+
     # Duck-typed end-of-sync hook for non-staged destinations
     # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse/SQL Server).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
@@ -5764,6 +5807,7 @@ def _run_sync_body(
         not dry_run
         and isinstance(destination, OutcomeAwareFinalizer)
         and (extract_limit is None or sync.sync.mode == "replace")
+        and (sync.sync.mode != "mirror" or mirror_finalize_allowed)
         and _outcome_aware_run_complete(
             total_result,
             stream_consumed=stream_consumed,
@@ -5935,13 +5979,12 @@ def _run_sync_body(
     # Legacy destinations intentionally retain the exact finalize_sync()
     # trigger and result handling that predates OutcomeAwareFinalizer.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:
-        sync.sync._mirror_finalize_allowed = (
-            not total_result.interrupted
-            and not sync.sync._interrupted
-            and extract_limit is None
-            and total_result.failed == 0
-            and total_result.skipped == 0
-            and total_result.skipped_no_match == 0
+        sync.sync._mirror_finalize_allowed = _mirror_finalize_is_allowed(
+            sync.sync,
+            total_result,
+            extract_limit=extract_limit,
+            stream_consumed=stream_consumed,
+            contract_failed=contract_failed,
         )
     abort_mirror = getattr(destination, "abort_mirror", None)
     mirror_finalize_safe = sync.sync.mode != "mirror" or (

@@ -96,6 +96,53 @@ class OutcomeAwareFakeDestination(FakeDestination):
         self.events.append("reset_write_state")
 
 
+class OutcomeAwareMirrorDestination:
+    """Small mirror model whose commit would delete an unobserved target key."""
+
+    def __init__(self, *, skip_no_match: bool = False) -> None:
+        self.live_keys = {1, 2}
+        self.staged_keys: set[int] = set()
+        self.skip_no_match = skip_no_match
+        self.events: list[str] = []
+
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"mirror"})
+
+    def load(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        result = SyncResult()
+        for record in records:
+            if self.skip_no_match and record["id"] == 1:
+                result.skipped += 1
+                result.skipped_no_match += 1
+            else:
+                self.staged_keys.add(record["id"])
+                result.success += 1
+        return result
+
+    def commit_sync(
+        self, config: DestinationConfig, sync_options: SyncOptions
+    ) -> SyncResult | None:
+        del config, sync_options
+        self.events.append("commit_sync")
+        self.live_keys = set(self.staged_keys)
+        return None
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("abort_sync")
+        self.staged_keys.clear()
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("reset_write_state")
+
+
 def test_outcome_aware_destination_commits_only_complete_runs(tmp_path: Path) -> None:
     destination = OutcomeAwareFakeDestination()
     assert isinstance(destination, OutcomeAwareFinalizer)
@@ -119,6 +166,61 @@ def test_outcome_aware_destination_aborts_incomplete_runs(tmp_path: Path) -> Non
     )
 
     assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+
+
+@pytest.mark.parametrize(
+    ("skip_kind", "extract_limit"),
+    [("idempotency", None), ("skipped_no_match", None), ("limit", 1)],
+)
+def test_outcome_aware_mirror_aborts_before_deleting_skipped_target_keys(
+    tmp_path: Path,
+    skip_kind: str,
+    extract_limit: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partial source key set must never become the mirror delete baseline."""
+
+    class AlreadyDelivered:
+        def already_delivered(self, sync_name: str, keys: set[str]) -> set[str]:
+            del sync_name
+            return keys & {"1"}
+
+        def mark_delivered(self, sync_name: str, keys: list[str], delivered_at: str) -> None:
+            del sync_name, keys, delivered_at
+
+        def prune(self, sync_name: str, retention_days: int) -> int:
+            del sync_name, retention_days
+            return 0
+
+    sync = _make_sync()
+    sync.sync.mode = "mirror"
+    if skip_kind == "idempotency":
+        sync.sync.idempotency_key = "{{ row.id }}"
+        # Mirror normally disables the idempotency ledger because its source
+        # key set is itself the delete baseline. Force the filter here to
+        # exercise the same aggregate ``skipped`` guard for this regression.
+        monkeypatch.setattr(
+            "drt.engine.sync.resolve_idempotency_key_template",
+            lambda _sync: "{{ row.id }}",
+        )
+    destination = OutcomeAwareMirrorDestination(skip_no_match=skip_kind == "skipped_no_match")
+    kwargs: dict[str, Any] = {}
+    if skip_kind == "idempotency":
+        kwargs["idempotency_ledger"] = AlreadyDelivered()
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        extract_limit=extract_limit,
+        **kwargs,
+    )
+
+    assert result.failed == 0
+    assert destination.live_keys == {1, 2}
     assert destination.events == ["abort_sync", "reset_write_state"]
 
 
