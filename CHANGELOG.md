@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+  normal logs and run-result surfaces, while safe artifact metadata is reported.
+- **AI group-summary reporting:** successful `sync.ai.group_by` runs now show
+  metadata-only status, artifact path, and provider-call count in text output,
+  `--output json`, `target/drt/run_results.json`, and `drt_run_sync`, with
+  bounded skipped warnings preserved and no prompts or generated summary text
+  exposed. The AI review guide now uses the positional `drt plan <sync>` syntax.
+
 - **Gemini narrative and group-summary schemas**: Gemini now supports the
   existing bounded chunk/reduce paths. Only Gemini requests omit the internal
   `maxLength`/`maxItems` keywords; the original bounds are enforced locally and

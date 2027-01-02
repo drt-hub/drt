@@ -76,6 +76,7 @@ from drt.cli.output import (
     print_row_errors,
     print_sync_result,
     print_sync_start,
+    safe_ai_artifact_metadata,
 )
 from drt.engine.invocation import (
     InvocationHookService,
@@ -318,8 +319,13 @@ def _run_one(
             if isinstance(prompt_source, dict):
                 entry["ai_prompt_source"] = dict(prompt_source)
             narrative = getattr(result, "ai_narrative", None)
-            if isinstance(narrative, dict):
-                entry["ai_narrative"] = dict(narrative)
+            safe_narrative = safe_ai_artifact_metadata(narrative)
+            if safe_narrative is not None:
+                entry["ai_narrative"] = safe_narrative
+            group_summary = getattr(result, "ai_group_summary", None)
+            safe_group_summary = safe_ai_artifact_metadata(group_summary)
+            if safe_group_summary is not None:
+                entry["ai_group_summary"] = safe_group_summary
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -380,6 +386,7 @@ def _run_one(
                             getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
                         ),
                         ai_narrative=getattr(result, "ai_narrative", None),
+                        ai_group_summary=getattr(result, "ai_group_summary", None),
                     )
                 for error in getattr(result, "errors", [])[:5]:
                     print_error(error)

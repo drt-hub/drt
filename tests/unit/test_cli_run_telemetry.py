@@ -175,6 +175,35 @@ def test_run_one_persists_narrative_metadata_in_result_entry(
     assert entry["ai_narrative"] == narrative
 
 
+def test_run_one_persists_group_summary_metadata_in_result_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_calls: list[dict[str, Any]],
+) -> None:
+    sync = _fake_sync()
+    sync.sync.ai = MagicMock()
+    group_summary = {
+        "status": "complete",
+        "delivery": "run_artifact",
+        "artifact_path": "summaries/fake/run-1.json",
+        "provider_calls": 2,
+        "generation": "validated",
+    }
+
+    _wire_run_sync(
+        monkeypatch,
+        lambda *_a, **_k: SyncResult(
+            rows_extracted=2,
+            success=2,
+            ai_group_summary=group_summary,
+        ),
+    )
+
+    _name, entry, had_err = _run_one(sync, _ctx(), _fake_profile())
+
+    assert had_err is False
+    assert entry["ai_group_summary"] == group_summary
+
+
 def _ctx(**overrides: Any) -> _RunContext:
     base = {
         "source": MagicMock(),

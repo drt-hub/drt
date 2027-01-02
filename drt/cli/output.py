@@ -23,6 +23,35 @@ if TYPE_CHECKING:
 
 console = Console()
 
+_AI_ARTIFACT_METADATA_KEYS = frozenset(
+    {
+        "status",
+        "delivery",
+        "artifact_path",
+        "provider_calls",
+        "generation",
+        "budget",
+        "input",
+        "row_count",
+        "digest",
+        "order_by",
+        "snapshot_key",
+        "materialized",
+        "group_by",
+        "groups",
+        "rows",
+        "input_tokens_estimate",
+        "output_tokens_reserved",
+    }
+)
+
+
+def safe_ai_artifact_metadata(metadata: object) -> dict[str, object] | None:
+    """Keep AI reporting content-free at every user-facing boundary."""
+    if not isinstance(metadata, dict):
+        return None
+    return {str(key): value for key, value in metadata.items() if key in _AI_ARTIFACT_METADATA_KEYS}
+
 
 # ---------------------------------------------------------------------------
 # init
@@ -163,6 +192,7 @@ def print_dry_run_summary(
     ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
     ai_narrative: dict[str, object] | None = None,
+    ai_group_summary: dict[str, object] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
 
@@ -217,6 +247,7 @@ def print_dry_run_summary(
             console.print(f"  AI narrative snapshot rows: {ai_narrative.get('row_count')}")
             console.print(f"  AI narrative snapshot digest: {ai_narrative.get('digest')}")
             console.print("  AI narrative generation: unavailable (snapshot/plan only)")
+        _print_ai_artifact_metadata("AI group summary", ai_group_summary)
     if sync.sync.mode == "replace":
         console.print(
             "  [yellow]⚠ replace mode will TRUNCATE the destination table"
@@ -283,6 +314,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
 
     if result.rows_extracted == 0 and result.failed == 0:
         console.print(f"  {status} 0 rows [dim](no rows)[/dim]  [dim]({elapsed:.1f}s)[/dim]")
+        _print_ai_artifact_metadata("AI narrative", getattr(result, "ai_narrative", None))
+        _print_ai_artifact_metadata("AI group summary", getattr(result, "ai_group_summary", None))
         for warning in getattr(result, "warnings", []):
             console.print(f"  [yellow]⚠ {escape(warning)}[/yellow]")
         return
@@ -310,6 +343,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
     )
     if getattr(result, "skipped_ai_filter", 0):
         console.print(f"  AI deliver_if skipped: {result.skipped_ai_filter}")
+    _print_ai_artifact_metadata("AI narrative", getattr(result, "ai_narrative", None))
+    _print_ai_artifact_metadata("AI group summary", getattr(result, "ai_group_summary", None))
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
     for warning in getattr(result, "warnings", []):
@@ -318,6 +353,20 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
         console.print(f"  [red]  … and {len(result.errors) - 5} more errors[/red]")
     for statement in getattr(result, "ddl", []):
         console.print(f"  [dim]DDL executed:[/dim] {escape(statement)}")
+
+
+def _print_ai_artifact_metadata(label: str, metadata: object) -> None:
+    """Print safe AI artifact metadata without prompts or generated content."""
+    safe_metadata = safe_ai_artifact_metadata(metadata)
+    if safe_metadata is None:
+        return
+    status = safe_metadata.get("status")
+    provider_calls = safe_metadata.get("provider_calls")
+    details = f"status={status}, provider calls={provider_calls}"
+    artifact_path = safe_metadata.get("artifact_path")
+    if artifact_path is not None:
+        details += f", artifact={artifact_path}"
+    console.print(f"  {label}: {details}")
 
 
 def print_ddl_preview(statements: list[str]) -> None:
