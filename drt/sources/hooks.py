@@ -127,70 +127,116 @@ def execute_hook_statements(
     outcomes: list[HookStatementOutcome] = []
     committed = False
     failure_outcome: HookStatementOutcome | None = None
+    commit_started = False
+    watchdog_state = {
+        "timed_out": False,
+        "cancellation_failed": False,
+        "cancellation_unconfirmed": False,
+    }
+    transaction_timeout = statements[0].timeout_seconds if statements else None
+
+    def run_with_watchdog(operation: Callable[[], None], timeout_seconds: float) -> None:
+        """Run one transaction operation with the same cancellation watchdog."""
+        timed_out = threading.Event()
+        cancellation_failed = threading.Event()
+        cancellation_unconfirmed = threading.Event()
+        timer: threading.Timer | None = None
+        watchdog_lock = threading.Lock()
+        operation_token = object()
+        watchdog_active = True
+        callback_running = False
+        callback_finished = threading.Event()
+
+        def stop_watchdog() -> None:
+            nonlocal watchdog_active
+            if timer is None:
+                return
+            with watchdog_lock:
+                watchdog_active = False
+                timer.cancel()
+                wait_for_callback = callback_running
+            if wait_for_callback:
+                callback_finished.wait()
+
+        if client_watchdog and cancel is not None:
+
+            def interrupt(callback_token: object = operation_token) -> None:
+                nonlocal callback_running
+                with watchdog_lock:
+                    if callback_token is not operation_token or not watchdog_active:
+                        return
+                    callback_running = True
+                    timed_out.set()
+                try:
+                    cancelled = cancel(conn)
+                    if cancelled is False:
+                        cancellation_unconfirmed.set()
+                except Exception:
+                    cancellation_failed.set()
+                finally:
+                    with watchdog_lock:
+                        callback_running = False
+                    callback_finished.set()
+
+            timer = threading.Timer(timeout_seconds, interrupt)
+            timer.daemon = True
+            timer.start()
+        try:
+            operation()
+        finally:
+            stop_watchdog()
+            watchdog_state.update(
+                timed_out=timed_out.is_set(),
+                cancellation_failed=cancellation_failed.is_set(),
+                cancellation_unconfirmed=cancellation_unconfirmed.is_set(),
+            )
+
     try:
         conn = connect()
         assert conn is not None
         if begin is not None:
-            begin(conn)
+            if transaction_timeout is None:
+                begin(conn)
+            else:
+                run_with_watchdog(lambda: begin(conn), transaction_timeout)
+            if transaction_timeout is not None and watchdog_state["timed_out"]:
+                error_code = (
+                    "timeout_cancellation_unconfirmed"
+                    if watchdog_state["cancellation_unconfirmed"]
+                    else "timeout_cancellation_failed"
+                    if watchdog_state["cancellation_failed"]
+                    else "hook_timed_out"
+                )
+                status = (
+                    "unknown"
+                    if error_code
+                    in {"timeout_cancellation_unconfirmed", "timeout_cancellation_failed"}
+                    else "timeout"
+                )
+                failure = _outcome(phase, 1, status, time.perf_counter(), error_code)
+                failure_outcome = failure
+                raise SqlHookExecutionError(failure) from None
         for index, statement in enumerate(statements, start=1):
             started = time.perf_counter()
-            timed_out = threading.Event()
-            cancellation_failed = threading.Event()
-            cancellation_unconfirmed = threading.Event()
-            timer: threading.Timer | None = None
-            watchdog_lock = threading.Lock()
-            statement_token = object()
-            watchdog_active = True
-            callback_running = False
-            callback_finished = threading.Event()
-
-            def stop_watchdog() -> None:
-                nonlocal watchdog_active
-                if timer is None:
-                    return
-                with watchdog_lock:
-                    watchdog_active = False
-                    timer.cancel()
-                    wait_for_callback = callback_running
-                if wait_for_callback:
-                    callback_finished.wait()
-
-            if client_watchdog and cancel is not None:
-
-                def interrupt(callback_token: object = statement_token) -> None:
-                    nonlocal callback_running
-                    with watchdog_lock:
-                        if callback_token is not statement_token or not watchdog_active:
-                            return
-                        callback_running = True
-                        timed_out.set()
-                    try:
-                        cancelled = cancel(conn)
-                        if cancelled is False:
-                            cancellation_unconfirmed.set()
-                    except Exception:
-                        cancellation_failed.set()
-                    finally:
-                        with watchdog_lock:
-                            callback_running = False
-                        callback_finished.set()
-
-                timer = threading.Timer(statement.timeout_seconds, interrupt)
-                timer.daemon = True
-                timer.start()
             try:
-                execute(conn, hook_sql(statement.sql, phase, query_tags), statement.timeout_seconds)
+                run_with_watchdog(
+                    lambda: execute(
+                        conn,
+                        hook_sql(statement.sql, phase, query_tags),
+                        statement.timeout_seconds,
+                    ),
+                    statement.timeout_seconds,
+                )
                 # Close this statement's cancellation window before inspecting
                 # the result or advancing to the next statement. A timer that
                 # already entered the callback is allowed to finish, but it
                 # cannot race with a later statement on the same connection.
-                stop_watchdog()
-                if timed_out.is_set():
+                if watchdog_state["timed_out"]:
                     error_code = (
                         "timeout_cancellation_unconfirmed"
-                        if cancellation_unconfirmed.is_set()
+                        if watchdog_state["cancellation_unconfirmed"]
                         else "timeout_cancellation_failed"
-                        if cancellation_failed.is_set()
+                        if watchdog_state["cancellation_failed"]
                         else "hook_timed_out"
                     )
                     status = (
@@ -210,26 +256,26 @@ def execute_hook_statements(
                     "unknown"
                     if is_unknown is not None
                     and is_unknown(exc)
-                    or timed_out.is_set()
+                    or watchdog_state["timed_out"]
                     and (
-                        cancellation_unconfirmed.is_set()
-                        or cancellation_failed.is_set()
+                        watchdog_state["cancellation_unconfirmed"]
+                        or watchdog_state["cancellation_failed"]
                         or is_unknown_timeout is not None
                         and is_unknown_timeout(exc)
                     )
                     else "timeout"
-                    if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
+                    if watchdog_state["timed_out"] or (is_timeout is not None and is_timeout(exc))
                     else "failed"
                 )
                 code = (
                     "hook_delivery_unknown"
                     if status == "unknown" and is_unknown is not None and is_unknown(exc)
                     else "timeout_cancellation_unconfirmed"
-                    if status == "timeout" and cancellation_unconfirmed.is_set()
+                    if status == "timeout" and watchdog_state["cancellation_unconfirmed"]
                     else "timeout_cancellation_failed"
-                    if status == "timeout" and cancellation_failed.is_set()
+                    if status == "timeout" and watchdog_state["cancellation_failed"]
                     else "hook_timed_out"
-                    if status == "timeout"
+                    if status == "timeout" and watchdog_state["timed_out"]
                     else map_error_code(exc)
                     if map_error_code is not None
                     else safe_error_code(exc)
@@ -238,16 +284,23 @@ def execute_hook_statements(
                 outcomes.append(failure)
                 failure_outcome = failure
                 raise SqlHookExecutionError(failure) from None
-            except BaseException:
-                # KeyboardInterrupt/SystemExit are process-control signals, not
-                # ordinary hook failures.  The finally block still cancels the
-                # watchdog and closes the owned connection.
-                raise
-            finally:
-                stop_watchdog()
             outcomes.append(_outcome(phase, index, "success", started))
         if commit is not None:
-            commit(conn)
+            commit_started = True
+            if transaction_timeout is None:
+                commit(conn)
+            else:
+                run_with_watchdog(lambda: commit(conn), transaction_timeout)
+            if transaction_timeout is not None and watchdog_state["timed_out"]:
+                failure = _outcome(
+                    phase,
+                    len(outcomes) + 1,
+                    "unknown",
+                    time.perf_counter(),
+                    "hook_delivery_unknown",
+                )
+                failure_outcome = failure
+                raise SqlHookExecutionError(failure) from None
             committed = True
         return outcomes
     except SqlHookExecutionError as exc:
@@ -259,9 +312,18 @@ def execute_hook_statements(
         index = len(outcomes) + 1
         status = (
             "unknown"
-            if is_unknown is not None and is_unknown(exc)
+            if commit_started
+            or is_unknown is not None
+            and is_unknown(exc)
+            or watchdog_state["timed_out"]
+            and (
+                watchdog_state["cancellation_unconfirmed"]
+                or watchdog_state["cancellation_failed"]
+                or is_unknown_timeout is not None
+                and is_unknown_timeout(exc)
+            )
             else "timeout"
-            if is_timeout is not None and is_timeout(exc)
+            if watchdog_state["timed_out"] or is_timeout is not None and is_timeout(exc)
             else "failed"
         )
         failure = _outcome(
@@ -270,9 +332,13 @@ def execute_hook_statements(
             status,
             time.perf_counter(),
             "hook_delivery_unknown"
-            if status == "unknown" and is_unknown is not None and is_unknown(exc)
+            if commit_started or status == "unknown" and is_unknown is not None and is_unknown(exc)
+            else "timeout_cancellation_unconfirmed"
+            if status == "unknown" and watchdog_state["cancellation_unconfirmed"]
+            else "timeout_cancellation_failed"
+            if status == "unknown" and watchdog_state["cancellation_failed"]
             else "hook_timed_out"
-            if status == "timeout"
+            if status == "timeout" and watchdog_state["timed_out"]
             else map_error_code(exc)
             if map_error_code is not None
             else safe_error_code(exc),

@@ -12,13 +12,15 @@ statement succeeds, and rolls back on failure.
 
 DuckDB has no server-side statement timeout. Its Python connection's
 `interrupt()` is a safe connection-level cancellation primitive, so drt uses
-the shared bounded interrupt watchdog. A confirmed interrupt is reported as a
-timeout; cancellation, connection, or commit uncertainty is never reported as
-success. The hook remains after destination finalization/guards and before
-state promotion, so a failure is partial and retry is at-least-once. The local
-real-file smoke proves success, rollback/failure classification, and bounded
-timeout behavior. DuckDB has no native query-history tags; the universal SQL
-comment is its only query attribution.
+the shared bounded interrupt watchdog for `BEGIN`, the authored statement, and
+`COMMIT`. A confirmed interrupt during the statement is reported as a timeout;
+an interrupt or exception during `COMMIT` is always delivery-unknown because
+the commit may have taken effect. The best-effort rollback after that does not
+make the outcome known. The hook remains after destination finalization/guards
+and before state promotion, so a failure is partial and retry is at-least-once.
+The local real-file smoke proves success, rollback/failure classification, and
+bounded timeout behavior. DuckDB has no native query-history tags; the
+universal SQL comment is its only query attribution.
 
 ## Status amendment — 2026-12-30 (PR 5: apply and exact replay)
 

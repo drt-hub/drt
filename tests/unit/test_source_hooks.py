@@ -866,7 +866,7 @@ def test_execute_hook_statements_commit_failure_rolls_back_and_closes_safely() -
         )
 
     assert raised.value.outcome.status == "unknown"
-    assert raised.value.outcome.error_code == "hook_rollback_failed:CommitError:400"
+    assert raised.value.outcome.error_code == "hook_rollback_failed:hook_delivery_unknown"
     assert connection.rollback_count == 1
     assert connection.close_count == 1
     assert "secret" not in str(raised.value)
